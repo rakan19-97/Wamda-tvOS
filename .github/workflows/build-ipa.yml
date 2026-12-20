@@ -38,6 +38,10 @@ jobs:
             --out "$BRAND/App Icon.imagestack/Layer 1.imagestacklayer/layer.png"
           sips -s format png -z 768 1280 /tmp/icon-wide.jpg \
             --out "$BRAND/App Icon - Large.imagestack/Layer 1.imagestacklayer/layer.png"
+          cp "$BRAND/App Icon.imagestack/Layer 1.imagestacklayer/layer.png" \
+            "$BRAND/App Icon.imagestack/Layer 2.imagestacklayer/layer.png"
+          cp "$BRAND/App Icon - Large.imagestack/Layer 1.imagestacklayer/layer.png" \
+            "$BRAND/App Icon - Large.imagestack/Layer 2.imagestacklayer/layer.png"
           sips -s format png --resampleWidth 1920 /tmp/icon-wide.jpg \
             --out /tmp/topshelf.png
           sips -c 720 1920 /tmp/topshelf.png \
