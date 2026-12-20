@@ -1,0 +1,95 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    name: Build Wamda (tvOS, unsigned)
+    runs-on: xcode-27
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 27
+        run: |
+          for app in /Applications/Xcode_27.2.app /Applications/Xcode_27.1.app /Applications/Xcode_27.0.app; do
+            if [ -d "$app" ]; then
+              sudo xcode-select -s "$app"
+              break
+            fi
+          done
+          xcodebuild -version
+          MAJOR="$(xcodebuild -version | head -n 1 | sed -E 's/Xcode ([0-9]+).*/\1/')"
+          if [ "$MAJOR" -lt 27 ]; then
+            echo "Xcode 27+ required for AetherEngine, found major version $MAJOR" >&2
+            ls /Applications | grep -i xcode >&2 || true
+            exit 1
+          fi
+
+      - name: Generate app icon from base64
+        run: |
+          base64 -d Assets/icon-square.jpg.b64 > /tmp/icon-square.jpg
+          base64 -d Assets/icon-wide.jpg.b64 > /tmp/icon-wide.jpg
+          BRAND="Wamda/Assets.xcassets/AppIcon.brandassets"
+          sips -s format png -z 240 400 /tmp/icon-wide.jpg \
+            --out "$BRAND/App Icon.imagestack/Layer 1.imagestacklayer/layer.png"
+          sips -s format png -z 768 1280 /tmp/icon-wide.jpg \
+            --out "$BRAND/App Icon - Large.imagestack/Layer 1.imagestacklayer/layer.png"
+          sips -s format png --resampleWidth 1920 /tmp/icon-wide.jpg \
+            --out /tmp/topshelf.png
+          sips -c 720 1920 /tmp/topshelf.png \
+            --out "$BRAND/Top Shelf Image.imageset/image.png"
+          sips -s format png --resampleWidth 2320 /tmp/icon-wide.jpg \
+            --out /tmp/topshelf-wide.png
+          sips -c 720 2320 /tmp/topshelf-wide.png \
+            --out "$BRAND/Top Shelf Image Wide.imageset/image.png"
+          sips -g pixelWidth -g pixelHeight /tmp/icon-square.jpg
+          find "$BRAND" -name '*.png' -exec ls -lh {} \;
+
+      - name: Resolve Swift packages
+        run: xcodebuild -resolvePackageDependencies -project Wamda.xcodeproj -scheme Wamda
+
+      - name: Build (unsigned)
+        run: |
+          xcodebuild \
+            -project Wamda.xcodeproj \
+            -scheme Wamda \
+            -configuration Release \
+            -sdk appletvos \
+            -destination 'generic/platform=tvOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build SYMROOT="$PWD/build"
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="$(find build -name 'Wamda.app' -type d | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "Wamda.app not found under build/" >&2
+            find build -maxdepth 3 >&2 || true
+            exit 1
+          fi
+          echo "Packaging $APP_PATH"
+          echo "Embedded frameworks (AetherEngine FFmpeg must stay dynamic):"
+          ls -lh "$APP_PATH/Frameworks" || echo "no Frameworks directory"
+          echo "Embedded extensions (Top Shelf must be present):"
+          ls -lh "$APP_PATH/PlugIns" || echo "WARNING: no PlugIns directory"
+          if [ ! -d "$APP_PATH/PlugIns/WamdaTopShelf.appex" ]; then
+            echo "WARNING: WamdaTopShelf.appex missing from app bundle" >&2
+          fi
+          rm -rf Payload Wamda-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qr Wamda-unsigned.ipa Payload
+          ls -lh Wamda-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Wamda-unsigned
+          path: Wamda-unsigned.ipa
+          if-no-files-found: error
