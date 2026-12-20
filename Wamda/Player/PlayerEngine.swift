@@ -1,0 +1,2116 @@
+import SwiftUI
+import AVKit
+import Combine
+import UIKit
+import AetherEngine
+
+// MARK: - Engine abstraction
+//
+// Wamda has two playback engines:
+//
+// 1. Native (AVPlayerViewController) — the fast path for streams Apple
+//    already handles: HLS, MP4/MOV with H.264/HEVC, Dolby Vision
+//    Profile 5 / 8.1, E-AC-3 Atmos. System UI, system HDR handling.
+//
+// 2. Remux (AetherEngine 7.84.0) — FFmpeg demux + VideoToolbox decode +
+//    AVPlayer presentation. This is the priority engine for heavy 4K UHD
+//    remux files: MKV, Dolby Vision Profile 7 (FEL folded into the
+//    Profile 8.1 RPU via the DolbyVisionFelCurves trait), HDR10/HLG,
+//    TrueHD/DTS/DTS-HD decoded internally and downmixed for TV speakers
+//    (Rakan's LG C2 does not decode DTS), PGS/ASS subtitles.
+//
+// Unlike VLCKit/libmpv, AetherEngine keeps Apple's Dolby Vision / HDR /
+// Match Content handling intact instead of tone-mapping around it.
+// See SPEC.md → Remux support for the full matrix and licensing notes.
+
+enum PlayerEngineKind: String, CaseIterable, Identifiable {
+    case native   // AVPlayer — HLS/MP4, DV P5/P8.1, E-AC-3 Atmos
+    case remux    // AetherEngine — MKV/remux, DV P7, TrueHD/DTS, PGS
+    var id: String { rawValue }
+
+    var other: PlayerEngineKind { self == .native ? .remux : .native }
+}
+
+/// Everything an engine needs to start playback.
+struct PlaybackRequest: Identifiable, Hashable {
+    var id: String { stream.id + "|" + videoID }
+    var stream: AddonStream
+    var title: String
+    var type: String
+    var videoID: String
+    /// Title id (for Trakt identity + continue-watching); defaults to
+    /// the video id for movies.
+    var metaID: String? = nil
+    var poster: String? = nil
+    /// Resume position in seconds (from local/Trakt progress × runtime),
+    /// seeded into the engine on first load.
+    var resumeSeconds: Double = 0
+    var subtitles: [AddonSubtitle] = []
+    /// Genres for viewing statistics.
+    var genres: [String] = []
+    /// Trailer playback: no progress/watched/Trakt/stats recording.
+    var isTrailer: Bool = false
+    /// A next episode exists, so تخطي النهاية can jump straight to it.
+    var hasNextEpisode: Bool = false
+    /// Subtitle file chosen in اختيار ملف الترجمة (remembered per
+    /// title); nil = automatic preferred-language sync.
+    var preferredSubtitleURL: String? = nil
+    var preferredSubtitleTrackName: String? = nil
+}
+
+/// Live playback statistics for the overlay. Values the engine cannot
+/// measure directly are labelled estimates in the UI.
+struct PlaybackStats: Equatable {
+    var bitrateMbps: Double? = nil
+    var bitrateIsEstimate: Bool = true
+    var resolutionLabel: String = ""
+    var codecLabel: String = ""
+    var hdrLabel: String = ""
+    var bufferSeconds: Double? = nil
+    var droppedFrames: Int? = nil
+}
+
+enum SleepTimerOption: Equatable {
+    case off
+    case minutes(Int)
+    case endOfEpisode
+
+    var next: SleepTimerOption {
+        switch self {
+        case .off: return .minutes(15)
+        case .minutes(15): return .minutes(30)
+        case .minutes(30): return .minutes(45)
+        case .minutes(45): return .minutes(60)
+        case .minutes(60): return .minutes(90)
+        case .minutes(90): return .endOfEpisode
+        default: return .off
+        }
+    }
+}
+
+enum PlayerEngineSelector {
+    /// Containers AVPlayer handles well natively.
+    private static let nativeExtensions: Set<String> = ["m3u8", "mp4", "mov", "m4v"]
+    /// Containers that need the remux engine.
+    private static let remuxExtensions: Set<String> = [
+        "mkv", "avi", "wmv", "flv", "webm", "ts", "m2ts", "mpg", "mpeg", "3gp", "iso"
+    ]
+    /// Title/description hints that a stream is a UHD remux even when the
+    /// URL hides the container (common with debrid-style direct links).
+    private static let remuxHints: [String] = [
+        "remux", "truehd", "dts-hd", "dts:x", "dts x", "profile 7", "dv p7",
+        "p7 fel", "fel", "pgs", "bluray", "blu-ray", "uhd"
+    ]
+
+    static func select(
+        for stream: AddonStream,
+        preference: PlayerPreference
+    ) -> PlayerEngineKind {
+        switch preference {
+        case .native: return .native
+        case .wideCompat: return .remux
+        case .externalInfuse:
+            // DetailView intercepts this preference and opens Infuse
+            // instead of PlayerView. If PlayerView is reached anyway
+            // (e.g. Infuse unavailable), the remux engine is the
+            // closest internal equivalent.
+            return .remux
+        case .auto:
+            guard let urlString = stream.url,
+                  let url = URL(string: urlString) else { return .remux }
+            let ext = url.pathExtension.lowercased()
+            if ext == "m3u8" { return .native }          // HLS → AVPlayer
+            if remuxExtensions.contains(ext) { return .remux }
+            let hintText = [stream.name, stream.title, stream.description]
+                .compactMap { $0 }.joined(separator: " ").lowercased()
+            if remuxHints.contains(where: { hintText.contains($0) }) {
+                return .remux
+            }
+            if nativeExtensions.contains(ext) { return .native }
+            // Unknown container with no extension: direct-file links are
+            // usually MKV remuxes, and remux playback is the priority.
+            // PlayerView falls back to AVPlayer if this load fails.
+            return .remux
+        }
+    }
+}
+
+// MARK: - External player (Infuse)
+
+/// Opens a stream in Infuse via its documented x-callback-url API
+/// (Firecore support: "API for Third-Party Apps & Services", available
+/// on Apple TV with Infuse 8.4.7+):
+///   infuse://x-callback-url/play?url=<encoded>&position=<seconds>
+///     &filename=<name>&sub=<encoded subtitle URL>
+///     &x-success=wamda://success&x-error=wamda://error
+///
+/// Honest limitations:
+/// - Add-on proxy headers (behaviorHints.proxyHeaders) cannot be passed
+///   through the URL API, so streams that require custom headers may
+///   fail in Infuse while working in Wamda's internal engines.
+/// - Progress bridges through Trakt, not the URL API: Infuse scrobbles
+///   to Trakt (same account in both apps; two-way sync in Infuse needs
+///   Infuse Pro) and Wamda pulls it back on return. Matching depends
+///   on IMDb/TMDB ids being present on the title.
+/// - Infuse must be installed on the Apple TV.
+enum ExternalPlayerService {
+    static var isInfuseAvailable: Bool {
+        guard let url = URL(string: "infuse://") else { return false }
+        return UIApplication.shared.canOpenURL(url)
+    }
+
+    /// Builds the Infuse play URL with every query value percent-encoded.
+    static func infuseURL(
+        streamURL: String,
+        positionSeconds: Int? = nil,
+        filename: String? = nil,
+        subtitleURL: String? = nil
+    ) -> URL? {
+        var pairs: [(String, String)] = [("url", streamURL)]
+        if let positionSeconds, positionSeconds > 0 {
+            pairs.append(("position", String(positionSeconds)))
+        }
+        if let filename, !filename.isEmpty {
+            pairs.append(("filename", filename))
+        }
+        if let subtitleURL, !subtitleURL.isEmpty {
+            pairs.append(("sub", subtitleURL))
+        }
+        pairs.append(("x-success", "wamda://success"))
+        pairs.append(("x-error", "wamda://error"))
+
+        let query = pairs
+            .map { "\($0.0)=\(percentEncode($0.1))" }
+            .joined(separator: "&")
+        return URL(string: "infuse://x-callback-url/play?\(query)")
+    }
+
+    /// Opens Infuse. Returns false when Infuse is not installed or the
+    /// system refused the URL, so the caller can explain in Arabic.
+    @MainActor
+    static func openInInfuse(
+        streamURL: String,
+        positionSeconds: Int? = nil,
+        filename: String? = nil,
+        subtitleURL: String? = nil
+    ) async -> Bool {
+        guard isInfuseAvailable,
+              let url = infuseURL(
+                streamURL: streamURL,
+                positionSeconds: positionSeconds,
+                filename: filename,
+                subtitleURL: subtitleURL)
+        else { return false }
+        return await UIApplication.shared.open(url)
+    }
+
+    private static func percentEncode(_ value: String) -> String {
+        // Encode everything that could break the query string, including
+        // characters URLComponents leaves alone (&, =, +, ?, #).
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&=+?#")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+}
+
+
+// MARK: - Skip segments (المقدمة / الملخص / النهاية)
+
+enum SkipSegmentKind: String, Hashable {
+    case recap    // الملخص — previously on
+    case intro    // المقدمة — opening titles
+    case outro    // النهاية — credits
+}
+
+/// A resolved skip segment for the current playback.
+/// Detection priority: stream chapter/metadata markers, then learned
+/// per-show timings, then sensible defaults. `isDefault` segments are
+/// only ever offered as a manual button — auto-skip never guesses.
+struct SkipSegment: Equatable {
+    var kind: SkipSegmentKind
+    /// Button shows while currentTime is inside [windowStart, windowEnd).
+    var windowStart: Double
+    var windowEnd: Double
+    /// Seek destination when skipped (outro: near the very end).
+    var targetSeconds: Double
+    var isDefault: Bool = false
+}
+
+// MARK: - Player screen (engine host + fallback ladder)
+
+struct PlayerView: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    let request: PlaybackRequest
+    /// تخطي النهاية with a next episode available: the detail page
+    /// closes this player, selects the next episode and auto-plays
+    /// its best stream. Nil when there is no next episode route.
+    var onSkipToNextEpisode: (() -> Void)? = nil
+
+    @State private var engineOverride: PlayerEngineKind?
+    @State private var didFallback = false
+    @State private var resumeSeconds: Double
+
+    init(request: PlaybackRequest) {
+        self.request = request
+        _resumeSeconds = State(initialValue: request.resumeSeconds)
+    }
+    @State private var failureMessage: String?
+    // Player extras: speed, sleep timer, offsets, stats overlay.
+    @StateObject private var nativeController = NativePlaybackController()
+    @State private var speed: Double = 1.0
+    @State private var sleepOption: SleepTimerOption = .off
+    @State private var sleepDeadline: Date?
+    @State private var showTools = false
+    @State private var showStats = false
+    @State private var stats = PlaybackStats()
+    @State private var subtitleOffsetMs: Int = 0
+    @State private var audioOffsetMs: Int = 0
+    @State private var extrasLoaded = false
+    @State private var pauseCommand = 0
+    @State private var watchedSeconds: Double = 0
+    @State private var lastProgressTime: Double?
+    // Trakt scrobble state (throttled; see recordProgress/onDisappear).
+    @State private var scrobbleStarted = false
+    @State private var lastScrobbleCheckpoint: Date = .distantPast
+    @State private var lastFraction: Double = 0
+    // Pause card / finish time / cinema
+    @State private var currentSeconds: Double = 0
+    @State private var durationSeconds: Double = 0
+    @State private var lastProgressAt = Date()
+    @State private var isPaused = false
+    // Skip segments (المقدمة / الملخص / النهاية)
+    @State private var chapterSegments: [SkipSegment] = []
+    @State private var autoSkippedSegments: Set<SkipSegmentKind> = []
+    @State private var dismissedSegments: Set<SkipSegmentKind> = []
+    @State private var remuxSeekTarget: Double = 0
+    @State private var remuxSeekNonce: Int = 0
+    // Subtitle sync (مزامنة الترجمة)
+    @State private var subtitleToast: Bool? = nil
+    @State private var subtitleToastTask: Task<Void, Never>?
+    @State private var subtitleSyncAttempted = false
+    @State private var embeddedSubtitleLabels: [String] = []
+    @State private var activeSubtitleLabel: String?
+    @State private var subtitleSelectionName: String?
+    @State private var subtitleSelectionNonce: Int = 0
+    @State private var chosenSubtitleURL: String?
+
+    private var traktIdentity: TraktIdentity? {
+        TraktIdentity.parse(videoID: request.videoID,
+                            metaID: request.metaID, type: request.type)
+    }
+
+    private var engine: PlayerEngineKind {
+        engineOverride ?? PlayerEngineSelector.select(
+            for: request.stream, preference: store.settings.playerPreference)
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let urlString = request.stream.url, let url = URL(string: urlString) {
+                switch engine {
+                case .native:
+                    NativePlayerView(
+                        url: url,
+                        headers: request.stream.requestHeaders,
+                        startPosition: resumeSeconds,
+                        controller: nativeController,
+                        speed: speed,
+                        onProgress: recordProgress,
+                        onFailure: { handleFailure(of: .native) },
+                        onStats: { stats = $0 }
+                    )
+                    .ignoresSafeArea()
+                case .remux:
+                    RemuxPlayerView(
+                        request: request,
+                        url: url,
+                        startPosition: resumeSeconds,
+                        speed: speed,
+                        subtitleOffsetMs: subtitleOffsetMs,
+                        audioOffsetMs: audioOffsetMs,
+                        pauseCommand: pauseCommand,
+                        seekTarget: remuxSeekTarget,
+                        seekNonce: remuxSeekNonce,
+                        subtitleSelectionName: subtitleSelectionName,
+                        subtitleSelectionNonce: subtitleSelectionNonce,
+                        onSubtitleTracks: { labels, active in
+                            embeddedSubtitleLabels = labels
+                            activeSubtitleLabel = active
+                        },
+                        onProgress: recordProgress,
+                        onFailure: { handleFailure(of: .remux) },
+                        onClose: { dismiss() },
+                        onStats: { stats = $0 }
+                    )
+                    .ignoresSafeArea()
+                }
+            } else {
+                unplayableView
+            }
+
+            skipSegmentOverlay
+            subtitleSyncToast
+            toolsOverlay
+            if showStats, !store.cinemaModeActive { statsOverlay }
+            if isPaused, durationSeconds > 0, !request.isTrailer {
+                pauseCard
+            }
+            if durationSeconds > 0, !request.isTrailer {
+                finishTimeBadge
+            }
+            if let failureMessage {
+                VStack {
+                    Text(failureMessage)
+                        .font(.system(size: 26, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 32)
+                        .padding(.vertical, 16)
+                        .background(Color.black.opacity(0.75))
+                        .cornerRadius(16)
+                    Spacer()
+                }
+                .padding(.top, 48)
+            }
+        }
+        .background(Color.black)
+        .onAppear {
+            store.isPlaybackActive = true
+            store.cinemaModeActive = store.settings.cinemaModeEnabled
+            guard !extrasLoaded else { return }
+            extrasLoaded = true
+            speed = store.settings.defaultPlaybackSpeed
+            showStats = store.settings.showPlaybackStats
+                && !store.cinemaModeActive
+            subtitleOffsetMs = store.subtitleOffsetMs(
+                videoID: request.videoID)
+            audioOffsetMs = store.audioOffsetMs(
+                videoID: request.videoID)
+            chosenSubtitleURL = request.preferredSubtitleURL
+            subtitleSelectionName = request.preferredSubtitleTrackName
+        }
+        .task {
+            // Sleep-timer watchdog (minute options).
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                // Pause detection: progress stopped advancing.
+                if durationSeconds > 0,
+                   Date().timeIntervalSince(lastProgressAt) > 2.5,
+                   lastFraction < 0.99 {
+                    if !isPaused { isPaused = true }
+                }
+                guard Int(Date().timeIntervalSince1970) % 5 == 0
+                else { continue }
+                if let sleepDeadline, Date() >= sleepDeadline {
+                    self.sleepDeadline = nil
+                    sleepOption = .off
+                    pausePlayback()
+                }
+            }
+        }
+        .task { await loadChapterSegments() }
+        .onDisappear {
+            store.isPlaybackActive = false
+            store.cinemaModeActive = false
+            guard !request.isTrailer else { return }
+            store.recordWatchSession(
+                videoID: request.videoID, metaID: request.metaID,
+                type: request.type, name: request.title,
+                genres: request.genres, seconds: watchedSeconds,
+                completed: lastFraction > 0.95)
+            // Exit scrobble: >=90% counts as watched on Trakt; below
+            // that, pause saves the playback position for Infuse/Wamda.
+            guard scrobbleStarted else { return }
+            store.trakt.scrobble(
+                lastFraction >= 0.9 ? .stop : .pause,
+                identity: traktIdentity,
+                progressPercent: lastFraction * 100)
+        }
+    }
+
+    /// One automatic fallback to the other engine; after that, stop and
+    /// explain instead of looping. Manual preference is respected first,
+    /// fallback only happens on an actual load failure.
+    private func handleFailure(of failed: PlayerEngineKind) {
+        guard !didFallback else {
+            failureMessage = store.tr(
+                "تعذّر تشغيل هذا الرابط بالمشغّلين. جرّب رابطًا آخر أو تحقق من الشبكة — ملفات الريمكس الثقيلة تحتاج اتصالًا سلكيًا سريعًا.",
+                "This stream failed in both players. Try another stream or check the network — heavy remux files need a fast wired connection.")
+            return
+        }
+        didFallback = true
+        engineOverride = failed.other
+        failureMessage = failed == .remux
+            ? store.tr("تعذّر التشغيل بمشغّل الريمكس، جارٍ التجربة بالمشغّل السريع…",
+                       "Remux player failed; trying the fast player…")
+            : store.tr("تعذّر التشغيل بالمشغّل السريع، جارٍ التجربة بمشغّل الريمكس…",
+                       "Fast player failed; trying the remux player…")
+    }
+
+
+    // MARK: Skip segments (المقدمة / الملخص / النهاية)
+
+    private func skipEnabled(_ kind: SkipSegmentKind) -> Bool {
+        switch kind {
+        case .recap: return store.settings.skipRecapEnabled
+        case .intro: return store.settings.skipIntroEnabled
+        case .outro: return store.settings.skipOutroEnabled
+        }
+    }
+
+    private func skipMode(_ kind: SkipSegmentKind) -> SkipSegmentMode {
+        switch kind {
+        case .recap: return store.settings.skipRecapMode
+        case .intro: return store.settings.skipIntroMode
+        case .outro: return store.settings.skipOutroMode
+        }
+    }
+
+    /// Segments resolved for this playback, in priority order:
+    /// chapters/metadata markers > learned per-show marks > defaults
+    /// (recap button in the first ~90s, intro button early skipping
+    /// ~85s, outro button in the last ~2 minutes).
+    private var resolvedSkipSegments: [SkipSegment] {
+        guard request.type == "series", !request.isTrailer,
+              durationSeconds > 120 else { return [] }
+        let marks = request.metaID.flatMap { store.skipMarks(showID: $0) }
+        var segments: [SkipSegment] = []
+
+        func chapter(_ kind: SkipSegmentKind) -> SkipSegment? {
+            chapterSegments.first { $0.kind == kind }
+        }
+
+        if skipEnabled(.recap) {
+            if let segment = chapter(.recap) {
+                segments.append(segment)
+            } else if let end = marks?.recapEndSeconds, end > 10 {
+                segments.append(SkipSegment(
+                    kind: .recap, windowStart: 0, windowEnd: end - 3,
+                    targetSeconds: end))
+            } else {
+                segments.append(SkipSegment(
+                    kind: .recap, windowStart: 0, windowEnd: 87,
+                    targetSeconds: 90, isDefault: true))
+            }
+        }
+        if skipEnabled(.intro) {
+            if let segment = chapter(.intro) {
+                segments.append(segment)
+            } else if let end = marks?.introEndSeconds, end > 10 {
+                segments.append(SkipSegment(
+                    kind: .intro, windowStart: 0, windowEnd: end - 3,
+                    targetSeconds: end))
+            } else {
+                // Default: button early in the episode; pressing it
+                // jumps a typical intro length (~85s) from wherever
+                // the viewer is. Window/target fixed at resolution
+                // time from the resume position so it stays stable.
+                let base = max(resumeSeconds, 0)
+                segments.append(SkipSegment(
+                    kind: .intro, windowStart: 0,
+                    windowEnd: min(base + 240, 360),
+                    targetSeconds: base + 85, isDefault: true))
+            }
+        }
+        if skipEnabled(.outro) {
+            if let segment = chapter(.outro) {
+                segments.append(segment)
+            } else if let beforeEnd = marks?.outroStartBeforeEndSeconds,
+                      beforeEnd > 15 {
+                segments.append(SkipSegment(
+                    kind: .outro,
+                    windowStart: durationSeconds - beforeEnd,
+                    windowEnd: durationSeconds - 12,
+                    targetSeconds: durationSeconds - 5))
+            } else {
+                segments.append(SkipSegment(
+                    kind: .outro,
+                    windowStart: durationSeconds - 120,
+                    windowEnd: durationSeconds - 12,
+                    targetSeconds: durationSeconds - 5,
+                    isDefault: true))
+            }
+        }
+        return segments
+    }
+
+    /// The segment whose window contains the playhead. Recap wins
+    /// over intro when both windows overlap at the very start.
+    private var activeSkipSegment: SkipSegment? {
+        let order: [SkipSegmentKind] = [.recap, .intro, .outro]
+        let segments = resolvedSkipSegments
+        for kind in order {
+            if let segment = segments.first(where: { $0.kind == kind }),
+               currentSeconds >= segment.windowStart,
+               currentSeconds < segment.windowEnd,
+               segment.targetSeconds > currentSeconds + 3,
+               !dismissedSegments.contains(kind),
+               !autoSkippedSegments.contains(kind) {
+                return segment
+            }
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private var skipSegmentOverlay: some View {
+        if let segment = activeSkipSegment {
+            let automatic = skipMode(segment.kind) == .automatic
+                && !segment.isDefault
+            if automatic {
+                Color.clear
+                    .onAppear { applySkip(segment, automatic: true) }
+            } else {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        VStack(spacing: 10) {
+                            Button {
+                                applySkip(segment, automatic: false)
+                            } label: {
+                                Label(skipTitle(segment.kind),
+                                      systemImage: "forward.end.fill")
+                                    .font(.system(size: 30, weight: .bold))
+                                    .padding(.horizontal, 34)
+                                    .padding(.vertical, 18)
+                                    .background(store.palette.accent)
+                                    .foregroundColor(.black)
+                                    .cornerRadius(16)
+                            }
+                            .buttonStyle(.plain)
+                            Button(store.tr("إخفاء", "Dismiss")) {
+                                dismissedSegments.insert(segment.kind)
+                            }
+                            .font(.system(size: 22))
+                            .foregroundColor(.white.opacity(0.8))
+                        }
+                    }
+                }
+                .padding(.horizontal, 70)
+                .padding(.bottom, 240)
+            }
+        }
+    }
+
+    private func skipTitle(_ kind: SkipSegmentKind) -> String {
+        switch kind {
+        case .recap:
+            return store.tr("تخطي الملخص", "Skip Recap")
+        case .intro:
+            return store.tr("تخطي المقدمة", "Skip Intro")
+        case .outro:
+            return request.hasNextEpisode
+                && store.settings.showNextEpisode
+                ? store.tr("تخطي النهاية والحلقة التالية",
+                           "Skip Outro — Next Episode")
+                : store.tr("تخطي النهاية", "Skip Outro")
+        }
+    }
+
+    private func applySkip(_ segment: SkipSegment, automatic: Bool) {
+        if automatic {
+            guard !autoSkippedSegments.contains(segment.kind)
+            else { return }
+            autoSkippedSegments.insert(segment.kind)
+        }
+        // Outro with a next episode jumps straight to it.
+        if segment.kind == .outro, request.hasNextEpisode,
+           store.settings.showNextEpisode,
+           let onSkipToNextEpisode {
+            if !automatic { learnSkip(segment) }
+            onSkipToNextEpisode()
+            return
+        }
+        if !automatic { learnSkip(segment) }
+        seekPlayback(to: segment.targetSeconds)
+    }
+
+    /// Manual skips teach the per-show marks (chapter/default targets
+    /// included — where the viewer actually landed is the signal).
+    private func learnSkip(_ segment: SkipSegment) {
+        guard let showID = request.metaID else { return }
+        switch segment.kind {
+        case .recap:
+            store.learnRecapEnd(showID: showID,
+                                landedSeconds: segment.targetSeconds)
+        case .intro:
+            store.learnIntroEnd(showID: showID,
+                                landedSeconds: segment.targetSeconds)
+        case .outro:
+            store.learnOutroStart(
+                showID: showID,
+                secondsBeforeEnd: durationSeconds - currentSeconds)
+        }
+    }
+
+    private func seekPlayback(to seconds: Double) {
+        let target = min(max(seconds, 0),
+                         durationSeconds > 0
+                            ? durationSeconds - 1 : seconds)
+        switch engine {
+        case .native:
+            nativeController.seek(to: target)
+        case .remux:
+            remuxSeekTarget = target
+            remuxSeekNonce += 1
+        }
+    }
+
+    /// Chapter/metadata markers, when the stream exposes them.
+    /// AVFoundation reads chapters from MP4/MOV/HLS; MKV remux
+    /// chapters are not exposed to the host by AetherEngine, so
+    /// those fall through to learned marks / defaults honestly.
+    private func loadChapterSegments() async {
+        guard request.type == "series", !request.isTrailer,
+              let urlString = request.stream.url,
+              let url = URL(string: urlString) else { return }
+        let headers = request.stream.requestHeaders
+        let asset = headers.isEmpty
+            ? AVURLAsset(url: url)
+            : AVURLAsset(url: url, options: [
+                "AVURLAssetHTTPHeaderFieldsKey": headers])
+        guard let groups = try? await asset
+            .loadChapterMetadataGroups(
+                bestMatchingPreferredLanguages: ["ar", "en"]),
+              groups.count > 1 else { return }
+        var parsed: [(start: Double, title: String)] = []
+        for group in groups {
+            let start = CMTimeGetSeconds(group.timeRange.start)
+            guard start.isFinite, start >= 0 else { continue }
+            var title = ""
+            for item in group.items
+            where item.commonKey == .commonKeyTitle {
+                if let value = try? await item.load(.stringValue) {
+                    title = value ?? ""
+                }
+            }
+            parsed.append((start, title.lowercased()))
+        }
+        parsed.sort { $0.start < $1.start }
+        var segments: [SkipSegment] = []
+        for (index, chapter) in parsed.enumerated() {
+            let end = index + 1 < parsed.count
+                ? parsed[index + 1].start
+                : (durationSeconds > 0 ? durationSeconds
+                                       : chapter.start + 120)
+            guard end - chapter.start > 8 else { continue }
+            let title = chapter.title
+            let kind: SkipSegmentKind?
+            if title.contains("recap") || title.contains("previously")
+                || title.contains("ملخص") || title.contains("سابق") {
+                kind = .recap
+            } else if title.contains("intro")
+                || title.contains("opening")
+                || title.contains("مقدمة") || title.contains("شارة") {
+                kind = .intro
+            } else if title.contains("credit")
+                || title.contains("outro") || title.contains("ending")
+                || title.contains("نهاية") || title.contains("ختام") {
+                kind = .outro
+            } else {
+                kind = nil
+            }
+            if let kind, !segments.contains(where: { $0.kind == kind }) {
+                segments.append(SkipSegment(
+                    kind: kind, windowStart: chapter.start,
+                    windowEnd: end - 3, targetSeconds: end))
+            }
+        }
+        if !segments.isEmpty { chapterSegments = segments }
+    }
+
+
+    // MARK: Subtitle sync (مزامنة الترجمة)
+    //
+    // Honest scope: sync = select the preferred-language subtitle
+    // (chosen file first, else embedded/external), apply the saved
+    // per-title/global offset, and verify the file/track loads.
+    // It is NOT audio-based auto-alignment; no such claim is made.
+
+    private var preferredExternalSubtitle: AddonSubtitle? {
+        if let chosenSubtitleURL,
+           let chosen = request.subtitles.first(
+               where: { $0.url == chosenSubtitleURL }) {
+            return chosen
+        }
+        let language = store.settings.preferredSubtitleLanguage
+        return request.subtitles.first {
+            $0.lang.lowercased().hasPrefix(language)
+        } ?? request.subtitles.first
+    }
+
+    /// Verify an external subtitle file actually loads (range sample;
+    /// some servers reject HEAD, so a small ranged GET is used).
+    private func verifySubtitleFile(_ subtitle: AddonSubtitle) async -> Bool {
+        guard let url = URL(string: subtitle.url) else { return false }
+        var probe = URLRequest(url: url)
+        probe.setValue("bytes=0-4095", forHTTPHeaderField: "Range")
+        probe.timeoutInterval = 10
+        guard let (data, response) = try? await URLSession.shared
+                .data(for: probe),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              !data.isEmpty else { return false }
+        return true
+    }
+
+    /// Automatic subtitle synchronization on playback start, and
+    /// manual re-sync from the player subtitle menu. Shows the
+    /// تمت/فشلت مزامنة الترجمة toast either way.
+    private func syncSubtitles() async {
+        guard !request.isTrailer else { return }
+        // Saved offset is already loaded into subtitleOffsetMs and
+        // applied by the remux overlay; re-assert persistence so the
+        // synced state (track + offset) is what gets remembered.
+        persistOffsets()
+        let language = store.settings.preferredSubtitleLanguage
+        var success = false
+
+        switch engine {
+        case .remux:
+            if let external = preferredExternalSubtitle {
+                subtitleSelectionName = external.trackName
+                subtitleSelectionNonce += 1
+                success = await verifySubtitleFile(external)
+            } else {
+                // Embedded only: wait briefly for the track list,
+                // then check a preferred-language track is present.
+                for _ in 0..<10 where embeddedSubtitleLabels.isEmpty {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                }
+                success = embeddedSubtitleLabels.contains {
+                    $0.lowercased().contains(language)
+                        || language == "ar"
+                            && ($0.contains("arab")
+                                || $0.contains("عرب"))
+                } || activeSubtitleLabel != nil
+            }
+        case .native:
+            // External files cannot attach on the native path; sync
+            // selects/verifies the embedded legible track instead.
+            success = await nativeController.syncEmbeddedSubtitles(
+                preferredLanguage: language)
+            embeddedSubtitleLabels = await nativeController
+                .embeddedSubtitleLabels()
+        }
+        showSubtitleToast(success: success)
+    }
+
+    private func showSubtitleToast(success: Bool) {
+        subtitleToastTask?.cancel()
+        withAnimation { subtitleToast = success }
+        subtitleToastTask = Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation { subtitleToast = nil }
+        }
+    }
+
+    @ViewBuilder
+    private var subtitleSyncToast: some View {
+        if let subtitleToast {
+            VStack {
+                Label(
+                    subtitleToast
+                        ? store.tr("تمت مزامنة الترجمة",
+                                   "Subtitles synced")
+                        : store.tr("فشلت مزامنة الترجمة",
+                                   "Subtitle sync failed"),
+                    systemImage: subtitleToast
+                        ? "checkmark.circle.fill"
+                        : "exclamationmark.circle.fill")
+                    .font(.system(size: 27, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 30)
+                    .padding(.vertical, 14)
+                    .background(Color.black.opacity(0.78))
+                    .cornerRadius(16)
+                Spacer()
+            }
+            .padding(.top, 36)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
+    }
+
+    /// Player subtitle menu rows: اختيار ملف الترجمة (external files
+    /// + embedded tracks) and manual إعادة مزامنة الترجمة.
+    private var subtitleMenuRows: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 18) {
+                Text(store.tr("اختيار ملف الترجمة",
+                              "Choose Subtitle File"))
+                    .frame(width: 260, alignment: .leading)
+                Menu {
+                    Button {
+                        chosenSubtitleURL = nil
+                        subtitleSelectionName = nil
+                        if let metaID = request.metaID {
+                            store.rememberSubtitleChoice(
+                                metaID: metaID, subtitle: nil)
+                        }
+                        Task { await syncSubtitles() }
+                    } label: {
+                        Label(store.tr("تلقائي (اللغة المفضلة)",
+                                       "Automatic (preferred)"),
+                              systemImage: chosenSubtitleURL == nil
+                                  ? "checkmark.circle.fill" : "circle")
+                    }
+                    ForEach(request.subtitles, id: \.url) { subtitle in
+                        Button {
+                            chooseSubtitleFile(subtitle)
+                        } label: {
+                            Label(subtitle.pickerLabel,
+                                  systemImage:
+                                    chosenSubtitleURL == subtitle.url
+                                        ? "checkmark.circle.fill"
+                                        : "captions.bubble")
+                        }
+                    }
+                    if !embeddedSubtitleLabels.isEmpty {
+                        Section(store.tr("مسارات مدمجة",
+                                         "Embedded tracks")) {
+                            ForEach(embeddedSubtitleLabels,
+                                    id: \.self) { label in
+                                Button {
+                                    chooseEmbeddedSubtitle(label)
+                                } label: {
+                                    Label(label,
+                                          systemImage:
+                                            activeSubtitleLabel == label
+                                                ? "checkmark.circle.fill"
+                                                : "captions.bubble")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label(chosenSubtitleMenuLabel,
+                          systemImage: "captions.bubble.fill")
+                        .foregroundColor(store.palette.accent)
+                }
+                Button {
+                    Task { await syncSubtitles() }
+                } label: {
+                    Label(store.tr("إعادة مزامنة الترجمة",
+                                   "Re-sync Subtitles"),
+                          systemImage: "arrow.triangle.2.circlepath")
+                }
+                .foregroundColor(store.palette.accent)
+            }
+            Text(store.tr(
+                "المزامنة تختار ترجمة اللغة المفضلة وتطبق الإزاحة المحفوظة وتتحقق من تحميل الملف — مو محاذاة صوتية تلقائية.",
+                "Sync selects the preferred-language subtitle, applies your saved offset, and verifies the file loads — not audio-based auto-alignment."))
+                .font(.system(size: 21))
+                .foregroundColor(.white.opacity(0.7))
+        }
+    }
+
+    private var chosenSubtitleMenuLabel: String {
+        if let chosenSubtitleURL,
+           let chosen = request.subtitles.first(
+               where: { $0.url == chosenSubtitleURL }) {
+            return chosen.pickerLabel
+        }
+        return activeSubtitleLabel
+            ?? store.tr("تلقائي", "Automatic")
+    }
+
+    private func chooseSubtitleFile(_ subtitle: AddonSubtitle) {
+        chosenSubtitleURL = subtitle.url
+        subtitleSelectionName = subtitle.trackName
+        subtitleSelectionNonce += 1
+        if let metaID = request.metaID {
+            store.rememberSubtitleChoice(metaID: metaID,
+                                         subtitle: subtitle)
+        }
+        Task { await syncSubtitles() }
+    }
+
+    private func chooseEmbeddedSubtitle(_ label: String) {
+        chosenSubtitleURL = nil
+        subtitleSelectionName = label
+        subtitleSelectionNonce += 1
+        activeSubtitleLabel = label
+        if engine == .native {
+            Task {
+                let ok = await nativeController.syncEmbeddedSubtitles(
+                    preferredLanguage:
+                        store.settings.preferredSubtitleLanguage,
+                    label: label)
+                showSubtitleToast(success: ok)
+            }
+        } else {
+            showSubtitleToast(success: true)
+        }
+    }
+
+    private func pausePlayback() {
+        nativeController.pause()
+        pauseCommand += 1
+    }
+
+    private func recordProgress(currentTime: Double, duration: Double) {
+        guard duration > 0, currentTime >= 0 else { return }
+        if !subtitleSyncAttempted, !request.isTrailer {
+            subtitleSyncAttempted = true
+            Task { await syncSubtitles() }
+        }
+        currentSeconds = currentTime
+        durationSeconds = duration
+        lastProgressAt = Date()
+        if isPaused { isPaused = false }
+        if request.isTrailer {
+            // Keep resume/sleep bookkeeping, record nothing.
+            resumeSeconds = currentTime
+            lastFraction = currentTime / duration
+            return
+        }
+        if let lastProgressTime {
+            let delta = currentTime - lastProgressTime
+            if delta > 0, delta < 20 { watchedSeconds += delta }
+        }
+        lastProgressTime = currentTime
+        if sleepOption == .endOfEpisode, duration - currentTime < 8 {
+            sleepOption = .off
+            pausePlayback()
+        }
+        resumeSeconds = currentTime
+        let fraction = currentTime / duration
+        lastFraction = fraction
+        store.setProgress(videoID: request.videoID, fraction: fraction,
+                          metaID: request.metaID, type: request.type,
+                          name: request.title, poster: request.poster)
+        if fraction > 0.95 {
+            store.setWatched(videoID: request.videoID, watched: true,
+                             metaID: request.metaID, type: request.type)
+        }
+        // Trakt scrobbling, throttled: start once, then a pause
+        // checkpoint at most every 60 s while playing. Exit sends the
+        // final pause/stop (see onDisappear). Never per-second spam.
+        if store.isGuestMode {
+            // Guest: local resume only, no Trakt scrobble.
+        } else if !scrobbleStarted, fraction > 0 {
+            scrobbleStarted = true
+            lastScrobbleCheckpoint = Date()
+            store.trakt.scrobble(.start, identity: traktIdentity,
+                                 progressPercent: fraction * 100)
+        } else if scrobbleStarted,
+                  Date().timeIntervalSince(lastScrobbleCheckpoint) >= 60 {
+            lastScrobbleCheckpoint = Date()
+            store.trakt.scrobble(.pause, identity: traktIdentity,
+                                 progressPercent: fraction * 100)
+        }
+    }
+
+    /// Elegant pause card: title, remaining, expected finish.
+    private var pauseCard: some View {
+        let remaining = max(durationSeconds - currentSeconds, 0)
+        let finish = Date().addingTimeInterval(
+            remaining / max(speed, 0.1))
+        return VStack(spacing: 14) {
+            Image(systemName: "pause.circle.fill")
+                .font(.system(size: 64))
+                .foregroundColor(store.palette.accent)
+            Text(request.title)
+                .font(.system(size: 40, weight: .bold))
+                .foregroundColor(.white)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+            Text(store.tr(
+                "المتبقي \(Self.clockText(remaining)) — ينتهي الساعة \(Self.timeText(finish))",
+                "\(Self.clockText(remaining)) left — finishes at \(Self.timeText(finish))"))
+                .font(.system(size: 29))
+                .foregroundColor(.white.opacity(0.85))
+        }
+        .padding(44)
+        .background(Color.black.opacity(0.78))
+        .cornerRadius(26)
+        .allowsHitTesting(false)
+    }
+
+    /// ينتهي الساعة badge beside progress; updates on seek/speed
+    /// because it derives from live progress + speed.
+    private var finishTimeBadge: some View {
+        let remaining = max(durationSeconds - currentSeconds, 0)
+        let finish = Date().addingTimeInterval(
+            remaining / max(speed, 0.1))
+        return VStack {
+            Spacer()
+            HStack {
+                Spacer()
+                Text(store.tr(
+                    "ينتهي الساعة \(Self.timeText(finish))",
+                    "Ends at \(Self.timeText(finish))"))
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+                    .background(Color.black.opacity(0.6))
+                    .cornerRadius(12)
+            }
+        }
+        .padding(.horizontal, 60)
+        .padding(.bottom, 170)
+        .allowsHitTesting(false)
+        .opacity(store.cinemaModeActive ? 0.35 : 1)
+    }
+
+    private static func clockText(_ seconds: Double) -> String {
+        let total = Int(seconds)
+        if total >= 3600 {
+            return String(format: "%d:%02d:%02d",
+                          total / 3600, (total % 3600) / 60,
+                          total % 60)
+        }
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    private static func timeText(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: date)
+    }
+
+    // MARK: Player extras UI (speed / sleep / offsets / stats)
+
+    private var toolsOverlay: some View {
+        VStack(alignment: .trailing, spacing: 16) {
+            HStack {
+                Spacer()
+                Button {
+                    showTools.toggle()
+                } label: {
+                    Label(store.tr("أدوات المشغّل", "Player Tools"),
+                          systemImage: "slider.horizontal.3")
+                        .font(.system(size: 24, weight: .semibold))
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 12)
+                        .background(Color.black.opacity(0.65))
+                        .cornerRadius(14)
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(.white)
+                .opacity(store.cinemaModeActive && !showTools
+                         ? 0.25 : 1)
+            }
+            if showTools {
+                toolsPanel
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 60)
+        .padding(.top, 110)
+    }
+
+    private var toolsPanel: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack(spacing: 18) {
+                Text(store.tr("السرعة", "Speed"))
+                    .frame(width: 260, alignment: .leading)
+                ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0],
+                        id: \.self) { value in
+                    Button(String(format: "%.2gx", value)) {
+                        speed = value
+                        nativeController.setRate(value)
+                    }
+                    .foregroundColor(speed == value
+                                     ? store.palette.accent : .white)
+                }
+            }
+            HStack(spacing: 18) {
+                Text(store.tr("مؤقت النوم", "Sleep Timer"))
+                    .frame(width: 260, alignment: .leading)
+                Button(sleepLabel) {
+                    sleepOption = sleepOption.next
+                    if case .minutes(let minutes) = sleepOption {
+                        sleepDeadline = Date().addingTimeInterval(
+                            Double(minutes) * 60)
+                    } else {
+                        sleepDeadline = nil
+                    }
+                }
+                .foregroundColor(store.palette.accent)
+                if let sleepDeadline {
+                    Text(store.tr(
+                        "يوقف بعد \(max(0, Int(sleepDeadline.timeIntervalSinceNow / 60))) دقيقة",
+                        "Pauses in \(max(0, Int(sleepDeadline.timeIntervalSinceNow / 60))) min"))
+                        .foregroundColor(.white.opacity(0.75))
+                }
+            }
+            offsetRow(
+                title: store.tr("إزاحة الترجمة", "Subtitle Offset"),
+                valueMs: subtitleOffsetMs) { delta in
+                    subtitleOffsetMs = min(max(subtitleOffsetMs + delta,
+                                               -5000), 5000)
+                    persistOffsets()
+                }
+            subtitleMenuRows
+            offsetRow(
+                title: store.tr("إزاحة الصوت", "Audio Offset"),
+                valueMs: audioOffsetMs) { delta in
+                    audioOffsetMs = min(max(audioOffsetMs + delta,
+                                            -5000), 5000)
+                    persistOffsets()
+                }
+            HStack(spacing: 18) {
+                Text(store.tr("وضع السينما", "Cinema Mode"))
+                    .frame(width: 260, alignment: .leading)
+                Button(store.cinemaModeActive
+                       ? store.tr("مفعّل — إيقاف", "On — Turn Off")
+                       : store.tr("تفعيل", "Turn On")) {
+                    store.cinemaModeActive.toggle()
+                    if store.cinemaModeActive { showStats = false }
+                }
+                .foregroundColor(store.palette.accent)
+                Text(store.tr(
+                    "بافر عميق، بدون ساعة/إحصائيات، واجهة خافتة — ويرجع كل شي بعد الخروج",
+                    "Deep buffer, no clock/stats, dimmed chrome — restored after"))
+                    .font(.system(size: 21))
+                    .foregroundColor(.white.opacity(0.7))
+            }
+            HStack(spacing: 18) {
+                Text(store.tr("إحصائيات التشغيل", "Playback Stats"))
+                    .frame(width: 260, alignment: .leading)
+                Button(showStats
+                       ? store.tr("إخفاء", "Hide")
+                       : store.tr("إظهار", "Show")) {
+                    showStats.toggle()
+                }
+                .foregroundColor(store.palette.accent)
+            }
+            if engine == .native {
+                Text(store.tr(
+                    "ملاحظة: إزاحة الصوت والترجمة المدمجة غير متاحة في مشغّل Apple السريع — تشتغل في مشغّل الريمكس. السرعة ومؤقت النوم يشتغلان في الاثنين.",
+                    "Note: audio offset and embedded-subtitle offset are unavailable in the fast Apple player — they work in the remux player. Speed and sleep timer work in both."))
+                    .font(.system(size: 22))
+                    .foregroundColor(.white.opacity(0.75))
+                    .frame(maxWidth: 1050, alignment: .leading)
+            }
+        }
+        .font(.system(size: 26))
+        .foregroundColor(.white)
+        .padding(30)
+        .background(Color.black.opacity(0.82))
+        .cornerRadius(22)
+    }
+
+    private var sleepLabel: String {
+        switch sleepOption {
+        case .off: return store.tr("مغلق", "Off")
+        case .minutes(let minutes):
+            return store.tr("\(minutes) دقيقة", "\(minutes) min")
+        case .endOfEpisode:
+            return store.tr("نهاية الحلقة", "End of episode")
+        }
+    }
+
+    private func offsetRow(title: String, valueMs: Int,
+                           adjust: @escaping (Int) -> Void) -> some View {
+        HStack(spacing: 16) {
+            Text(title).frame(width: 260, alignment: .leading)
+            Button("-500") { adjust(-500) }
+            Button("-50") { adjust(-50) }
+            Text(String(format: "%+d ms", valueMs))
+                .font(.system(size: 26, design: .monospaced))
+                .foregroundColor(store.palette.accent)
+                .frame(width: 170)
+            Button("+50") { adjust(50) }
+            Button("+500") { adjust(500) }
+            Button(store.tr("تصفير", "Reset")) { adjust(-valueMs) }
+        }
+    }
+
+    private func persistOffsets() {
+        store.setOffsets(videoID: request.videoID,
+                         subtitleMs: subtitleOffsetMs,
+                         audioMs: audioOffsetMs)
+    }
+
+    private var statsOverlay: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(store.tr("إحصائيات التشغيل", "Playback Stats"))
+                .font(.system(size: 24, weight: .bold))
+                .foregroundColor(store.palette.accent)
+            if let bitrate = stats.bitrateMbps {
+                statLine(store.tr("معدل البت", "Bitrate"),
+                         String(format: "%.1f Mbps%@", bitrate,
+                                stats.bitrateIsEstimate
+                                    ? store.tr(" (تقديري)", " (est.)")
+                                    : ""))
+            }
+            if !stats.resolutionLabel.isEmpty {
+                statLine(store.tr("الدقة", "Resolution"),
+                         stats.resolutionLabel)
+            }
+            if !stats.codecLabel.isEmpty {
+                statLine(store.tr("الترميز", "Codec"), stats.codecLabel)
+            }
+            if !stats.hdrLabel.isEmpty {
+                statLine("HDR", stats.hdrLabel)
+            }
+            if let buffer = stats.bufferSeconds {
+                statLine(store.tr("البافر", "Buffer"),
+                         String(format: "%.0f s", buffer))
+            }
+            statLine(store.tr("إطارات ساقطة", "Dropped Frames"),
+                     stats.droppedFrames.map(String.init) ?? "—")
+            statLine(store.tr("المشغّل", "Engine"),
+                     engine == .remux
+                        ? store.tr("الريمكس", "Remux")
+                        : store.tr("السريع", "Fast"))
+            Spacer()
+        }
+        .padding(24)
+        .background(Color.black.opacity(0.72))
+        .cornerRadius(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 60)
+        .padding(.top, 110)
+        .allowsHitTesting(false)
+    }
+
+    private func statLine(_ title: String, _ value: String) -> some View {
+        HStack(spacing: 14) {
+            Text(title)
+                .foregroundColor(.white.opacity(0.7))
+                .frame(width: 220, alignment: .leading)
+            Text(value).foregroundColor(.white)
+        }
+        .font(.system(size: 24, design: .monospaced))
+    }
+
+
+    private var unplayableView: some View {
+        VStack(spacing: 24) {
+            Image(systemName: "play.slash")
+                .font(.system(size: 64))
+            Text(store.tr("هذا الرابط غير قابل للتشغيل مباشرة",
+                          "This stream has no direct playable URL"))
+                .font(.title3)
+            Button(store.tr("رجوع", "Back")) { dismiss() }
+        }
+        .foregroundColor(.white)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - Native engine (AVPlayer)
+
+/// AVPlayerViewController wrapper. Custom HTTP headers from the add-on's
+/// behaviorHints are passed via AVURLAsset options. Reports load failure
+/// (item status .failed) so PlayerView can fall back to the remux engine.
+/// Control channel for the native engine (speed / sleep pause).
+/// Note: AVPlayer offers no audio-delay or embedded-subtitle offset
+/// API — those extras apply to the remux engine only (UI says so).
+final class NativePlaybackController: ObservableObject {
+    weak var player: AVPlayer?
+
+    func setRate(_ rate: Double) {
+        guard let player else { return }
+        player.defaultRate = Float(rate)
+        if player.rate != 0 {
+            player.rate = Float(rate)
+        }
+    }
+
+    func pause() {
+        player?.pause()
+    }
+
+    func seek(to seconds: Double) {
+        player?.seek(to: CMTime(seconds: seconds,
+                                preferredTimescale: 600))
+    }
+
+    /// Embedded (legible) subtitle options as display labels.
+    func embeddedSubtitleLabels() async -> [String] {
+        guard let item = player?.currentItem,
+              let group = try? await item.asset
+                .loadMediaSelectionGroup(for: .legible)
+        else { return [] }
+        return group.options.map { $0.displayName }
+    }
+
+    /// Select the embedded subtitle track matching the preferred
+    /// language (or a specific label). Returns load verification:
+    /// true only when a matching option exists and was selected.
+    /// External add-on files cannot be attached on the native path.
+    func syncEmbeddedSubtitles(preferredLanguage: String,
+                               label: String? = nil) async -> Bool {
+        guard let item = player?.currentItem,
+              let group = try? await item.asset
+                .loadMediaSelectionGroup(for: .legible),
+              !group.options.isEmpty else { return false }
+        let pick = group.options.first { option in
+            if let label { return option.displayName == label }
+            let code = option.locale?.language.languageCode?
+                .identifier ?? ""
+            return code.hasPrefix(preferredLanguage)
+        } ?? (label == nil ? group.options.first : nil)
+        guard let pick else { return false }
+        item.select(pick, in: group)
+        return item.currentMediaSelection.selectedMediaOption(
+            in: group) != nil
+    }
+}
+
+struct NativePlayerView: UIViewControllerRepresentable {
+    let url: URL
+    var headers: [String: String] = [:]
+    var startPosition: Double = 0
+    var controller: NativePlaybackController? = nil
+    var speed: Double = 1.0
+    var onProgress: (Double, Double) -> Void = { _, _ in }
+    var onFailure: () -> Void = {}
+    var onStats: (PlaybackStats) -> Void = { _ in }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onProgress: onProgress, onFailure: onFailure,
+                    onStats: onStats)
+    }
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let asset: AVURLAsset
+        if headers.isEmpty {
+            asset = AVURLAsset(url: url)
+        } else {
+            asset = AVURLAsset(
+                url: url,
+                options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        }
+        let item = AVPlayerItem(asset: asset)
+        let player = AVPlayer(playerItem: item)
+        let controller = AVPlayerViewController()
+        controller.player = player
+        // Let AVKit drive Match Content on the native path.
+        controller.appliesPreferredDisplayCriteriaAutomatically = true
+        context.coordinator.observe(player: player, item: item)
+        self.controller?.player = player
+        if startPosition > 1 {
+            player.seek(to: CMTime(seconds: startPosition, preferredTimescale: 600))
+        }
+        player.defaultRate = Float(speed)
+        player.play()
+        if speed != 1.0 {
+            player.rate = Float(speed)
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
+        self.controller?.player = controller.player
+    }
+
+    static func dismantleUIViewController(
+        _ controller: AVPlayerViewController, coordinator: Coordinator
+    ) {
+        coordinator.stop()
+        controller.player?.pause()
+    }
+
+    final class Coordinator {
+        private var statusObservation: NSKeyValueObservation?
+        private var timeObserver: Any?
+        private weak var player: AVPlayer?
+        private var didReportFailure = false
+        private let onProgress: (Double, Double) -> Void
+        private let onFailure: () -> Void
+        private let onStats: (PlaybackStats) -> Void
+        private var statsTimer: Timer?
+
+        init(onProgress: @escaping (Double, Double) -> Void,
+             onFailure: @escaping () -> Void,
+             onStats: @escaping (PlaybackStats) -> Void = { _ in }) {
+            self.onProgress = onProgress
+            self.onFailure = onFailure
+            self.onStats = onStats
+        }
+
+        func observe(player: AVPlayer, item: AVPlayerItem) {
+            self.player = player
+            statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+                guard item.status == .failed else { return }
+                DispatchQueue.main.async {
+                    guard let self, !self.didReportFailure else { return }
+                    self.didReportFailure = true
+                    self.onFailure()
+                }
+            }
+            statsTimer = Timer.scheduledTimer(
+                withTimeInterval: 1, repeats: true
+            ) { [weak self] _ in
+                self?.publishStats()
+            }
+            timeObserver = player.addPeriodicTimeObserver(
+                forInterval: CMTime(seconds: 5, preferredTimescale: 600),
+                queue: .main
+            ) { [weak self] time in
+                guard let self, let item = self.player?.currentItem else { return }
+                let duration = item.duration.seconds
+                if duration.isFinite, duration > 0 {
+                    self.onProgress(time.seconds, duration)
+                }
+            }
+        }
+
+        private func publishStats() {
+            guard let player, let item = player.currentItem else { return }
+            var stats = PlaybackStats()
+            if let event = item.accessLog()?.events.last {
+                let observed = event.observedBitrate
+                let indicated = event.indicatedBitrate
+                let bitrate = observed > 0 ? observed : indicated
+                if bitrate > 0 {
+                    stats.bitrateMbps = bitrate / 1_000_000
+                    stats.bitrateIsEstimate = observed <= 0
+                }
+                if event.numberOfDroppedVideoFrames >= 0 {
+                    stats.droppedFrames = event.numberOfDroppedVideoFrames
+                }
+            }
+            let size = item.presentationSize
+            if size.width > 0 {
+                stats.resolutionLabel =
+                    "\(Int(size.width))×\(Int(size.height))"
+            }
+            if let range = item.loadedTimeRanges.first?.timeRangeValue {
+                let bufferedEnd = range.start.seconds
+                    + range.duration.seconds
+                stats.bufferSeconds = max(
+                    0, bufferedEnd - player.currentTime().seconds)
+            }
+            if let track = item.tracks.first(where: {
+                $0.assetTrack?.mediaType == .video
+            }), let format = track.assetTrack?
+                .formatDescriptions.first {
+                let subtype = CMFormatDescriptionGetMediaSubType(
+                    format as! CMFormatDescription)
+                stats.codecLabel = Self.fourCC(subtype)
+            }
+            onStats(stats)
+        }
+
+        private static func fourCC(_ value: FourCharCode) -> String {
+            let chars: [Character] = [24, 16, 8, 0].map {
+                Character(UnicodeScalar(
+                    UInt8((value >> $0) & 0xFF)))
+            }
+            switch String(chars) {
+            case "hvc1", "hev1": return "HEVC"
+            case "avc1": return "H.264"
+            case "av01": return "AV1"
+            case "vp09": return "VP9"
+            default: return String(chars)
+            }
+        }
+
+        func stop() {
+            statsTimer?.invalidate()
+            statsTimer = nil
+            statusObservation?.invalidate()
+            if let timeObserver, let player {
+                player.removeTimeObserver(timeObserver)
+            }
+            timeObserver = nil
+        }
+    }
+}
+
+// MARK: - Remux engine (AetherEngine)
+
+/// One AetherEngine for the app's lifetime, per the host guide: reuse it
+/// for every title instead of rebuilding the audio session and display
+/// criteria controller per playback.
+final class RemuxEngineHost {
+    static let shared = RemuxEngineHost()
+    let engine: AetherEngine?
+
+    private init() {
+        do {
+            let engine = try AetherEngine()
+            // Bare AetherPlayerSurface (no AVPlayerViewController), so the
+            // engine activates the audio session itself after the TV's
+            // mode switch, right before play.
+            engine.nativeAudioSessionActivationEnabled = true
+            // Wamda plays no audio of its own; release the session on stop
+            // so a receiver/TV does not hold the last audio frame.
+            engine.deactivatesAudioSessionOnStop = true
+            self.engine = engine
+        } catch {
+            self.engine = nil
+        }
+    }
+}
+
+/// Custom transport UI over AetherPlayerSurface. AetherEngine ships no
+/// controls; the host draws them and reads published state.
+struct RemuxPlayerView: View {
+    @EnvironmentObject private var store: AppStore
+    let request: PlaybackRequest
+    let url: URL
+    var startPosition: Double = 0
+    var speed: Double = 1.0
+    var subtitleOffsetMs: Int = 0
+    var audioOffsetMs: Int = 0
+    var pauseCommand: Int = 0
+    /// Host-driven seek (skip segments): set target, bump nonce.
+    var seekTarget: Double = 0
+    var seekNonce: Int = 0
+    /// Subtitle track to select (chosen file trackName or embedded
+    /// label); bump nonce to re-apply during playback.
+    var subtitleSelectionName: String? = nil
+    var subtitleSelectionNonce: Int = 0
+    var onSubtitleTracks: ([String], String?) -> Void = { _, _ in }
+    var onProgress: (Double, Double) -> Void = { _, _ in }
+    var onFailure: () -> Void = {}
+    var onClose: () -> Void = {}
+    var onStats: (PlaybackStats) -> Void = { _ in }
+
+    @State private var state: PlaybackState = .idle
+    @State private var currentTime: Double = 0
+    @State private var sourceTime: Double = 0
+    @State private var duration: Double = 0
+    @State private var videoFormatLabel: String = ""
+    @State private var audioTracks: [TrackInfo] = []
+    @State private var subtitleTracks: [TrackInfo] = []
+    @State private var activeAudioID: Int?
+    @State private var activeSubtitleID: Int?
+    @State private var cues: [SubtitleCue] = []
+    @State private var hasFirstFrame = false
+    @State private var loadError: String?
+    @State private var didReportFailure = false
+    @State private var lastProgressSecond = -1
+    @State private var bufferedPosition: Double = 0
+
+    private var engine: AetherEngine? { RemuxEngineHost.shared.engine }
+    private var isPlaying: Bool { state == .playing }
+    private var isLoading: Bool {
+        !hasFirstFrame || state == .loading || state == .seeking
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let engine {
+                AetherPlayerSurface(engine: engine)
+                    .ignoresSafeArea()
+                    .onReceive(engine.$state) { newState in
+                        state = newState
+                        if case .error(let message) = newState {
+                            loadError = message
+                            reportFailureOnce()
+                        }
+                    }
+                    .onReceive(engine.clock.$currentTime) { time in
+                        currentTime = time
+                        let second = Int(time)
+                        if second != lastProgressSecond, duration > 0 {
+                            lastProgressSecond = second
+                            onProgress(time, duration)
+                            publishStats()
+                        }
+                    }
+                    .onReceive(engine.clock.$sourceTime) { sourceTime = $0 }
+                    .onReceive(engine.clock.$bufferedPosition) {
+                        bufferedPosition = $0
+                    }
+                    .onReceive(engine.$duration) { duration = $0 }
+                    .onReceive(engine.$videoFormat) {
+                        videoFormatLabel = Self.formatLabel($0)
+                    }
+                    .onReceive(engine.$audioTracks) { audioTracks = $0 }
+                    .onReceive(engine.$subtitleTracks) { tracks in
+                        subtitleTracks = tracks
+                        reportSubtitleTracks()
+                        applySubtitleSelection(engine)
+                    }
+                    .onReceive(engine.$activeAudioTrackIndex) { activeAudioID = $0 }
+                    .onReceive(engine.$activeSubtitleTrackIndex) {
+                        activeSubtitleID = $0
+                        reportSubtitleTracks()
+                    }
+                    .onReceive(engine.$subtitleCues) { cues = $0 }
+                    .onReceive(engine.$hasFirstFrameReadyForDisplay) {
+                        hasFirstFrame = $0
+                    }
+                    .task { await load(engine) }
+                    .onChange(of: speed) { newSpeed in
+                        engine.setRate(Float(newSpeed))
+                    }
+                    .onChange(of: audioOffsetMs) { newValue in
+                        engine.setAudioDelay(Double(newValue) / 1000)
+                    }
+                    .onChange(of: pauseCommand) { _ in
+                        engine.pause()
+                    }
+                    .onChange(of: seekNonce) { _ in
+                        let target = seekTarget
+                        Task { await engine.seek(to: target) }
+                    }
+                    .onChange(of: subtitleSelectionNonce) { _ in
+                        applySubtitleSelection(engine)
+                    }
+                    .onDisappear { engine.stop() }
+            }
+
+            subtitleOverlay
+            if isLoading, loadError == nil { loadingOverlay }
+            VStack {
+                topBar
+                Spacer()
+                transportBar
+            }
+            .padding(.horizontal, 60)
+            .padding(.vertical, 40)
+        }
+    }
+
+    // MARK: Loading
+
+    private func load(_ engine: AetherEngine) async {
+        do {
+            try await engine.load(
+                url: url,
+                startPosition: startPosition > 1 ? startPosition : 0,
+                options: makeLoadOptions())
+            applyTrackPreferences(engine)
+            if speed != 1.0 {
+                engine.setRate(Float(speed))
+            }
+            publishStats()
+        } catch is CancellationError {
+            // A newer load/stop superseded this one — not a failure.
+        } catch {
+            loadError = "\(error)"
+            reportFailureOnce()
+        }
+    }
+
+    private func reportFailureOnce() {
+        guard !didReportFailure else { return }
+        didReportFailure = true
+        onFailure()
+    }
+
+    private func makeLoadOptions() -> LoadOptions {
+        let settings = store.settings
+        var options = LoadOptions()
+
+        // Add-on proxy headers (Referer/User-Agent/Authorization…) are sent
+        // with every demux/range/segment fetch.
+        options.httpHeaders = request.stream.requestHeaders
+        // Per-title audio offset (lip-sync), adjustable live via
+        // engine.setAudioDelay.
+        options.audioDelaySeconds = Double(audioOffsetMs) / 1000
+
+        // Deep forward buffer for 55–110+ Mbps remux spikes.
+        if store.cinemaModeActive {
+            // Cinema preset: deepest buffer regardless of setting.
+            options.forwardBufferSegments =
+                BufferSizeChoice.maximum.forwardBufferSegments
+            options.sessionCacheByteBudget =
+                BufferSizeChoice.maximum.sessionCacheByteBudget
+        } else {
+            options.forwardBufferSegments = settings.bufferSize.forwardBufferSegments
+            options.sessionCacheByteBudget = settings.bufferSize.sessionCacheByteBudget
+        }
+        options.retainsSessionCacheAfterStop = true
+
+        // Display: engine drives the Match Content switch (frame rate +
+        // dynamic range) before the item loads — required for reliable
+        // DV/HDR on current tvOS. LG C2 presents Dolby Vision, HDR10, HLG;
+        // it has no HDR10+, so HDR10+ sources present their HDR10 base
+        // layer (strip the dynamic metadata so nothing half-applies).
+        options.matchContentEnabled = settings.matchContentEnabled
+        options.panelPresentsDolbyVision = settings.panelPresentsDolbyVision
+        options.hdr10PlusHandling = .strip
+        // Profile 7 FEL: fold the enhancement layer into the 8.1 RPU
+        // (DolbyVisionFelCurves trait) instead of the dual-layer composer.
+        options.foldsDolbyVisionFEL = true
+
+        // Languages: pick audio at load (a later switch costs a reload).
+        if settings.preferredAudioLanguage != "original" {
+            options.preferredAudioLanguages = [settings.preferredAudioLanguage, "en"]
+        }
+        if settings.preferredSubtitleLanguage != "original" {
+            options.preferredSubtitleLanguages = [settings.preferredSubtitleLanguage, "en"]
+        }
+
+        // External subtitles from add-ons join the track list (and native
+        // renditions for PiP/AirPlay).
+        options.externalSubtitles = request.subtitles.compactMap { subtitle in
+            guard let subtitleURL = URL(string: subtitle.url) else { return nil }
+            return ExternalSubtitleTrack(
+                url: subtitleURL, name: subtitle.trackName,
+                language: subtitle.lang)
+        }
+        options.prepareNativeSubtitles = true
+
+        // Audio for TV speakers: decode TrueHD/DTS internally (the C2
+        // cannot), downmix to stereo, lift dialogue. No height rendering.
+        switch settings.audioOutput {
+        case .tvSpeakers, .tvSpeakersNight:
+            options.audioBridgeMode = .surroundCompat
+            options.audioShaping = AudioShaping(
+                maxChannels: 2,
+                dialogueGainDB: settings.dialogueBoost ? 6 : 0,
+                compressor: settings.audioOutput == .tvSpeakersNight
+                    ? AudioShaping.Compressor.night : nil,
+                loudnessTargetLUFS: settings.loudnessNormalization ? -23 : nil,
+                lfeMixDB: -6)
+        case .surround:
+            options.audioBridgeMode = .surroundCompat
+            options.audioShaping = AudioShaping(
+                dialogueGainDB: settings.dialogueBoost ? 4 : 0,
+                loudnessTargetLUFS: settings.loudnessNormalization ? -23 : nil)
+        case .losslessPCM:
+            options.audioBridgeMode = .lossless
+            options.audioShaping = AudioShaping(
+                dialogueGainDB: settings.dialogueBoost ? 4 : 0,
+                loudnessTargetLUFS: settings.loudnessNormalization ? -23 : nil)
+        }
+        return options
+    }
+
+    /// Codec/format preferences the engine's language pick cannot express:
+    /// applied once after load by selecting the matching track.
+    private func reportSubtitleTracks() {
+        let labels = subtitleTracks.map {
+            trackLabel([$0], activeID: $0.id, fallback: "—")
+        }
+        let active = subtitleTracks
+            .first { $0.id == activeSubtitleID }
+            .map { trackLabel([$0], activeID: $0.id, fallback: "—") }
+        onSubtitleTracks(labels, active)
+    }
+
+    /// Select the host-chosen subtitle track by exact track name
+    /// (chosen external file) or label/language match (embedded).
+    private func applySubtitleSelection(_ engine: AetherEngine) {
+        guard let wanted = subtitleSelectionName
+                ?? request.preferredSubtitleTrackName
+        else { return }
+        if let track = engine.subtitleTracks.first(where: {
+            ($0.name ?? "") == wanted
+                || trackLabel([$0], activeID: $0.id, fallback: "")
+                    == wanted
+        }), track.id != engine.activeSubtitleTrackIndex {
+            engine.selectSubtitleTrack(index: track.id)
+        }
+    }
+
+    private func applyTrackPreferences(_ engine: AetherEngine) {
+        let settings = store.settings
+        applySubtitleSelection(engine)
+
+        if settings.preferredAudioCodec != .auto {
+            let wanted: [String]
+            switch settings.preferredAudioCodec {
+            case .trueHD: wanted = ["truehd", "true hd", "mlp"]
+            case .dts: wanted = ["dts", "dca"]
+            case .eac3: wanted = ["eac3", "e-ac-3", "ec-3"]
+            case .auto: wanted = []
+            }
+            if let track = engine.audioTracks.first(where: { track in
+                let codec = (track.codec ?? "").lowercased()
+                let profile = (track.profile ?? "").lowercased()
+                return wanted.contains { codec.contains($0) || profile.contains($0) }
+            }), track.id != engine.activeAudioTrackIndex {
+                engine.selectAudioTrack(index: track.id)
+            }
+        }
+
+        if settings.subtitleFormat != .auto {
+            let wanted: [String]
+            switch settings.subtitleFormat {
+            case .pgs: wanted = ["pgs", "hdmv"]
+            case .ass: wanted = ["ass", "ssa"]
+            case .text: wanted = ["subrip", "srt", "webvtt", "vtt", "mov_text"]
+            case .auto: wanted = []
+            }
+            let language = settings.preferredSubtitleLanguage
+            let candidates = engine.subtitleTracks.filter { track in
+                let codec = (track.codec ?? "").lowercased()
+                return wanted.contains { codec.contains($0) }
+            }
+            let pick = candidates.first {
+                ($0.language ?? "").lowercased().hasPrefix(language)
+            } ?? candidates.first
+            if let pick, pick.id != engine.activeSubtitleTrackIndex {
+                engine.selectSubtitleTrack(index: pick.id)
+            }
+        }
+    }
+
+    // MARK: Overlays
+
+    private var topBar: some View {
+        HStack(spacing: 24) {
+            Text(request.title)
+                .font(.system(size: 34, weight: .bold))
+                .foregroundColor(.white)
+                .lineLimit(1)
+            if !videoFormatLabel.isEmpty {
+                Text(videoFormatLabel)
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(store.palette.accent)
+                    .cornerRadius(8)
+            }
+            Spacer()
+            Button {
+                engine?.stop()
+                onClose()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 40))
+            }
+            .buttonStyle(.plain)
+            .foregroundColor(.white.opacity(0.85))
+        }
+    }
+
+    private var loadingOverlay: some View {
+        VStack(spacing: 24) {
+            ProgressView()
+                .scaleEffect(1.6)
+            Text(store.tr("جارٍ تحميل الملف… ملفات الريمكس الثقيلة تحتاج لحظات واتصالًا سريعًا",
+                          "Loading… heavy remux files need a moment and a fast connection"))
+                .font(.system(size: 26))
+                .foregroundColor(.white.opacity(0.85))
+        }
+        .padding(40)
+        .background(Color.black.opacity(0.55))
+        .cornerRadius(24)
+    }
+
+    /// Host-drawn subtitles: text cues styled per settings, PGS bitmap
+    /// cues drawn as images. Cues are stamped in source PTS, so they are
+    /// filtered against clock.sourceTime.
+    @ViewBuilder
+    private var subtitleOverlay: some View {
+        // Subtitle offset: +ms shows subtitles later.
+        let effectiveTime = sourceTime - Double(subtitleOffsetMs) / 1000
+        let active = cues.filter {
+            $0.startTime <= effectiveTime && effectiveTime <= $0.endTime
+        }
+        if !active.isEmpty {
+            VStack {
+                if store.settings.subtitlePosition != .center { Spacer() }
+                ForEach(active, id: \.id) { cue in
+                    cueView(cue)
+                }
+                if store.settings.subtitlePosition == .lowerThird {
+                    Spacer().frame(height: 120)
+                } else if store.settings.subtitlePosition == .center {
+                    Spacer()
+                } else {
+                    Spacer().frame(height: 150)
+                }
+            }
+            .padding(.horizontal, 80)
+            .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private func cueView(_ cue: SubtitleCue) -> some View {
+        switch cue.body {
+        case .image(let image):
+            Image(decorative: image.cgImage, scale: 1)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(maxWidth: 1500, maxHeight: 220)
+        case .text, .richText:
+            if let text = cue.text, !text.isEmpty {
+                Text(text)
+                    .font(.system(
+                        size: 40 * store.settings.subtitleSize.scale,
+                        weight: .semibold))
+                    .foregroundColor(
+                        Color(hex: store.settings.subtitleColorHex) ?? .white)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 10)
+                    .background(store.settings.subtitleBackground
+                                ? Color.black.opacity(0.65) : Color.clear)
+                    .cornerRadius(12)
+            }
+        }
+    }
+
+    private var transportBar: some View {
+        VStack(spacing: 18) {
+            HStack(spacing: 20) {
+                Text(Self.formatTime(currentTime))
+                    .font(.system(size: 24, design: .monospaced))
+                ProgressView(value: duration > 0 ? min(currentTime / duration, 1) : 0)
+                    .tint(store.palette.accent)
+                Text(Self.formatTime(duration))
+                    .font(.system(size: 24, design: .monospaced))
+            }
+            .foregroundColor(.white)
+
+            HStack(spacing: 28) {
+                Button {
+                    seek(by: -60)
+                } label: { Image(systemName: "gobackward.60") }
+                Button {
+                    seek(by: -10)
+                } label: { Image(systemName: "gobackward.10") }
+                Button {
+                    if isPlaying { engine?.pause() } else { engine?.play() }
+                } label: {
+                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 44))
+                }
+                Button {
+                    seek(by: 10)
+                } label: { Image(systemName: "goforward.10") }
+                Button {
+                    seek(by: 60)
+                } label: { Image(systemName: "goforward.60") }
+
+                Spacer()
+
+                Button {
+                    cycleAudioTrack()
+                } label: {
+                    Label(trackLabel(audioTracks, activeID: activeAudioID,
+                                     fallback: store.tr("الصوت", "Audio")),
+                          systemImage: "speaker.wave.2.fill")
+                        .lineLimit(1)
+                }
+                .disabled(audioTracks.count < 2)
+
+                Button {
+                    cycleSubtitleTrack()
+                } label: {
+                    Label(trackLabel(subtitleTracks, activeID: activeSubtitleID,
+                                     fallback: store.tr("الترجمة", "Subtitles")),
+                          systemImage: "captions.bubble.fill")
+                        .lineLimit(1)
+                }
+                .disabled(subtitleTracks.isEmpty)
+            }
+            .font(.system(size: 30))
+            .foregroundColor(.white)
+        }
+        .padding(28)
+        .background(Color.black.opacity(
+            store.cinemaModeActive ? 0.35 : 0.55))
+        .cornerRadius(24)
+    }
+
+    // MARK: Transport helpers
+
+    private func seek(by seconds: Double) {
+        guard let engine else { return }
+        let target = min(max(currentTime + seconds, 0),
+                         duration > 0 ? duration : currentTime + seconds)
+        learnFromSeek(from: currentTime, to: target)
+        Task { await engine.seek(to: target) }
+    }
+
+    /// Smart skip learning: a forward seek from the very start
+    /// teaches the recap (الملخص) end; a forward seek a bit later
+    /// teaches the intro (المقدمة) end; a seek near the end teaches
+    /// the outro (النهاية) start.
+    private func learnFromSeek(from: Double, to target: Double) {
+        guard request.type == "series",
+              let showID = request.metaID else { return }
+        if from < 20, target > from + 15, target <= 180 {
+            store.learnRecapEnd(showID: showID,
+                                landedSeconds: target)
+        } else if from < 300, target > from + 15, target < 600 {
+            store.learnIntroEnd(showID: showID,
+                                landedSeconds: target)
+        }
+        if duration > 0, target > duration - 900,
+           target > from + 15 {
+            store.learnOutroStart(
+                showID: showID,
+                secondsBeforeEnd: duration - from)
+        }
+    }
+
+    private func cycleAudioTrack() {
+        guard let engine, audioTracks.count > 1 else { return }
+        let index = audioTracks.firstIndex { $0.id == activeAudioID } ?? -1
+        let next = audioTracks[(index + 1) % audioTracks.count]
+        engine.selectAudioTrack(index: next.id)
+    }
+
+    private func cycleSubtitleTrack() {
+        guard let engine, !subtitleTracks.isEmpty else { return }
+        // Cycle: off → track 1 → track 2 → … → off.
+        guard let activeSubtitleID,
+              let index = subtitleTracks.firstIndex(where: { $0.id == activeSubtitleID })
+        else {
+            engine.selectSubtitleTrack(index: subtitleTracks[0].id)
+            return
+        }
+        if index + 1 < subtitleTracks.count {
+            engine.selectSubtitleTrack(index: subtitleTracks[index + 1].id)
+        } else {
+            engine.clearSubtitle()
+        }
+    }
+
+    private func trackLabel(_ tracks: [TrackInfo], activeID: Int?,
+                            fallback: String) -> String {
+        guard let activeID,
+              let track = tracks.first(where: { $0.id == activeID }) else {
+            return fallback
+        }
+        let parts = [track.name, track.language, track.codec]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+        return parts.isEmpty ? fallback : parts.joined(separator: " · ")
+    }
+
+    private func publishStats() {
+        let info = StreamParser.parse(request.stream)
+        var stats = PlaybackStats()
+        if let bitrate = info.bitrateMbps {
+            stats.bitrateMbps = bitrate
+            stats.bitrateIsEstimate = true
+        } else if let sizeGB = info.sizeGB, duration > 0 {
+            stats.bitrateMbps = sizeGB * 8192 / duration
+            stats.bitrateIsEstimate = true
+        }
+        stats.resolutionLabel = info.qualityLabel
+        let audioCodec = audioTracks
+            .first { $0.id == activeAudioID }?.codec ?? ""
+        stats.codecLabel = [info.codecLabel, audioCodec]
+            .filter { !$0.isEmpty }.joined(separator: " + ")
+        stats.hdrLabel = videoFormatLabel
+        stats.bufferSeconds = max(0, bufferedPosition - sourceTime)
+        // AetherEngine does not publish dropped-frame counts to the
+        // host; the overlay shows — rather than inventing a number.
+        stats.droppedFrames = nil
+        onStats(stats)
+    }
+
+    private static func formatLabel(_ format: VideoFormat) -> String {
+        switch String(describing: format).lowercased() {
+        case let value where value.contains("dolby"): return "Dolby Vision"
+        case let value where value.contains("hdr10plus"): return "HDR10+"
+        case let value where value.contains("hdr"): return "HDR10"
+        case let value where value.contains("hlg"): return "HLG"
+        default: return ""
+        }
+    }
+
+    private static func formatTime(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "--:--" }
+        let total = Int(seconds)
+        return String(format: "%d:%02d:%02d",
+                      total / 3600, (total % 3600) / 60, total % 60)
+    }
+}

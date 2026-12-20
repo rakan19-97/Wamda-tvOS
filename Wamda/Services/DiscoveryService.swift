@@ -1,0 +1,548 @@
+import Foundation
+
+/// Discovery extras for the detail page and Home preview:
+/// cast & crew (طاقم العمل), similar titles (قد يعجبك أيضًا),
+/// a person's works, Arabic-subtitle availability, and trailer
+/// lookup for poster-focus preview.
+///
+/// Data honesty: add-on meta usually carries cast/director *names*
+/// only. Photos/roles and person filmographies come from TMDB when
+/// the user saved a TMDB token (Keychain, Sync section) and the
+/// title id maps (tmdb:… or IMDb via /find). Without that, cast
+/// shows names with placeholders and a person's works fall back to
+/// searching the user's add-on catalogs by name. Nothing is invented.
+enum DiscoveryService {
+
+    // MARK: Cast & crew
+
+    @MainActor
+    static func cast(for detail: MetaDetail) async -> [PersonCredit] {
+        if let credits = await tmdbCredits(for: detail), !credits.isEmpty {
+            return credits
+        }
+        var people: [PersonCredit] = []
+        for name in detail.director?.values ?? [] {
+            people.append(PersonCredit(name: name, role: "إخراج",
+                                       isDirector: true))
+        }
+        for name in detail.cast?.values ?? [] {
+            people.append(PersonCredit(name: name, role: nil))
+        }
+        return people
+    }
+
+    private static func tmdbCredits(for detail: MetaDetail) async
+        -> [PersonCredit]? {
+        guard let token = tmdbToken(),
+              let tmdbID = await resolveTMDBID(
+                metaID: detail.id, type: detail.type, token: token)
+        else { return nil }
+        let kind = detail.type == "series" ? "tv" : "movie"
+        guard let json = await tmdbGET(
+            path: "/\(kind)/\(tmdbID)/credits", token: token)
+        else { return nil }
+        var people: [PersonCredit] = []
+        for member in (json["crew"] as? [[String: Any]] ?? [])
+        where (member["job"] as? String) == "Director" {
+            guard let name = member["name"] as? String else { continue }
+            people.append(PersonCredit(
+                name: name, role: "إخراج",
+                photoURL: profileURL(member["profile_path"] as? String),
+                tmdbPersonID: (member["id"] as? NSNumber)?.intValue,
+                isDirector: true))
+        }
+        for member in (json["cast"] as? [[String: Any]] ?? []).prefix(18) {
+            guard let name = member["name"] as? String else { continue }
+            people.append(PersonCredit(
+                name: name,
+                role: member["character"] as? String,
+                photoURL: profileURL(member["profile_path"] as? String),
+                tmdbPersonID: (member["id"] as? NSNumber)?.intValue))
+        }
+        return people
+    }
+
+    // MARK: Similar titles (قد يعجبك أيضًا)
+
+    @MainActor
+    static func similar(for detail: MetaDetail,
+                        store: AppStore) async -> [MetaPreview] {
+        if let recs = detail.recommendations, !recs.isEmpty {
+            return Array(recs.filter { $0.id != detail.id }.prefix(20))
+        }
+        if let tmdb = await tmdbSimilar(for: detail), !tmdb.isEmpty {
+            return tmdb
+        }
+        return await genreMatched(for: detail, store: store)
+    }
+
+    private static func tmdbSimilar(for detail: MetaDetail) async
+        -> [MetaPreview]? {
+        guard let token = tmdbToken(),
+              let tmdbID = await resolveTMDBID(
+                metaID: detail.id, type: detail.type, token: token)
+        else { return nil }
+        let kind = detail.type == "series" ? "tv" : "movie"
+        for endpoint in ["recommendations", "similar"] {
+            guard let json = await tmdbGET(
+                path: "/\(kind)/\(tmdbID)/\(endpoint)", token: token),
+                  let results = json["results"] as? [[String: Any]],
+                  !results.isEmpty else { continue }
+            let items = results.compactMap {
+                tmdbPreview($0, type: detail.type)
+            }.filter { $0.id != detail.id }
+            if !items.isEmpty { return Array(items.prefix(20)) }
+        }
+        return nil
+    }
+
+    /// Fallback: same-genre titles from the user's own catalogs.
+    @MainActor
+    private static func genreMatched(for detail: MetaDetail,
+                                     store: AppStore) async
+        -> [MetaPreview] {
+        let wanted = Set((detail.genres ?? []).map { $0.lowercased() })
+        guard !wanted.isEmpty else { return [] }
+        let client = AddonClient()
+        var found: [MetaPreview] = []
+        var seen: Set<String> = [detail.id]
+        var catalogsChecked = 0
+        for addon in store.enabledAddons {
+            for catalog in addon.manifest.catalogs ?? []
+            where catalog.type == detail.type {
+                if catalog.extra?.contains(
+                    where: { $0.isRequired == true }) == true { continue }
+                catalogsChecked += 1
+                if catalogsChecked > 6 { return found }
+                guard let items = try? await client.catalog(
+                    addon: addon, type: catalog.type,
+                    catalogID: catalog.id) else { continue }
+                for item in items {
+                    let genres = Set((item.genres ?? [])
+                        .map { $0.lowercased() })
+                    guard !genres.isDisjoint(with: wanted),
+                          seen.insert(item.id).inserted else { continue }
+                    found.append(item)
+                    if found.count >= 20 { return found }
+                }
+            }
+        }
+        return found
+    }
+
+    // MARK: Person works
+
+    @MainActor
+    static func personWorks(_ person: PersonRef,
+                            store: AppStore) async -> [MetaPreview] {
+        if let personID = person.tmdbPersonID,
+           let token = tmdbToken(),
+           let json = await tmdbGET(
+            path: "/person/\(personID)/combined_credits", token: token) {
+            var seen = Set<String>()
+            var works: [(popularity: Double, item: MetaPreview)] = []
+            for key in ["cast", "crew"] {
+                for entry in json[key] as? [[String: Any]] ?? [] {
+                    let mediaType = entry["media_type"] as? String
+                    let type = mediaType == "tv" ? "series" : "movie"
+                    guard let item = tmdbPreview(entry, type: type),
+                          seen.insert(item.id).inserted else { continue }
+                    let popularity = (entry["popularity"] as? NSNumber)?
+                        .doubleValue ?? 0
+                    works.append((popularity, item))
+                }
+            }
+            if !works.isEmpty {
+                return works.sorted { $0.popularity > $1.popularity }
+                    .prefix(40).map { $0.item }
+            }
+        }
+        // Fallback: search the user's add-on catalogs by name.
+        let client = AddonClient()
+        var found: [MetaPreview] = []
+        var seen = Set<String>()
+        for addon in store.enabledAddons {
+            for catalog in addon.manifest.catalogs ?? []
+            where catalog.supportsSearch {
+                guard let items = try? await client.catalog(
+                    addon: addon, type: catalog.type,
+                    catalogID: catalog.id,
+                    extra: ["search": person.name]) else { continue }
+                for item in items where seen.insert(item.id).inserted {
+                    found.append(item)
+                }
+            }
+        }
+        return store.kidsFiltered(found)
+    }
+
+    // MARK: Arabic subtitle availability
+
+    private struct SubtitleCacheEntry: Codable {
+        var available: Bool
+        var fetchedAt: Double
+    }
+    private static let subtitleCacheKey = "wamda.arabicSubtitleCache"
+
+    /// True when an add-on subtitle track is Arabic for one of the
+    /// given video ids (title id, first episode id). False/nil both
+    /// render as «غير مؤكدة» — other episodes/sources may still have
+    /// Arabic, so Wamda never claims definitive absence. Cached 24 h.
+    @MainActor
+    static func arabicSubtitlesAvailable(store: AppStore, type: String,
+                                         videoIDs: [String]) async
+        -> Bool {
+        let cacheID = "\(type):\(videoIDs.first ?? "")"
+        var cache = loadSubtitleCache()
+        if let entry = cache[cacheID],
+           Date().timeIntervalSince1970 - entry.fetchedAt < 24 * 3600 {
+            return entry.available
+        }
+        let client = AddonClient()
+        var available = false
+        for videoID in videoIDs where !available {
+            let subs = await client.allSubtitles(
+                addons: store.enabledAddons, type: type, videoID: videoID)
+            available = subs.contains { isArabicLanguage($0.lang) }
+        }
+        cache[cacheID] = SubtitleCacheEntry(
+            available: available,
+            fetchedAt: Date().timeIntervalSince1970)
+        if cache.count > 300 {
+            cache = Dictionary(uniqueKeysWithValues:
+                cache.sorted { $0.value.fetchedAt > $1.value.fetchedAt }
+                    .prefix(300).map { ($0.key, $0.value) })
+        }
+        if let data = try? JSONEncoder().encode(cache) {
+            UserDefaults.standard.set(data, forKey: subtitleCacheKey)
+        }
+        return available
+    }
+
+    static func isArabicLanguage(_ lang: String) -> Bool {
+        let value = lang.lowercased()
+        return value == "ar" || value == "ara" || value == "arabic"
+            || value.hasPrefix("ar-") || value.hasPrefix("ar_")
+            || value.contains("عربي")
+    }
+
+    private static func loadSubtitleCache()
+        -> [String: SubtitleCacheEntry] {
+        guard let data = UserDefaults.standard.data(
+                forKey: subtitleCacheKey),
+              let decoded = try? JSONDecoder().decode(
+                [String: SubtitleCacheEntry].self, from: data)
+        else { return [:] }
+        return decoded
+    }
+
+    // MARK: Trailer lookup (Home poster-focus preview)
+
+    @MainActor
+    private static var trailerCache: [String: AddonStream?] = [:]
+
+    /// Direct-URL trailer for a catalog item, via add-on meta.
+    /// Cached per session (including misses) so focus movement
+    /// doesn't refetch. YouTube-only trailers return nil.
+    @MainActor
+    static func directTrailer(for preview: MetaPreview,
+                              store: AppStore) async -> AddonStream? {
+        let key = "\(preview.type):\(preview.id)"
+        if let cached = trailerCache[key] { return cached }
+        let client = AddonClient()
+        var candidates: [InstalledAddon] = []
+        if let source = preview.sourceManifestURL,
+           let addon = store.enabledAddons.first(
+            where: { $0.manifestURL == source }) {
+            candidates.append(addon)
+        }
+        for addon in store.enabledAddons
+        where !candidates.contains(
+            where: { $0.manifestURL == addon.manifestURL }) {
+            if let resource = addon.manifest.resource(named: "meta"),
+               resource.matches(type: preview.type, id: preview.id) {
+                candidates.append(addon)
+            }
+        }
+        var found: AddonStream?
+        for addon in candidates {
+            if let detail = try? await client.meta(
+                addon: addon, type: preview.type, id: preview.id) {
+                found = detail.trailerStreams?.first { $0.isPlayable }
+                break
+            }
+        }
+        trailerCache[key] = found
+        return found
+    }
+
+    // MARK: TMDB plumbing (user token, Keychain only)
+
+    private static func tmdbToken() -> String? {
+        guard let token = KeychainStore.load(
+                KeychainStore.Keys.tmdbToken),
+              !token.isEmpty else { return nil }
+        return token
+    }
+
+    private static func resolveTMDBID(metaID: String, type: String,
+                                      token: String) async -> Int? {
+        if metaID.hasPrefix("tmdb:") {
+            return Int(metaID.dropFirst(5))
+        }
+        guard metaID.hasPrefix("tt"),
+              let json = await tmdbGET(
+                path: "/find/\(metaID)?external_source=imdb_id",
+                token: token) else { return nil }
+        let key = type == "series" ? "tv_results" : "movie_results"
+        let first = (json[key] as? [[String: Any]])?.first
+        return (first?["id"] as? NSNumber)?.intValue
+    }
+
+    private static func tmdbPreview(_ object: [String: Any],
+                                    type: String) -> MetaPreview? {
+        guard let tmdbID = (object["id"] as? NSNumber)?.intValue,
+              let name = (object["title"] as? String)
+                ?? (object["name"] as? String) else { return nil }
+        let date = (object["release_date"] as? String)
+            ?? (object["first_air_date"] as? String)
+        let vote = (object["vote_average"] as? NSNumber)?.doubleValue
+        return MetaPreview(
+            id: "tmdb:\(tmdbID)", type: type, name: name,
+            poster: imageURL(object["poster_path"] as? String,
+                             size: "w500"),
+            background: imageURL(object["backdrop_path"] as? String,
+                                 size: "w780"),
+            description: object["overview"] as? String,
+            releaseInfo: date.map { String($0.prefix(4)) },
+            imdbRating: vote.map { FlexibleDouble(value: $0) })
+    }
+
+    private static func imageURL(_ path: String?, size: String)
+        -> String? {
+        guard let path, !path.isEmpty else { return nil }
+        return "https://image.tmdb.org/t/p/\(size)\(path)"
+    }
+
+    private static func profileURL(_ path: String?) -> String? {
+        imageURL(path, size: "w185")
+    }
+
+    private static func tmdbGET(path: String, token: String) async
+        -> [String: Any]? {
+        var urlString = "https://api.themoviedb.org/3\(path)"
+        var request: URLRequest
+        if token.count > 40 {
+            guard let url = URL(string: urlString) else { return nil }
+            request = URLRequest(url: url)
+            request.setValue("Bearer \(token)",
+                             forHTTPHeaderField: "Authorization")
+        } else {
+            urlString += (path.contains("?") ? "&" : "?")
+                + "api_key=\(token)"
+            guard let url = URL(string: urlString) else { return nil }
+            request = URLRequest(url: url)
+        }
+        request.timeoutInterval = 15
+        guard let (data, response) = try? await URLSession.shared
+                .data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data)
+                as? [String: Any] else { return nil }
+        return json
+    }
+}
+
+
+
+// MARK: - وش أشوف الليلة؟ (tonight picker)
+
+enum TonightMood: String, CaseIterable, Identifiable {
+    case any, action, comedy, drama, thriller, family, horror
+    var id: String { rawValue }
+    var genreWords: [String] {
+        switch self {
+        case .any: return []
+        case .action: return ["action", "أكشن", "adventure", "مغامرة"]
+        case .comedy: return ["comedy", "كوميديا"]
+        case .drama: return ["drama", "دراما"]
+        case .thriller: return ["thriller", "crime", "إثارة", "جريمة",
+                              "mystery", "غموض"]
+        case .family: return ["family", "animation", "عائلي", "أنيميشن"]
+        case .horror: return ["horror", "رعب"]
+        }
+    }
+}
+
+extension DiscoveryService {
+    /// Suggests from قائمتي/library matching available time, mood,
+    /// rating. Runtime from item runtime when known; series episodes
+    /// count as ~45 min when unknown. Reshuffle = call again with
+    /// `excluding` the previous pick.
+    @MainActor
+    static func tonightPick(store: AppStore, minutes: Int,
+                            mood: TonightMood,
+                            excluding: String?) -> MetaPreview? {
+        let candidates = store.myListItems.filter { item in
+            item.metaID != excluding
+                && !store.isWatched(videoID: item.metaID)
+        }
+        guard !candidates.isEmpty else { return nil }
+        func score(_ item: MediaCollection.Item) -> Double {
+            var value = (item.rating ?? 6.5) * 10
+            let runtime = item.runtimeMinutes
+                ?? (item.type == "series" ? 45 : 110)
+            if runtime <= minutes {
+                value += 30 - Double(minutes - runtime) * 0.1
+            } else {
+                value -= Double(runtime - minutes) * 0.8
+            }
+            if mood != .any {
+                let genres = (item.genres ?? []).map { $0.lowercased() }
+                if mood.genreWords.contains(where: { word in
+                    genres.contains { $0.contains(word) }
+                }) {
+                    value += 45
+                } else if !genres.isEmpty {
+                    value -= 25
+                }
+            }
+            // Small randomness so reshuffle feels alive.
+            value += Double.random(in: 0...18)
+            return value
+        }
+        guard let best = candidates.max(by: { score($0) < score($1) })
+        else { return nil }
+        return MetaPreview(
+            id: best.metaID, type: best.type, name: best.name,
+            poster: best.poster, background: best.background,
+            description: best.overview, releaseInfo: best.year.map(String.init),
+            imdbRating: best.rating.map(FlexibleDouble.init(value:)),
+            genres: best.genres)
+    }
+
+    /// Finale badge for an episode, from episode data + show status.
+    static func finaleBadge(video: MetaVideo, detail: MetaDetail)
+        -> String? {
+        guard let videos = detail.videos, !videos.isEmpty,
+              let season = video.season,
+              let episode = video.episodeNumber else { return nil }
+        let seasonEpisodes = videos.filter { $0.season == season }
+        let isSeasonLast = seasonEpisodes
+            .compactMap(\.episodeNumber).max() == episode
+        guard isSeasonLast else { return nil }
+        let maxSeason = videos.compactMap(\.season).max() ?? season
+        let status = (detail.status ?? "").lowercased()
+        let ended = status.contains("ended")
+            || status.contains("cancel")
+            || status.contains("منتهي")
+        if season == maxSeason, ended {
+            return "نهاية المسلسل"
+        }
+        return "آخر حلقة بالموسم"
+    }
+}
+
+// MARK: - Network speed sampling (honest method)
+
+struct SpeedTestResult {
+    var mbps: Double
+    var bytesSampled: Int
+    var seconds: Double
+    var recommendationArabic: String {
+        switch mbps {
+        case 120...:
+            return "ممتاز — ريمكس 4K الثقيل (حتى ~110 Mbps) المفروض يشتغل بسلاسة، خصوصًا بسلك."
+        case 70..<120:
+            return "قوي — أغلب ريمكس 4K يشتغل؛ الأثقل قد يحتاج بافر أعمق أو سلك."
+        case 35..<70:
+            return "متوسط — 4K مضغوط و1080p ريمكس مناسب؛ ريمكس 4K الثقيل قد يقطّع."
+        case 15..<35:
+            return "محدود — 1080p مضغوط مناسب؛ تجنّب الريمكس."
+        default:
+            return "ضعيف — جرّب 720p أو تحقق من الشبكة/السلك."
+        }
+    }
+}
+
+/// Measures throughput by range-downloading a sample from a stream
+/// URL the user already has (no third-party speed-test service, no
+/// hardcoded endpoint). Cancels after ~12 MB or ~8 s so it never
+/// pulls a whole remux file.
+enum NetworkSpeedTester {
+    static func measure(url: URL, headers: [String: String])
+        async -> SpeedTestResult? {
+        var request = URLRequest(url: url)
+        request.setValue("bytes=0-12582911",
+                         forHTTPHeaderField: "Range")
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        request.timeoutInterval = 12
+        let sampler = SampleDelegate()
+        let session = URLSession(
+            configuration: .ephemeral, delegate: sampler,
+            delegateQueue: nil)
+        let start = Date()
+        let task = session.dataTask(with: request)
+        task.resume()
+        // Wait for finish/cancel via the delegate's continuation.
+        let bytes = await sampler.waitForCompletion(task: task)
+        let seconds = max(Date().timeIntervalSince(start), 0.05)
+        session.invalidateAndCancel()
+        guard bytes > 200_000 else { return nil }
+        return SpeedTestResult(
+            mbps: Double(bytes) * 8 / seconds / 1_000_000,
+            bytesSampled: bytes, seconds: seconds)
+    }
+
+    private final class SampleDelegate: NSObject,
+        URLSessionDataDelegate, @unchecked Sendable {
+        private var bytes = 0
+        private var continuation: CheckedContinuation<Int, Never>?
+        private var finished = false
+        private let lock = NSLock()
+
+        func waitForCompletion(task: URLSessionDataTask) async -> Int {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                if finished {
+                    let value = bytes
+                    lock.unlock()
+                    continuation.resume(returning: value)
+                } else {
+                    self.continuation = continuation
+                    lock.unlock()
+                    // Hard cap ~8 s.
+                    Task {
+                        try? await Task.sleep(
+                            nanoseconds: 8_000_000_000)
+                        task.cancel()
+                    }
+                }
+            }
+        }
+
+        func urlSession(_ session: URLSession,
+                        dataTask: URLSessionDataTask,
+                        didReceive data: Data) {
+            lock.lock()
+            bytes += data.count
+            let over = bytes >= 12_582_912
+            lock.unlock()
+            if over { dataTask.cancel() }
+        }
+
+        func urlSession(_ session: URLSession,
+                        task: URLSessionTask,
+                        didCompleteWithError error: Error?) {
+            lock.lock()
+            finished = true
+            let pending = continuation
+            continuation = nil
+            let value = bytes
+            lock.unlock()
+            pending?.resume(returning: value)
+        }
+    }
+}

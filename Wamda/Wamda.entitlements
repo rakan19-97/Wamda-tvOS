@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- App Group shared between Wamda and its Top Shelf extension.
+	     Signulous re-signing may strip/reject this entitlement
+	     depending on the certificate; the app degrades gracefully
+	     (empty Top Shelf) if the group container is unavailable. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.rakan.wamda</string>
+	</array>
+</dict>
+</plist>

@@ -1,0 +1,401 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXFileReference section */
+		AA0000000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WamdaApp.swift; sourceTree = "<group>"; };
+		AA0000000000000000000017 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Localization.swift; sourceTree = "<group>"; };
+		AA0000000000000000000019 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		AA0000000000000000000020 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Wamda.entitlements; sourceTree = "<group>"; };
+		AA0000000000000000000021 = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		AA0000000000000000000023 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Settings.swift; sourceTree = "<group>"; };
+		AA0000000000000000000025 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddonModels.swift; sourceTree = "<group>"; };
+		AA0000000000000000000065 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileAvatarImages.swift; sourceTree = "<group>"; };
+		AA0000000000000000000028 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStore.swift; sourceTree = "<group>"; };
+		AA0000000000000000000030 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddonClient.swift; sourceTree = "<group>"; };
+		AA0000000000000000000032 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountServices.swift; sourceTree = "<group>"; };
+		AA0000000000000000000063 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TraktService.swift; sourceTree = "<group>"; };
+		AA0000000000000000000035 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
+		AA0000000000000000000037 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
+		AA0000000000000000000039 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowseViews.swift; sourceTree = "<group>"; };
+		AA0000000000000000000041 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetailView.swift; sourceTree = "<group>"; };
+		AA0000000000000000000043 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		AA0000000000000000000045 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components.swift; sourceTree = "<group>"; };
+		AA0000000000000000000048 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerEngine.swift; sourceTree = "<group>"; };
+		AA0000000000000000000014 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Wamda.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BB0000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamRanking.swift; sourceTree = "<group>"; };
+		BB0000000000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileSecurity.swift; sourceTree = "<group>"; };
+		BB0000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TopShelfShared.swift; sourceTree = "<group>"; };
+		BB0000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Artwork.swift; sourceTree = "<group>"; };
+		BB0000000000000000000009 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarService.swift; sourceTree = "<group>"; };
+		BB0000000000000000000011 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RatingsService.swift; sourceTree = "<group>"; };
+		CC0000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscoveryService.swift; sourceTree = "<group>"; };
+		BB0000000000000000000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarStatsViews.swift; sourceTree = "<group>"; };
+		BB0000000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PINLockView.swift; sourceTree = "<group>"; };
+		BB0000000000000000000018 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TopShelfProvider.swift; sourceTree = "<group>"; };
+		BB0000000000000000000019 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		BB0000000000000000000020 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = WamdaTopShelf.entitlements; sourceTree = "<group>"; };
+		BB0000000000000000000021 = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = WamdaTopShelf.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXBuildFile section */
+		AA0000000000000000000016 = {isa = PBXBuildFile; fileRef = AA0000000000000000000015 /* WamdaApp.swift */; };
+		AA0000000000000000000018 = {isa = PBXBuildFile; fileRef = AA0000000000000000000017 /* Localization.swift */; };
+		AA0000000000000000000022 = {isa = PBXBuildFile; fileRef = AA0000000000000000000021 /* Assets.xcassets */; };
+		AA0000000000000000000024 = {isa = PBXBuildFile; fileRef = AA0000000000000000000023 /* Settings.swift */; };
+		AA0000000000000000000026 = {isa = PBXBuildFile; fileRef = AA0000000000000000000025 /* AddonModels.swift */; };
+		AA0000000000000000000066 = {isa = PBXBuildFile; fileRef = AA0000000000000000000065 /* ProfileAvatarImages.swift */; };
+		AA0000000000000000000029 = {isa = PBXBuildFile; fileRef = AA0000000000000000000028 /* AppStore.swift */; };
+		AA0000000000000000000031 = {isa = PBXBuildFile; fileRef = AA0000000000000000000030 /* AddonClient.swift */; };
+		AA0000000000000000000033 = {isa = PBXBuildFile; fileRef = AA0000000000000000000032 /* AccountServices.swift */; };
+		AA0000000000000000000064 = {isa = PBXBuildFile; fileRef = AA0000000000000000000063 /* TraktService.swift */; };
+		AA0000000000000000000036 = {isa = PBXBuildFile; fileRef = AA0000000000000000000035 /* RootView.swift */; };
+		AA0000000000000000000038 = {isa = PBXBuildFile; fileRef = AA0000000000000000000037 /* HomeView.swift */; };
+		AA0000000000000000000040 = {isa = PBXBuildFile; fileRef = AA0000000000000000000039 /* BrowseViews.swift */; };
+		AA0000000000000000000042 = {isa = PBXBuildFile; fileRef = AA0000000000000000000041 /* DetailView.swift */; };
+		AA0000000000000000000044 = {isa = PBXBuildFile; fileRef = AA0000000000000000000043 /* SettingsView.swift */; };
+		AA0000000000000000000046 = {isa = PBXBuildFile; fileRef = AA0000000000000000000045 /* Components.swift */; };
+		AA0000000000000000000049 = {isa = PBXBuildFile; fileRef = AA0000000000000000000048 /* PlayerEngine.swift */; };
+		BB0000000000000000000002 = {isa = PBXBuildFile; fileRef = BB0000000000000000000001 /* StreamRanking.swift */; };
+		BB0000000000000000000004 = {isa = PBXBuildFile; fileRef = BB0000000000000000000003 /* ProfileSecurity.swift */; };
+		BB0000000000000000000006 = {isa = PBXBuildFile; fileRef = BB0000000000000000000005 /* TopShelfShared.swift */; };
+		BB0000000000000000000008 = {isa = PBXBuildFile; fileRef = BB0000000000000000000007 /* Artwork.swift */; };
+		BB0000000000000000000010 = {isa = PBXBuildFile; fileRef = BB0000000000000000000009 /* CalendarService.swift */; };
+		BB0000000000000000000012 = {isa = PBXBuildFile; fileRef = BB0000000000000000000011 /* RatingsService.swift */; };
+		CC0000000000000000000002 = {isa = PBXBuildFile; fileRef = CC0000000000000000000001 /* DiscoveryService.swift */; };
+		BB0000000000000000000014 = {isa = PBXBuildFile; fileRef = BB0000000000000000000013 /* CalendarStatsViews.swift */; };
+		BB0000000000000000000016 = {isa = PBXBuildFile; fileRef = BB0000000000000000000015 /* PINLockView.swift */; };
+		BB0000000000000000000022 = {isa = PBXBuildFile; fileRef = BB0000000000000000000018 /* TopShelfProvider.swift */; };
+		BB0000000000000000000023 = {isa = PBXBuildFile; fileRef = BB0000000000000000000005 /* TopShelfShared.swift */; };
+		BB0000000000000000000024 = {isa = PBXBuildFile; fileRef = BB0000000000000000000021 /* WamdaTopShelf.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+/* End PBXBuildFile section */
+
+/* Begin PBXGroup section */
+		AA0000000000000000000051 = {isa = PBXGroup; children = (AA0000000000000000000015 /* WamdaApp.swift */, AA0000000000000000000017 /* Localization.swift */, AA0000000000000000000019 /* Info.plist */, AA0000000000000000000020 /* Wamda.entitlements */, AA0000000000000000000021 /* Assets.xcassets */, AA0000000000000000000027 /* Models */, AA0000000000000000000034 /* Services */, AA0000000000000000000047 /* Views */, AA0000000000000000000050 /* Player */); path = Wamda; sourceTree = "<group>"; };
+		AA0000000000000000000027 = {isa = PBXGroup; children = (AA0000000000000000000023 /* Settings.swift */, AA0000000000000000000025 /* AddonModels.swift */, AA0000000000000000000065 /* ProfileAvatarImages.swift */, BB0000000000000000000001 /* StreamRanking.swift */); path = Models; sourceTree = "<group>"; };
+		AA0000000000000000000034 = {isa = PBXGroup; children = (AA0000000000000000000028 /* AppStore.swift */, AA0000000000000000000030 /* AddonClient.swift */, AA0000000000000000000032 /* AccountServices.swift */, AA0000000000000000000063 /* TraktService.swift */, BB0000000000000000000003 /* ProfileSecurity.swift */, BB0000000000000000000005 /* TopShelfShared.swift */, BB0000000000000000000007 /* Artwork.swift */, BB0000000000000000000009 /* CalendarService.swift */, BB0000000000000000000011 /* RatingsService.swift */, CC0000000000000000000001 /* DiscoveryService.swift */); path = Services; sourceTree = "<group>"; };
+		AA0000000000000000000047 = {isa = PBXGroup; children = (AA0000000000000000000035 /* RootView.swift */, AA0000000000000000000037 /* HomeView.swift */, AA0000000000000000000039 /* BrowseViews.swift */, AA0000000000000000000041 /* DetailView.swift */, AA0000000000000000000043 /* SettingsView.swift */, AA0000000000000000000045 /* Components.swift */, BB0000000000000000000013 /* CalendarStatsViews.swift */, BB0000000000000000000015 /* PINLockView.swift */); path = Views; sourceTree = "<group>"; };
+		AA0000000000000000000050 = {isa = PBXGroup; children = (AA0000000000000000000048 /* PlayerEngine.swift */); path = Player; sourceTree = "<group>"; };
+		AA0000000000000000000012 = {isa = PBXGroup; children = (AA0000000000000000000051 /* Wamda */, AA0000000000000000000013 /* Products */, BB0000000000000000000017 /* WamdaTopShelf */); sourceTree = "<group>"; };
+		AA0000000000000000000013 = {isa = PBXGroup; children = (AA0000000000000000000014 /* Wamda.app */, BB0000000000000000000021 /* WamdaTopShelf.appex */); name = Products; sourceTree = "<group>"; };
+		BB0000000000000000000017 = {isa = PBXGroup; children = (BB0000000000000000000018 /* TopShelfProvider.swift */, BB0000000000000000000019 /* Info.plist */, BB0000000000000000000020 /* WamdaTopShelf.entitlements */); path = WamdaTopShelf; sourceTree = "<group>"; };
+/* End PBXGroup section */
+
+/* Begin PBXSourcesBuildPhase section */
+		AA0000000000000000000003 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (AA0000000000000000000016 /* WamdaApp.swift in Sources */, AA0000000000000000000018 /* Localization.swift in Sources */, AA0000000000000000000024 /* Settings.swift in Sources */, AA0000000000000000000026 /* AddonModels.swift in Sources */, AA0000000000000000000066 /* ProfileAvatarImages.swift in Sources */, AA0000000000000000000029 /* AppStore.swift in Sources */, AA0000000000000000000031 /* AddonClient.swift in Sources */, AA0000000000000000000033 /* AccountServices.swift in Sources */, AA0000000000000000000064 /* TraktService.swift in Sources */, AA0000000000000000000036 /* RootView.swift in Sources */, AA0000000000000000000038 /* HomeView.swift in Sources */, AA0000000000000000000040 /* BrowseViews.swift in Sources */, AA0000000000000000000042 /* DetailView.swift in Sources */, AA0000000000000000000044 /* SettingsView.swift in Sources */, AA0000000000000000000046 /* Components.swift in Sources */, AA0000000000000000000049 /* PlayerEngine.swift in Sources */, BB0000000000000000000002 /* StreamRanking.swift in Sources */, BB0000000000000000000004 /* ProfileSecurity.swift in Sources */, BB0000000000000000000006 /* TopShelfShared.swift in Sources */, BB0000000000000000000008 /* Artwork.swift in Sources */, BB0000000000000000000010 /* CalendarService.swift in Sources */, BB0000000000000000000012 /* RatingsService.swift in Sources */, BB0000000000000000000014 /* CalendarStatsViews.swift in Sources */, BB0000000000000000000016 /* PINLockView.swift in Sources */, CC0000000000000000000002 /* DiscoveryService.swift in Sources */); runOnlyForDeploymentPostprocessing = 0; };
+		BB0000000000000000000025 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (BB0000000000000000000022 /* TopShelfProvider.swift in Sources */, BB0000000000000000000023 /* TopShelfShared.swift in Sources */); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXResourcesBuildPhase section */
+		AA0000000000000000000004 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (AA0000000000000000000022 /* Assets.xcassets in Resources */); runOnlyForDeploymentPostprocessing = 0; };
+		BB0000000000000000000027 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		AA0000000000000000000005 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (AA0000000000000000000062 /* AetherEngine in Frameworks */,); runOnlyForDeploymentPostprocessing = 0; };
+		BB0000000000000000000026 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXFrameworksBuildPhase section */
+
+
+/* Begin PBXCopyFilesBuildPhase section */
+		BB0000000000000000000028 = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				BB0000000000000000000024 /* WamdaTopShelf.appex in Embed App Extensions */,
+			);
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXContainerItemProxy section */
+		BB0000000000000000000031 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AA0000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = BB0000000000000000000029;
+			remoteInfo = WamdaTopShelf;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXTargetDependency section */
+		BB0000000000000000000030 = {
+			isa = PBXTargetDependency;
+			target = BB0000000000000000000029 /* WamdaTopShelf */;
+			targetProxy = BB0000000000000000000031 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin PBXNativeTarget section */
+		AA0000000000000000000002 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA0000000000000000000007 /* Build configuration list for PBXNativeTarget "Wamda" */;
+			buildPhases = (
+				AA0000000000000000000003 /* Sources */,
+				AA0000000000000000000005 /* Frameworks */,
+				AA0000000000000000000004 /* Resources */,
+				BB0000000000000000000028 /* Embed App Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				BB0000000000000000000030 /* PBXTargetDependency */,
+			);
+			name = Wamda;
+			packageProductDependencies = (
+				AA0000000000000000000061 /* AetherEngine */,
+			);
+			productName = Wamda;
+			productReference = AA0000000000000000000014 /* Wamda.app */;
+			productType = "com.apple.product-type.application";
+		};
+		BB0000000000000000000029 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BB0000000000000000000032 /* Build configuration list for PBXNativeTarget "WamdaTopShelf" */;
+			buildPhases = (
+				BB0000000000000000000025 /* Sources */,
+				BB0000000000000000000026 /* Frameworks */,
+				BB0000000000000000000027 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = WamdaTopShelf;
+			productName = WamdaTopShelf;
+			productReference = BB0000000000000000000021 /* WamdaTopShelf.appex */;
+			productType = "com.apple.product-type.tv-app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		AA0000000000000000000001 = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					AA0000000000000000000002 = {
+						CreatedOnToolsVersion = 27.0;
+					};
+					BB0000000000000000000029 = {
+						CreatedOnToolsVersion = 27.0;
+					};
+				};
+			};
+			buildConfigurationList = AA0000000000000000000006 /* Build configuration list for PBXProject "Wamda" */;
+			compatibilityVersion = "Xcode 16.0";
+			developmentRegion = ar;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				ar,
+				en,
+				Base,
+			);
+			mainGroup = AA0000000000000000000012;
+			packageReferences = (
+				AA0000000000000000000060 /* XCRemoteSwiftPackageReference "AetherEngine" */,
+			);
+			productRefGroup = AA0000000000000000000013 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				AA0000000000000000000002 /* Wamda */,
+				BB0000000000000000000029 /* WamdaTopShelf */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXBuildFile section (package products) */
+		AA0000000000000000000062 = {isa = PBXBuildFile; productRef = AA0000000000000000000061 /* AetherEngine */; };
+/* End PBXBuildFile section (package products) */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		AA0000000000000000000060 /* XCRemoteSwiftPackageReference "AetherEngine" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/superuser404notfound/AetherEngine";
+			requirement = {
+				kind = exactVersion;
+				version = 7.84.0;
+			};
+			traits = (
+				DolbyVisionFelCurves,
+				DolbyVisionStillReshaping,
+			);
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		AA0000000000000000000061 /* AetherEngine */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA0000000000000000000060 /* XCRemoteSwiftPackageReference "AetherEngine" */;
+			productName = AetherEngine;
+		};
+/* End XCSwiftPackageProductDependency section */
+
+/* Begin XCBuildConfiguration section */
+		AA0000000000000000000008 = {isa = XCBuildConfiguration; buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.4;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				SDKROOT = appletvos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = 17.4;
+			}; name = Debug; };
+		AA0000000000000000000009 = {isa = XCBuildConfiguration; buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				COPY_PHASE_STRIP = NO;
+				ENABLE_NS_ASSERTIONS = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				VALIDATE_PRODUCT = YES;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.4;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				SDKROOT = appletvos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = 17.4;
+			}; name = Release; };
+		AA0000000000000000000010 = {isa = XCBuildConfiguration; buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = NO;
+				CODE_SIGN_ENTITLEMENTS = Wamda/Wamda.entitlements;
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Wamda/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.rakan.wamda;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = 17.4;
+			}; name = Debug; };
+		AA0000000000000000000011 = {isa = XCBuildConfiguration; buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = NO;
+				CODE_SIGN_ENTITLEMENTS = Wamda/Wamda.entitlements;
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Wamda/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.rakan.wamda;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = 17.4;
+			}; name = Release; };
+		BB0000000000000000000033 = {isa = XCBuildConfiguration; buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = WamdaTopShelf/WamdaTopShelf.entitlements;
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = WamdaTopShelf/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.rakan.wamda.TopShelf;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = 17.4;
+			}; name = Debug; };
+		BB0000000000000000000034 = {isa = XCBuildConfiguration; buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = WamdaTopShelf/WamdaTopShelf.entitlements;
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = WamdaTopShelf/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.rakan.wamda.TopShelf;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = 17.4;
+			}; name = Release; };
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AA0000000000000000000006 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0000000000000000000008 /* Debug */,
+				AA0000000000000000000009 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA0000000000000000000007 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0000000000000000000010 /* Debug */,
+				AA0000000000000000000011 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+		BB0000000000000000000032 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BB0000000000000000000033 /* Debug */,
+				BB0000000000000000000034 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+	};
+	rootObject = AA0000000000000000000001 /* Project object */;
+}
