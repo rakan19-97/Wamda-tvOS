@@ -27,6 +27,7 @@ struct CalendarEntry: Identifiable, Hashable {
 }
 
 enum CalendarService {
+    @MainActor
     static func upcoming(store: AppStore, days: Int = 14) async
         -> [CalendarEntry] {
         let now = Date()
@@ -134,6 +135,12 @@ enum CalendarService {
             .filter { $0.identifier.hasPrefix("wamda.episode.") }
             .map { $0.identifier }
         center.removePendingNotificationRequests(withIdentifiers: ours)
+        #if os(tvOS)
+        // tvOS has no user-notification presentation (title/body/sound
+        // are unavailable); upcoming episodes stay in-app only.
+        _ = enabled
+        return
+        #else
         guard enabled, await authorizationGranted() else { return }
 
         for entry in entries.prefix(40) where entry.airDate > Date() {
@@ -153,5 +160,6 @@ enum CalendarService {
                 content: content, trigger: trigger)
             try? await center.add(request)
         }
+        #endif
     }
 }

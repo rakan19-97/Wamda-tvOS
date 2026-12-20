@@ -3,6 +3,7 @@ import Foundation
 /// Central app state: profiles (each with own settings/library/collections),
 /// installed add-ons, and persistence. Settings mirror the active profile so
 /// views can bind directly to `store.settings`.
+@MainActor
 final class AppStore: ObservableObject {
     @Published var profiles: [Profile] {
         didSet { persist() }

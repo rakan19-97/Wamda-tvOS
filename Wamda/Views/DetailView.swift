@@ -1043,7 +1043,7 @@ struct DetailView: View {
 
     private func streamRow(_ ranked: RankedStream) -> some View {
         let stream = ranked.stream
-        HStack(spacing: 20) {
+        return HStack(spacing: 20) {
         Button {
             playStream(stream, addonName: ranked.addonName)
         } label: {

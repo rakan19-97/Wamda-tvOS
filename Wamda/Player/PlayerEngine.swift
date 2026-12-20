@@ -251,8 +251,10 @@ struct PlayerView: View {
     @State private var didFallback = false
     @State private var resumeSeconds: Double
 
-    init(request: PlaybackRequest) {
+    init(request: PlaybackRequest,
+         onSkipToNextEpisode: (() -> Void)? = nil) {
         self.request = request
+        self.onSkipToNextEpisode = onSkipToNextEpisode
         _resumeSeconds = State(initialValue: request.resumeSeconds)
     }
     @State private var failureMessage: String?
@@ -1524,6 +1526,7 @@ struct NativePlayerView: UIViewControllerRepresentable {
 /// One AetherEngine for the app's lifetime, per the host guide: reuse it
 /// for every title instead of rebuilding the audio session and display
 /// criteria controller per playback.
+@MainActor
 final class RemuxEngineHost {
     static let shared = RemuxEngineHost()
     let engine: AetherEngine?
@@ -1712,10 +1715,10 @@ struct RemuxPlayerView: View {
             options.forwardBufferSegments =
                 BufferSizeChoice.maximum.forwardBufferSegments
             options.sessionCacheByteBudget =
-                BufferSizeChoice.maximum.sessionCacheByteBudget
+                Int(BufferSizeChoice.maximum.sessionCacheByteBudget)
         } else {
             options.forwardBufferSegments = settings.bufferSize.forwardBufferSegments
-            options.sessionCacheByteBudget = settings.bufferSize.sessionCacheByteBudget
+            options.sessionCacheByteBudget = Int(settings.bufferSize.sessionCacheByteBudget)
         }
         options.retainsSessionCacheAfterStop = true
 
