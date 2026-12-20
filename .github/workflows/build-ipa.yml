@@ -31,8 +31,8 @@ jobs:
 
       - name: Generate app icon from base64
         run: |
-          base64 -d Assets/icon-square.jpg.b64 > /tmp/icon-square.jpg
-          base64 -d Assets/icon-wide.jpg.b64 > /tmp/icon-wide.jpg
+          base64 -D -i Assets/icon-square.jpg.b64 -o /tmp/icon-square.jpg
+          base64 -D -i Assets/icon-wide.jpg.b64 -o /tmp/icon-wide.jpg
           BRAND="Wamda/Assets.xcassets/AppIcon.brandassets"
           sips -s format png -z 240 400 /tmp/icon-wide.jpg \
             --out "$BRAND/App Icon.imagestack/Layer 1.imagestacklayer/layer.png"
