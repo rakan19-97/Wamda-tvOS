@@ -42,6 +42,10 @@ final class AppStore: ObservableObject {
     @Published var isGuestMode = false
     /// Cinema mode session state (settings toggle seeds it).
     @Published var cinemaModeActive = false
+    /// One-shot navigation requests (onboarding "add add-on" button):
+    /// RootView/SettingsView consume and clear these.
+    @Published var requestedAppSection: String?
+    @Published var requestedSettingsSection: String?
 
     /// Trakt engine bridging Wamda <-> Trakt <-> Infuse progress.
     let trakt = TraktService.shared

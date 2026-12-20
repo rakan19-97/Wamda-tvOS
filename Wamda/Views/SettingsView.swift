@@ -17,6 +17,9 @@ struct SettingsView: View {
     @State private var isImportingAddon = false
     @State private var pinInput = ""
     @State private var omdbKeyInput = ""
+    @State private var selectedSection: SettingsSection = .profiles
+    @State private var didInitialSection = false
+    @FocusState private var sideFocus: SettingsSection?
 
     var body: some View {
         if store.activeProfile.isKidsProfile
@@ -51,36 +54,108 @@ struct SettingsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    /// Two-pane settings: section list on the side + one section's
+    /// content. The old single long ScrollView trapped tvOS focus
+    /// (user only ever saw language + profile picture); each pane is
+    /// its own focus section so the remote moves list <-> content
+    /// horizontally and scrolls the content vertically.
     private var settingsScroll: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 48) {
-                Text(store.tr("الإعدادات والتخصيص", "Settings & Customization"))
-                    .font(.system(size: 48, weight: .bold,
+        HStack(alignment: .top, spacing: 0) {
+            sectionList
+            Divider()
+                .background(Color.white.opacity(0.08))
+            sectionContent
+        }
+        .onAppear {
+            if let requested = store.requestedSettingsSection,
+               let target = SettingsSection(rawValue: requested) {
+                selectedSection = target
+                store.requestedSettingsSection = nil
+            } else if !didInitialSection, store.addons.isEmpty {
+                // First run: land on Add-ons, the one section that
+                // makes the app show content.
+                selectedSection = .addons
+            }
+            didInitialSection = true
+            sideFocus = selectedSection
+        }
+        .onChange(of: store.requestedSettingsSection) { _, requested in
+            if let requested,
+               let target = SettingsSection(rawValue: requested) {
+                selectedSection = target
+                store.requestedSettingsSection = nil
+            }
+        }
+    }
+
+    private var sectionList: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(store.tr("الإعدادات", "Settings"))
+                    .font(.system(size: 44, weight: .bold,
                                   design: store.settings.fontChoice.design))
                     .foregroundColor(store.palette.primaryText)
-
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 18)
+                ForEach(SettingsSection.allCases) { section in
+                    Button {
+                        selectedSection = section
+                    } label: {
+                        SettingsSectionLabel(
+                            symbol: section.symbol,
+                            title: section.title(store),
+                            isSelected: selectedSection == section,
+                            accent: store.palette.accent,
+                            textColor: store.palette.primaryText)
+                    }
+                    .buttonStyle(.plain)
+                    .focused($sideFocus, equals: section)
+                    .onChange(of: sideFocus) { _, focused in
+                        // Browsing the list previews the section,
+                        // like Apple TV Settings.
+                        if let focused { selectedSection = focused }
+                    }
+                }
                 if let statusMessage {
                     Text(statusMessage)
                         .foregroundColor(store.palette.accent)
-                        .font(.system(size: 26))
+                        .font(.system(size: 24))
+                        .padding(.horizontal, 20)
+                        .padding(.top, 18)
                 }
-
-                profilesSection
-                appearanceSection
-                layoutSection
-                homeSection
-                detailAndSubtitlesSection
-                playbackSection
-                extrasSection
-                syncSection
-                accountsSection
-                addonsSection
-                importExportSection
-                aboutSection
             }
-            .padding(.horizontal, 60)
-            .padding(.vertical, 48)
+            .padding(.horizontal, 28)
+            .padding(.vertical, 44)
         }
+        .frame(width: 460)
+        .background(.ultraThinMaterial.opacity(0.45))
+        .focusSection()
+    }
+
+    private var sectionContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 36) {
+                switch selectedSection {
+                case .profiles: profilesSection
+                case .appearance: appearanceSection
+                case .layout: layoutSection
+                case .home: homeSection
+                case .detail: detailAndSubtitlesSection
+                case .playback: playbackSection
+                case .extras: extrasSection
+                case .sync: syncSection
+                case .accounts: accountsSection
+                case .addons: addonsSection
+                case .importExport: importExportSection
+                case .about: aboutSection
+                }
+            }
+            .padding(.horizontal, 56)
+            .padding(.vertical, 48)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .id(selectedSection)
+        .focusSection()
     }
 
     // MARK: Binding helper
@@ -93,21 +168,37 @@ struct SettingsView: View {
     }
 
     private func sectionTitle(_ arabic: String, _ english: String) -> some View {
-        Text(store.tr(arabic, english))
-            .font(.system(size: 36, weight: .bold))
-            .foregroundColor(store.palette.accent)
+        HStack(spacing: 16) {
+            RoundedRectangle(cornerRadius: 4)
+                .fill(store.palette.accent)
+                .frame(width: 8, height: 44)
+            Text(store.tr(arabic, english))
+                .font(.system(size: 42, weight: .bold,
+                              design: store.settings.fontChoice.design))
+                .foregroundColor(store.palette.primaryText)
+        }
     }
 
     private func row<Content: View>(_ arabic: String, _ english: String,
                                     @ViewBuilder content: () -> Content) -> some View {
         HStack(spacing: 32) {
             Text(store.tr(arabic, english))
-                .font(.system(size: 28))
+                .font(.system(size: 28, weight: .medium))
                 .foregroundColor(store.palette.primaryText)
-                .frame(width: 520, alignment: .leading)
+                .frame(width: 500, alignment: .leading)
             content()
             Spacer()
         }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 18)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(store.palette.surface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20,
+                                     style: .continuous)
+                        .stroke(Color.white.opacity(0.07),
+                                lineWidth: 1)))
     }
 
     // MARK: Profiles
@@ -1364,5 +1455,90 @@ struct SettingsView: View {
                     .cornerRadius(16)
             }
         }
+    }
+}
+
+
+/// Settings sections for the two-pane layout.
+enum SettingsSection: String, CaseIterable, Identifiable {
+    case profiles, appearance, layout, home, detail, playback,
+         extras, sync, accounts, addons, importExport, about
+    var id: String { rawValue }
+
+    var symbol: String {
+        switch self {
+        case .profiles: return "person.crop.circle.fill"
+        case .appearance: return "paintpalette.fill"
+        case .layout: return "rectangle.grid.2x2.fill"
+        case .home: return "house.fill"
+        case .detail: return "captions.bubble.fill"
+        case .playback: return "play.rectangle.fill"
+        case .extras: return "sparkles"
+        case .sync: return "arrow.triangle.2.circlepath"
+        case .accounts: return "person.badge.key.fill"
+        case .addons: return "puzzlepiece.extension.fill"
+        case .importExport: return "square.and.arrow.up.on.square.fill"
+        case .about: return "info.circle.fill"
+        }
+    }
+
+    @MainActor
+    func title(_ store: AppStore) -> String {
+        switch self {
+        case .profiles: return store.tr("الملفات الشخصية", "Profiles")
+        case .appearance: return store.tr("المظهر واللغة", "Appearance")
+        case .layout: return store.tr("التخطيط والملصقات", "Layout")
+        case .home: return store.tr("الصفحة الرئيسية", "Home Screen")
+        case .detail: return store.tr("التفاصيل والترجمة", "Detail & Subtitles")
+        case .playback: return store.tr("التشغيل", "Playback")
+        case .extras: return store.tr("إضافات مميزة", "Extras")
+        case .sync: return store.tr("المزامنة", "Sync")
+        case .accounts: return store.tr("الحسابات", "Accounts")
+        case .addons: return store.tr("الإضافات", "Add-ons")
+        case .importExport: return store.tr("استيراد / تصدير", "Import / Export")
+        case .about: return store.tr("حول", "About")
+        }
+    }
+}
+
+/// Side-list row with tvOS focus scale + accent glow.
+struct SettingsSectionLabel: View {
+    @Environment(\.isFocused) private var isFocused
+    let symbol: String
+    let title: String
+    let isSelected: Bool
+    let accent: Color
+    let textColor: Color
+
+    var body: some View {
+        HStack(spacing: 16) {
+            Image(systemName: symbol)
+                .font(.system(size: 26))
+                .frame(width: 42)
+            Text(title)
+                .font(.system(size: 29,
+                              weight: isSelected || isFocused
+                                  ? .bold : .medium))
+            Spacer(minLength: 0)
+            if isSelected {
+                Image(systemName: "chevron.backward")
+                    .font(.system(size: 20, weight: .bold))
+                    .opacity(0.8)
+            }
+        }
+        .foregroundColor(isFocused ? .black
+                         : (isSelected ? accent : textColor))
+        .padding(.horizontal, 22)
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(isFocused ? accent
+                      : (isSelected ? accent.opacity(0.16)
+                         : Color.clear)))
+        .shadow(color: isFocused ? accent.opacity(0.55) : .clear,
+                radius: 18, y: 4)
+        .scaleEffect(isFocused ? 1.03 : 1.0)
+        .animation(.easeOut(duration: 0.18), value: isFocused)
     }
 }

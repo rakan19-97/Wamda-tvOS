@@ -49,13 +49,7 @@ struct HomeView: View {
     var body: some View {
         Group {
             if store.enabledAddons.isEmpty {
-                EmptyStateView(
-                    title: store.tr("ومضة جاهزة، بانتظار إضافاتك",
-                                    "Wamda is ready — waiting for your add-ons"),
-                    message: store.tr(
-                        "التطبيق يأتي فارغًا بدون أي مصادر. روح للإعدادات ← الإضافات واستورد روابط إضافاتك، وبتظهر كتالوجاتها هنا.",
-                        "The app ships empty with no sources. Go to Settings → Add-ons and import your add-on manifest URLs; their catalogs will appear here.")
-                )
+                onboardingCard
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 44) {
@@ -112,6 +106,7 @@ struct HomeView: View {
                     }
                     .padding(.vertical, 40)
                 }
+                .focusSection()
             }
         }
         .task(id: store.addons.map(\.manifestURL).joined(separator: ",")) {
@@ -148,7 +143,7 @@ struct HomeView: View {
                     startPoint: .center, endPoint: .bottom)
                 VStack(alignment: .leading, spacing: 12) {
                     Text(meta.name)
-                        .font(.system(size: 56, weight: .bold,
+                        .font(.system(size: 64, weight: .bold,
                                       design: store.settings.fontChoice.design))
                         .foregroundColor(.white)
                     if let description = meta.description {
@@ -164,6 +159,92 @@ struct HomeView: View {
             .padding(.horizontal, 60)
         }
         .buttonStyle(.card)
+    }
+
+    /// First-run welcome: Wamda ships empty (Origin-style), so the
+    /// one thing a new user must do is add an add-on. Big glass card,
+    /// numbered steps, and a button that jumps straight to
+    /// Settings -> Add-ons with the manifest field ready.
+    private var onboardingCard: some View {
+        VStack(spacing: 36) {
+            ZStack {
+                Circle()
+                    .fill(store.palette.accent.opacity(0.18))
+                    .frame(width: 170, height: 170)
+                Image(systemName: "sparkles")
+                    .font(.system(size: 84, weight: .semibold))
+                    .foregroundColor(store.palette.accent)
+            }
+            VStack(spacing: 14) {
+                Text(store.tr("أهلًا بك في ومضة",
+                              "Welcome to Wamda"))
+                    .font(.system(size: 60, weight: .bold,
+                                  design: store.settings
+                                      .fontChoice.design))
+                    .foregroundColor(store.palette.primaryText)
+                Text(store.tr(
+                    "ومضة تجي فارغة بدون أي محتوى أو مصادر — مثل Stremio Origin. المحتوى يجي من إضافاتك أنت، وبمجرد ما تضيف إضافة بتظهر كتالوجاتها وأفلامها ومسلسلاتها هنا.",
+                    "Wamda ships empty with no content or sources — like Stremio Origin. Content comes from your own add-ons; once you add one, its catalogs, movies and shows appear here."))
+                    .font(.system(size: 30))
+                    .foregroundColor(store.palette.secondaryText)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 1250)
+            }
+            VStack(alignment: .leading, spacing: 18) {
+                onboardingStep(1, store.tr(
+                    "انسخ رابط manifest الإضافة من حسابك (ينتهي بـ manifest.json)",
+                    "Copy your add-on manifest URL (ends in manifest.json)"))
+                onboardingStep(2, store.tr(
+                    "الصقه في قسم الإضافات واضغط استيراد",
+                    "Paste it in the Add-ons section and tap Import"))
+                onboardingStep(3, store.tr(
+                    "ارجع للرئيسية وبتشوف المحتوى جاهز",
+                    "Come back Home and your content is ready"))
+            }
+            Button {
+                store.requestedSettingsSection = "addons"
+                store.requestedAppSection = "settings"
+            } label: {
+                Label(store.tr("إضافة إضافة", "Add an Add-on"),
+                      systemImage: "puzzlepiece.extension.fill")
+                    .font(.system(size: 34, weight: .bold))
+                    .padding(.horizontal, 48)
+                    .padding(.vertical, 22)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(store.palette.accent)
+            Text("https://…/manifest.json")
+                .font(.system(size: 24, design: .monospaced))
+                .foregroundColor(store.palette.secondaryText)
+        }
+        .padding(64)
+        .background(
+            RoundedRectangle(cornerRadius: 36, style: .continuous)
+                .fill(.ultraThinMaterial.opacity(0.65))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 36,
+                                     style: .continuous)
+                        .stroke(store.palette.accent.opacity(0.35),
+                                lineWidth: 2)))
+        .shadow(color: store.palette.accent.opacity(0.25),
+                radius: 40, y: 16)
+        .padding(.horizontal, 120)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .focusSection()
+    }
+
+    private func onboardingStep(_ number: Int,
+                                _ text: String) -> some View {
+        HStack(spacing: 20) {
+            Text("\(number)")
+                .font(.system(size: 28, weight: .bold))
+                .foregroundColor(.black)
+                .frame(width: 52, height: 52)
+                .background(Circle().fill(store.palette.accent))
+            Text(text)
+                .font(.system(size: 30))
+                .foregroundColor(store.palette.primaryText)
+        }
     }
 
     private func rowTitle(_ row: HomeRowConfig) -> String {

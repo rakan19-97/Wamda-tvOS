@@ -67,7 +67,21 @@ struct RootView: View {
                     }
                 }
             }
-            .background(store.palette.background.ignoresSafeArea())
+            .background(
+                ZStack {
+                    store.palette.background
+                    RadialGradient(
+                        colors: [store.palette.accent.opacity(0.20),
+                                 .clear],
+                        center: .topTrailing,
+                        startRadius: 60, endRadius: 1150)
+                    LinearGradient(
+                        colors: [.clear,
+                                 Color.black.opacity(0.45)],
+                        startPoint: .center,
+                        endPoint: .bottom)
+                }
+                .ignoresSafeArea())
             .overlay(alignment: .top) {
                 if let message = store.externalPlaybackMessage {
                     HStack(spacing: 20) {
@@ -93,6 +107,13 @@ struct RootView: View {
             }
             .navigationDestination(item: $deepLinkDetail) { meta in
                 DetailView(preview: meta)
+            }
+            .onChange(of: store.requestedAppSection) { _, requested in
+                if let requested,
+                   let target = AppSection(rawValue: requested) {
+                    section = target
+                    store.requestedAppSection = nil
+                }
             }
             .onChange(of: store.pendingDetail) { _, pending in
                 if let pending {
@@ -231,8 +252,14 @@ struct RootView: View {
         }
         .padding(.horizontal, 36)
         .padding(.vertical, 48)
-        .frame(width: 340)
-        .background(store.palette.surface.opacity(0.5))
+        .frame(width: 350)
+        .background(.ultraThinMaterial.opacity(0.55))
+        .overlay(alignment: .trailing) {
+            Rectangle()
+                .fill(Color.white.opacity(0.08))
+                .frame(width: 1)
+        }
+        .focusSection()
     }
 
     private var topBar: some View {
@@ -295,21 +322,16 @@ struct RootView: View {
         Button {
             section = item
         } label: {
-            HStack(spacing: 14) {
-                Image(systemName: item.symbol)
-                if showTitle {
-                    Text(item.title(store))
-                }
-            }
-            .font(.system(size: 28 * store.settings.textSize.scale,
-                          weight: section == item ? .bold : .regular,
-                          design: store.settings.fontChoice.design))
-            .foregroundColor(section == item
-                             ? store.palette.accent
-                             : store.palette.primaryText)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
+            NavButtonLabel(
+                symbol: item.symbol,
+                title: showTitle ? item.title(store) : nil,
+                isSelected: section == item,
+                accent: store.palette.accent,
+                textColor: store.palette.primaryText,
+                fontSize: 28 * store.settings.textSize.scale,
+                design: store.settings.fontChoice.design)
         }
+        .buttonStyle(.plain)
     }
 }
 
@@ -399,5 +421,47 @@ struct ScreensaverView: View {
                 }
             }
         }
+    }
+}
+
+
+/// Sidebar/top-bar item with tvOS focus scale + accent glow.
+struct NavButtonLabel: View {
+    @Environment(\.isFocused) private var isFocused
+    let symbol: String
+    let title: String?
+    let isSelected: Bool
+    let accent: Color
+    let textColor: Color
+    let fontSize: CGFloat
+    let design: Font.Design
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: symbol)
+                .frame(width: 40)
+            if let title {
+                Text(title)
+                Spacer(minLength: 0)
+            }
+        }
+        .font(.system(size: fontSize,
+                      weight: isSelected || isFocused ? .bold : .regular,
+                      design: design))
+        .foregroundColor(isFocused ? .black
+                         : (isSelected ? accent : textColor))
+        .padding(.horizontal, 22)
+        .padding(.vertical, 14)
+        .frame(maxWidth: title == nil ? nil : .infinity,
+               alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(isFocused ? accent
+                      : (isSelected ? accent.opacity(0.16)
+                         : Color.clear)))
+        .shadow(color: isFocused ? accent.opacity(0.55) : .clear,
+                radius: 18, y: 4)
+        .scaleEffect(isFocused ? 1.04 : 1.0)
+        .animation(.easeOut(duration: 0.18), value: isFocused)
     }
 }

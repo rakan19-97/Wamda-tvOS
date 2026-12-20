@@ -120,6 +120,7 @@ struct DiscoverView: View {
                     }
                     .padding(.vertical, 40)
                 }
+                .focusSection()
             }
         }
         .task(id: store.addons.map(\.manifestURL)
@@ -246,6 +247,7 @@ struct LibraryView: View {
                     }
                     .padding(.vertical, 40)
                 }
+                .focusSection()
             }
         }
     }
@@ -327,6 +329,7 @@ struct SearchView: View {
                     .padding(.horizontal, 60)
                     .padding(.vertical, 24)
                 }
+                .focusSection()
             }
         }
     }
@@ -446,6 +449,7 @@ struct MyListView: View {
                     .padding(.horizontal, 60)
                     .padding(.vertical, 48)
                 }
+                .focusSection()
             }
         }
     }
@@ -503,6 +507,7 @@ struct PersonWorksView: View {
             }
             .padding(60)
         }
+        .focusSection()
         .background(store.palette.background.ignoresSafeArea())
         .task {
             works = await DiscoveryService.personWorks(
@@ -574,6 +579,7 @@ struct ServerComparisonView: View {
             }
             .padding(56)
         }
+        .focusSection()
         .background(store.palette.background.ignoresSafeArea())
     }
 
@@ -736,6 +742,7 @@ struct TonightView: View {
             }
             .padding(60)
         }
+        .focusSection()
         .background(store.palette.background.ignoresSafeArea())
     }
 }

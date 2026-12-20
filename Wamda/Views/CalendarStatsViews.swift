@@ -86,6 +86,7 @@ struct CalendarView: View {
             .padding(.horizontal, 60)
             .padding(.vertical, 48)
         }
+        .focusSection()
         .task { await load() }
     }
 
@@ -171,6 +172,7 @@ struct StatsView: View {
                     .font(.system(size: 48, weight: .bold,
                                   design: store.settings.fontChoice.design))
                     .foregroundColor(store.palette.primaryText)
+                    .focusable()
 
                 Text(store.tr("في ومضة (هذا الملف)",
                               "In Wamda (this profile)"))
@@ -268,6 +270,7 @@ struct StatsView: View {
             .padding(.horizontal, 60)
             .padding(.vertical, 48)
         }
+        .focusSection()
         .task {
             traktStats = await store.trakt.fetchStats()
         }

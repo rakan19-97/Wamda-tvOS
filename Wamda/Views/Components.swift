@@ -132,13 +132,22 @@ struct PosterCard: View {
                     title: meta.name
                 )
                 .frame(width: width, height: height)
-                .cornerRadius(16)
+                .clipShape(RoundedRectangle(cornerRadius: 20,
+                                            style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20,
+                                     style: .continuous)
+                        .stroke(Color.white.opacity(0.10),
+                                lineWidth: 1))
+                .shadow(color: .black.opacity(0.45),
+                        radius: 16, y: 8)
 
                 badges
                     .padding(10)
             }
             Text(meta.name)
-                .font(.system(size: 24 * store.settings.textSize.scale,
+                .font(.system(size: 25 * store.settings.textSize.scale,
+                              weight: .semibold,
                               design: store.settings.fontChoice.design))
                 .lineLimit(1)
                 .foregroundColor(store.palette.primaryText)
@@ -199,12 +208,17 @@ struct PosterRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(title)
-                .font(.system(size: 34 * store.settings.textSize.scale,
-                              weight: .bold,
-                              design: store.settings.fontChoice.design))
-                .foregroundColor(store.palette.primaryText)
-                .padding(.horizontal, 60)
+            HStack(spacing: 14) {
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(store.palette.accent)
+                    .frame(width: 7, height: 38)
+                Text(title)
+                    .font(.system(size: 36 * store.settings.textSize.scale,
+                                  weight: .bold,
+                                  design: store.settings.fontChoice.design))
+                    .foregroundColor(store.palette.primaryText)
+            }
+            .padding(.horizontal, 60)
 
             if items.isEmpty {
                 Text(store.tr("لا يوجد محتوى بعد", "Nothing here yet"))
@@ -225,6 +239,7 @@ struct PosterRow: View {
                     .padding(.horizontal, 60)
                     .padding(.vertical, 20)
                 }
+                .focusSection()
             }
         }
         .onChange(of: focusedID) { _, newValue in
@@ -254,7 +269,17 @@ struct EmptyStateView: View {
                 .foregroundColor(store.palette.secondaryText)
                 .frame(maxWidth: 900)
         }
-        .padding(60)
+        .padding(64)
+        .background(
+            RoundedRectangle(cornerRadius: 32, style: .continuous)
+                .fill(.ultraThinMaterial.opacity(0.55))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 32,
+                                     style: .continuous)
+                        .stroke(Color.white.opacity(0.08),
+                                lineWidth: 1)))
+        .padding(.horizontal, 140)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .focusSection()
     }
 }

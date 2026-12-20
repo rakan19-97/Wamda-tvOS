@@ -161,6 +161,7 @@ struct DetailView: View {
                 .padding(.horizontal, 60)
                 .padding(.vertical, 40)
             }
+            .focusSection()
         }
         .background(store.palette.background.ignoresSafeArea())
         .fullScreenCover(item: $playback) { request in
@@ -536,6 +537,7 @@ struct DetailView: View {
                 }
                 .padding(.vertical, 8)
             }
+            .focusSection()
 
             // Horizontal landscape episode cards (reference layout).
             ScrollView(.horizontal, showsIndicators: false) {
@@ -546,6 +548,7 @@ struct DetailView: View {
                 }
                 .padding(.vertical, 12)
             }
+            .focusSection()
         }
     }
 
@@ -742,6 +745,7 @@ struct DetailView: View {
                     }
                     .padding(.vertical, 10)
                 }
+                .focusSection()
             }
         }
     }
