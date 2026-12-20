@@ -362,6 +362,7 @@ struct SearchView: View {
 enum MyListSort: String, CaseIterable, Identifiable {
     case recentlyAdded, title, year, rating
     var id: String { rawValue }
+    @MainActor
     func label(_ store: AppStore) -> String {
         switch self {
         case .recentlyAdded:

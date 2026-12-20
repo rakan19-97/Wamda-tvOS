@@ -17,6 +17,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         }
     }
 
+    @MainActor
     func title(_ store: AppStore) -> String {
         switch self {
         case .home: return store.tr("الرئيسية", "Home")
