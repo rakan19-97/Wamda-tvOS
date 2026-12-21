@@ -8,13 +8,6 @@
       "size": "400x240"
     },
     {
-      "filename": "App Icon.imagestack",
-      "idiom": "tv",
-      "role": "primary-app-icon",
-      "scale": "2x",
-      "size": "400x240"
-    },
-    {
       "filename": "App Icon - Large.imagestack",
       "idiom": "tv",
       "role": "primary-app-icon",
@@ -29,24 +22,10 @@
       "size": "1920x720"
     },
     {
-      "filename": "Top Shelf Image.imageset",
-      "idiom": "tv",
-      "role": "top-shelf-image",
-      "scale": "2x",
-      "size": "1920x720"
-    },
-    {
       "filename": "Top Shelf Image Wide.imageset",
       "idiom": "tv",
       "role": "top-shelf-image-wide",
       "scale": "1x",
-      "size": "2320x720"
-    },
-    {
-      "filename": "Top Shelf Image Wide.imageset",
-      "idiom": "tv",
-      "role": "top-shelf-image-wide",
-      "scale": "2x",
       "size": "2320x720"
     }
   ],

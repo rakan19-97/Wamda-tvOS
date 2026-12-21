@@ -33,7 +33,7 @@ import ImageIO
 // - Cache keys use a coarse size bucket, so near-identical display
 //   sizes share one decoded bitmap.
 
-enum ArtworkKind {
+enum ArtworkKind: Sendable {
     case poster, backdrop
 }
 
@@ -41,20 +41,20 @@ enum ArtworkURL {
     // Also matches TMDB crop sizes used for episode stills, e.g.
     // /t/p/w500_and_h282_face/… and /t/p/w227_and_h127_bestv2/… —
     // the old pattern missed those, so stills stayed low-res.
-    private static let tmdbRegex = try? NSRegularExpression(
+    nonisolated(unsafe) private static let tmdbRegex = try? NSRegularExpression(
         pattern: #"/t/p/(w\d+|h\d+|original|w\d+_and_h\d+[a-z0-9_]*)/"#)
     /// Amazon image sizing tokens: _SX300_ / _SY450_ / _UX182_ …
-    private static let amazonRegex = try? NSRegularExpression(
+    nonisolated(unsafe) private static let amazonRegex = try? NSRegularExpression(
         pattern: #"_(SX|SY|UX|UY)\d+_"#)
     /// Google-hosted sizing suffix: =w500-h750 / =s500 …
-    private static let googleRegex = try? NSRegularExpression(
+    nonisolated(unsafe) private static let googleRegex = try? NSRegularExpression(
         pattern: #"=[wsh]\d+(-[a-z0-9-]+)?$"#)
     /// Query-param sizing: ?width=300 / &w=300 …
-    private static let querySizeRegex = try? NSRegularExpression(
+    nonisolated(unsafe) private static let querySizeRegex = try? NSRegularExpression(
         pattern: #"([?&](?:width|w)=)\d+"#)
-    private static let metahubRegex = try? NSRegularExpression(
+    nonisolated(unsafe) private static let metahubRegex = try? NSRegularExpression(
         pattern: #"/(poster|background)/(small|medium|large)/"#)
-    private static let genericRegex = try? NSRegularExpression(
+    nonisolated(unsafe) private static let genericRegex = try? NSRegularExpression(
         pattern: #"/(w\d{3,4}|original)/"#)
 
     static func upgraded(_ urlString: String?,
@@ -155,7 +155,7 @@ enum ArtworkURL {
 }
 
 /// Downsampling image cache: decode at (roughly) display size.
-final class ArtworkImageCache {
+final class ArtworkImageCache: @unchecked Sendable {
     static let shared = ArtworkImageCache()
     private let cache = NSCache<NSString, UIImage>()
     private let session: URLSession
@@ -206,38 +206,52 @@ final class ArtworkImageCache {
         if let cached = cache.object(forKey: key as NSString) {
             return cached
         }
-        let task: Task<UIImage?, Never>
-        lock.lock()
-        if let existing = inFlight[key] {
-            task = existing
-            lock.unlock()
-            return await task.value
-        }
-        if let failedAt = failures[urlString],
-           Date().timeIntervalSince(failedAt) < Self.failureTTL {
-            lock.unlock()
-            return nil
+        // NSLock.lock()/unlock() are unavailable from async contexts
+        // (noasync); withLock is the async-safe scoped form (tvOS 16+).
+        // The lock is never held across an await.
+        enum Lookup {
+            case existing(Task<UIImage?, Never>)
+            case recentlyFailed
+            case started(Task<UIImage?, Never>)
         }
         let bucket = Self.bucket(for: maxPixelSize)
-        task = Task.detached(priority: .userInitiated) { [session] in
-            await Self.fetch(session: session, urlString: urlString,
-                             maxPixelSize: CGFloat(bucket))
+        let lookup: Lookup = lock.withLock {
+            if let existing = inFlight[key] {
+                return .existing(existing)
+            }
+            if let failedAt = failures[urlString],
+               Date().timeIntervalSince(failedAt) < Self.failureTTL {
+                return .recentlyFailed
+            }
+            let task = Task.detached(priority: .userInitiated) { [session = self.session] in
+                await Self.fetch(session: session, urlString: urlString,
+                                 maxPixelSize: CGFloat(bucket))
+            }
+            inFlight[key] = task
+            return .started(task)
         }
-        inFlight[key] = task
-        lock.unlock()
+        let task: Task<UIImage?, Never>
+        switch lookup {
+        case .existing(let existing):
+            return await existing.value
+        case .recentlyFailed:
+            return nil
+        case .started(let started):
+            task = started
+        }
 
         let image = await task.value
-        lock.lock()
-        inFlight.removeValue(forKey: key)
-        if let image {
-            let cost = Int(image.size.width * image.size.height * 4)
-            cache.setObject(image, forKey: key as NSString, cost: cost)
-            failures.removeValue(forKey: urlString)
-        } else {
-            if failures.count > 400 { failures.removeAll() }
-            failures[urlString] = Date()
+        lock.withLock {
+            inFlight.removeValue(forKey: key)
+            if let image {
+                let cost = Int(image.size.width * image.size.height * 4)
+                cache.setObject(image, forKey: key as NSString, cost: cost)
+                failures.removeValue(forKey: urlString)
+            } else {
+                if failures.count > 400 { failures.removeAll() }
+                failures[urlString] = Date()
+            }
         }
-        lock.unlock()
         return image
     }
 

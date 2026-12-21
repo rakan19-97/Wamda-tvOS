@@ -251,7 +251,7 @@ struct DiscoverView: View {
             return
         }
         bannerTrailer = nil
-        bannerPreviewTask = Task {
+        bannerPreviewTask = Task { @MainActor in
             async let fetchedTrailer = DiscoveryService.directTrailer(
                 for: item, store: store)
             try? await Task.sleep(
@@ -524,7 +524,7 @@ struct SearchView: View {
         .focusSection()
         .defaultFocus($searchFieldFocused, true)
         .onAppear {
-            DispatchQueue.main.async { searchFieldFocused = true }
+            Task { @MainActor in searchFieldFocused = true }
         }
         .onChange(of: query) { _, newValue in
             // Live results while typing/dictating (debounced so
@@ -539,7 +539,7 @@ struct SearchView: View {
                 return
             }
             guard term.count >= 2 else { return }
-            searchTask = Task {
+            searchTask = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 600_000_000)
                 guard !Task.isCancelled else { return }
                 await search(term: term)
@@ -551,7 +551,7 @@ struct SearchView: View {
         searchTask?.cancel()
         let term = query.trimmingCharacters(in: .whitespaces)
         guard !term.isEmpty else { return }
-        searchTask = Task { await search(term: term) }
+        searchTask = Task { @MainActor in await search(term: term) }
     }
 
     private func search(term: String) async {

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import AVFoundation
 import AVKit
 
@@ -136,7 +137,7 @@ struct DetailView: View {
         speedTestText = store.tr(
             "جارٍ سحب عيّنة صغيرة من الرابط لقياس السرعة الفعلية…",
             "Sampling the stream to measure real throughput…")
-        Task {
+        Task { @MainActor in
             let result = await NetworkSpeedTester.measure(
                 url: url, headers: candidate.stream.requestHeaders)
             speedTesting = false
@@ -764,7 +765,7 @@ struct DetailView: View {
                 guard let delay = store.settings
                         .trailerPreviewDelay.seconds,
                       directTrailer != nil else { return }
-                trailerFocusTask = Task {
+                trailerFocusTask = Task { @MainActor in
                     try? await Task.sleep(
                         nanoseconds: UInt64(delay * 1_000_000_000))
                     guard !Task.isCancelled,
@@ -1392,6 +1393,7 @@ struct DetailView: View {
     /// configured Debrid provider (user's own key). Direct streams
     /// pass through unchanged. Progress/errors are Arabic and land
     /// in `debridStatus`; nil means "do not play".
+    @MainActor
     private func debridResolved(_ stream: AddonStream) async
         -> AddonStream? {
         if stream.isPlayable { return stream }
@@ -1445,7 +1447,7 @@ struct DetailView: View {
                 subtitleLanguage:
                     store.settings.preferredSubtitleLanguage)
         }
-        Task {
+        Task { @MainActor in
             guard let ready = await debridResolved(stream)
             else { return }
             if store.settings.playerPreference == .externalInfuse {
@@ -1559,7 +1561,7 @@ struct DetailView: View {
         // default player preference. Torrent rows resolve via
         // Debrid first, then hand the direct URL to Infuse.
         Button {
-            Task {
+            Task { @MainActor in
                 if let ready = await debridResolved(stream) {
                     await playInInfuse(ready)
                 }
@@ -1595,6 +1597,7 @@ struct DetailView: View {
     /// Proxy headers cannot be passed — warned about when present.
     /// On return (wamda://success) AppStore pulls Trakt again so
     /// Wamda reflects what Infuse scrobbled.
+    @MainActor
     private func playInInfuse(_ stream: AddonStream) async {
         guard stream.isPlayable, let streamURL = stream.url else { return }
         guard ExternalPlayerService.isInfuseAvailable else {
@@ -1675,6 +1678,7 @@ struct DetailView: View {
 
     // MARK: Loading
 
+    @MainActor
     private func loadDetail() async {
         let client = AddonClient()
         // Prefer the add-on that produced this item; otherwise try any
@@ -1713,6 +1717,7 @@ struct DetailView: View {
         }
     }
 
+    @MainActor
     private func loadStreams() async {
         guard !store.enabledAddons.isEmpty else { return }
         isLoadingStreams = true

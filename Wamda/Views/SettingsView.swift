@@ -10,7 +10,8 @@ struct SettingsView: View {
     @State private var customAccentHex = ""
     @State private var traktClientIDInput = ""
     @State private var traktClientSecretInput = ""
-    @ObservedObject private var trakt = TraktService.shared
+    @ObservedObject private var trakt =
+        MainActor.assumeIsolated { TraktService.shared }
     @State private var tmdbTokenInput = ""
     @State private var statusMessage: String?
     @State private var stremioEmailInput = ""
@@ -45,6 +46,7 @@ struct SettingsView: View {
         }
     }
 
+    @MainActor
     private var kidsLockedView: some View {
         VStack(spacing: 32) {
             Image(systemName: "figure.child")
@@ -74,6 +76,7 @@ struct SettingsView: View {
     /// (user only ever saw language + profile picture); each pane is
     /// its own focus section so the remote moves list <-> content
     /// horizontally and scrolls the content vertically.
+    @MainActor
     private var settingsScroll: some View {
         HStack(alignment: .top, spacing: 0) {
             sectionList
@@ -106,6 +109,7 @@ struct SettingsView: View {
         }
     }
 
+    @MainActor
     private var sectionList: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 10) {
@@ -150,6 +154,7 @@ struct SettingsView: View {
         .focusSection()
     }
 
+    @MainActor
     private var sectionContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 36) {
@@ -178,27 +183,39 @@ struct SettingsView: View {
 
     // MARK: Binding helper
 
+    @MainActor
     private func bind<T>(_ keyPath: WritableKeyPath<CustomizationSettings, T>) -> Binding<T> {
+        // Binding get/set are nonisolated closures, but SwiftUI only
+        // ever calls them on the main thread; assumeIsolated keeps
+        // this valid under Swift 6 concurrency checking.
         Binding(
-            get: { store.settings[keyPath: keyPath] },
-            set: { store.settings[keyPath: keyPath] = $0 }
+            get: { MainActor.assumeIsolated { store.settings[keyPath: keyPath] } },
+            set: { newValue in
+                MainActor.assumeIsolated {
+                    store.settings[keyPath: keyPath] = newValue
+                }
+            }
         )
     }
 
     /// Trailer preview delay (off / 1 / 3 / 5 s, default 3).
     /// Keeps the two legacy bools in sync so older builds reading
     /// the same save still honor an "off" choice.
+    @MainActor
     private var trailerPreviewDelayBinding: Binding<TrailerPreviewDelay> {
         Binding(
-            get: { store.settings.trailerPreviewDelay },
+            get: { MainActor.assumeIsolated { store.settings.trailerPreviewDelay } },
             set: { delay in
-                store.settings.trailerPreviewDelay = delay
-                store.settings.trailerAutoplayOnFocus = delay != .off
-                store.settings.posterFocusPreviewEnabled = delay != .off
+                MainActor.assumeIsolated {
+                    store.settings.trailerPreviewDelay = delay
+                    store.settings.trailerAutoplayOnFocus = delay != .off
+                    store.settings.posterFocusPreviewEnabled = delay != .off
+                }
             }
         )
     }
 
+    @MainActor
     private var trailerPreviewDelayPicker: some View {
         Picker("", selection: trailerPreviewDelayBinding) {
             ForEach(TrailerPreviewDelay.allCases) { delay in
@@ -209,6 +226,7 @@ struct SettingsView: View {
         .labelsHidden()
     }
 
+    @MainActor
     private func sectionTitle(_ arabic: String, _ english: String) -> some View {
         HStack(spacing: 16) {
             RoundedRectangle(cornerRadius: 4)
@@ -221,9 +239,10 @@ struct SettingsView: View {
         }
     }
 
+    @MainActor
     private func row<Content: View>(_ arabic: String, _ english: String,
                                     description: (String, String)? = nil,
-                                    @ViewBuilder content: () -> Content) -> some View {
+                                    @ViewBuilder content: @MainActor () -> Content) -> some View {
         HStack(alignment: .top, spacing: 32) {
             VStack(alignment: .leading, spacing: 6) {
                 Text(store.tr(arabic, english))
@@ -254,6 +273,7 @@ struct SettingsView: View {
     }
 
     /// Description paragraph that always wraps fully (no clipping).
+    @MainActor
     private func note(_ arabic: String, _ english: String) -> some View {
         Text(store.tr(arabic, english))
             .foregroundColor(store.palette.secondaryText)
@@ -262,6 +282,7 @@ struct SettingsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    @MainActor
     private func subheader(_ arabic: String, _ english: String) -> some View {
         Text(store.tr(arabic, english))
             .font(.system(size: 32, weight: .bold))
@@ -272,6 +293,7 @@ struct SettingsView: View {
 
     /// Row whose value button opens a small popup with the choices
     /// (instead of an inline expanding picker).
+    @MainActor
     private func popupRow(_ arabic: String, _ english: String,
                           value: String,
                           description: (String, String)? = nil,
@@ -305,6 +327,7 @@ struct SettingsView: View {
 
     // MARK: Profiles
 
+    @MainActor
     private var profilesSection: some View {
         VStack(alignment: .leading, spacing: 24) {
             sectionTitle("الملفات الشخصية", "Profiles")
@@ -389,8 +412,12 @@ struct SettingsView: View {
 
     // MARK: Appearance
 
+    @MainActor
     private var appearanceSection: some View {
         VStack(alignment: .leading, spacing: 24) {
+            // Group chunks: ViewBuilder buildBlock caps at 10
+            // children; grouping also bounds type-check time.
+            Group {
             sectionTitle("المظهر واللغة", "Appearance & Language")
 
             row("لغة الواجهة", "UI Language") {
@@ -420,6 +447,8 @@ struct SettingsView: View {
                          value: oledIntensityLabel,
                          popup: .oledIntensity)
             }
+            }
+            Group {
             popupRow("شريط التنقل", "Navigation Bar",
                      value: navigationLabel(store.settings.navigationStyle),
                      description: ("جانبي على الطرف، أو شريط أفقي أعلى الشاشة، أو بدون شريط.",
@@ -483,6 +512,8 @@ struct SettingsView: View {
             row("إظهار الساعة", "Show Clock") {
                 Toggle("", isOn: bind(\.showClock)).labelsHidden()
             }
+            }
+            Group {
             row("مكان الساعة", "Clock Position") {
                 Picker("", selection: bind(\.clockPosition)) {
                     Text(store.tr("يمين", "Right"))
@@ -533,6 +564,8 @@ struct SettingsView: View {
                 "الثيم التلقائي يتجاوز اختيار الثيم اليدوي وقت تفعيله ويتبدل وحده حسب الساعة.",
                 "Auto theme overrides the manual theme while enabled and switches by the clock."))
                 .foregroundColor(store.palette.secondaryText)
+            }
+            Group {
             row("شاشة التوقف", "Screensaver") {
                 Picker("", selection: bind(\.screensaverMinutes)) {
                     Text(store.tr("إيقاف", "Off")).tag(0)
@@ -581,13 +614,18 @@ struct SettingsView: View {
                     size: 34 * store.settings.textScale, weight: .semibold))
                 .foregroundColor(store.palette.primaryText)
                 .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
     // MARK: Layout & posters
 
+    @MainActor
     private var layoutSection: some View {
         VStack(alignment: .leading, spacing: 24) {
+            // Group chunks: ViewBuilder buildBlock caps at 10
+            // children; grouping also bounds type-check time.
+            Group {
             sectionTitle("التخطيط والملصقات", "Layout & Posters")
 
             note("اضغط أي خيار وتفتح نافذة صغيرة بالاختيارات — بدون تمدد داخل الصفحة.",
@@ -615,6 +653,8 @@ struct SettingsView: View {
                 Toggle("", isOn: bind(\.detailArtworkMaxQuality))
                     .labelsHidden()
             }
+            }
+            Group {
             row("إظهار اسم المحتوى تحت البوستر", "Show Title Under Poster",
                 description: ("مغلق افتراضيًا لبوسترات نظيفة. فعّله إذا تبي اسم الفيلم أو المسلسل مكتوبًا تحت كل بوستر.",
                               "Off by default for clean posters. Turn on to show each title under its poster.")) {
@@ -633,11 +673,13 @@ struct SettingsView: View {
             row("شارة المدة", "Duration Badge") {
                 Toggle("", isOn: bind(\.showDurationBadge)).labelsHidden()
             }
+            }
         }
     }
 
     // MARK: Home rows
 
+    @MainActor
     private var homeSection: some View {
         VStack(alignment: .leading, spacing: 24) {
             sectionTitle("الصفحة الرئيسية", "Home Screen")
@@ -692,8 +734,21 @@ struct SettingsView: View {
                     } label: { Image(systemName: "chevron.down") }
                         .disabled(index == store.settings.homeRows.count - 1)
                     Toggle(store.tr("إخفاء", "Hide"), isOn: Binding(
-                        get: { store.settings.homeRows[index].isHidden },
-                        set: { store.settings.homeRows[index].isHidden = $0 }
+                        get: {
+                            MainActor.assumeIsolated {
+                                store.settings.homeRows.indices.contains(index)
+                                    ? store.settings.homeRows[index].isHidden
+                                    : false
+                            }
+                        },
+                        set: { newValue in
+                            MainActor.assumeIsolated {
+                                guard store.settings.homeRows.indices
+                                    .contains(index) else { return }
+                                store.settings.homeRows[index].isHidden
+                                    = newValue
+                            }
+                        }
                     ))
                     .frame(width: 260)
                 }
@@ -701,6 +756,7 @@ struct SettingsView: View {
         }
     }
 
+    @MainActor
     private func moveRow(from index: Int, by offset: Int) {
         let target = index + offset
         guard store.settings.homeRows.indices.contains(index),
@@ -710,6 +766,7 @@ struct SettingsView: View {
 
     // MARK: Detail & subtitles
 
+    @MainActor
     private var detailAndSubtitlesSection: some View {
         VStack(alignment: .leading, spacing: 24) {
             sectionTitle("صفحة التفاصيل والترجمة", "Detail Page & Subtitles")
@@ -778,8 +835,12 @@ struct SettingsView: View {
 
     // MARK: Playback
 
+    @MainActor
     private var playbackSection: some View {
         VStack(alignment: .leading, spacing: 24) {
+            // Group chunks: ViewBuilder buildBlock caps at 10
+            // children; grouping also bounds type-check time.
+            Group {
             sectionTitle("المشغّل", "Player")
             note("هنا تتحكم كيف تُشغَّل الروابط: أي مشغّل، أي جودة ولغة، وكيف يتعامل التطبيق مع ملفات الريمكس الثقيلة 4K والصوت والترجمة. كل خيار مشروح تحت اسمه.",
                  "Control how streams play: which player, quality and languages, and how heavy 4K remux files, audio and subtitles are handled. Every option is explained under its name.")
@@ -827,6 +888,8 @@ struct SettingsView: View {
                 .labelsHidden()
             }
 
+            }
+            Group {
             row("لغة الصوت المفضلة", "Preferred Audio",
                 description: ("مسار الصوت اللي يُختار تلقائيًا إذا توفر بأكثر من لغة.",
                               "Audio track picked automatically when several languages exist.")) {
@@ -875,6 +938,8 @@ struct SettingsView: View {
                 .labelsHidden()
             }
 
+            }
+            Group {
             row("رفع صوت الحوار", "Dialogue Boost",
                 description: ("يرفع قناة الحوار عشان الكلام يوضح على سماعات التلفزيون.",
                               "Lifts the dialogue channel so speech is clear on TV speakers.")) {
@@ -923,13 +988,17 @@ struct SettingsView: View {
                 Toggle("", isOn: bind(\.panelPresentsDolbyVision)).labelsHidden()
             }
 
+            }
+            Group {
             Text(store.tr(
                 "نصيحة شبكة: للريمكس فوق 80 Mbps وصّل Apple TV بسلك Ethernet. الواي فاي ممكن يقطّع مع ذروات الملف حتى لو السرعة الاسمية عالية. شاشة LG C2 لا تدعم HDR10+، فملفات HDR10+ بتشتغل بطبقة HDR10 الأساسية.",
                 "Network tip: for remux above 80 Mbps, wire the Apple TV with Ethernet. Wi-Fi can stutter on bitrate spikes even at high nominal speeds. The LG C2 has no HDR10+, so HDR10+ files play their HDR10 base layer."))
                 .foregroundColor(store.palette.secondaryText)
+            }
         }
     }
 
+    @MainActor
     private func languagePicker(_ selection: Binding<String>) -> some View {
         Picker("", selection: selection) {
             Text(store.tr("العربية", "Arabic")).tag("ar")
@@ -941,8 +1010,10 @@ struct SettingsView: View {
 
     // MARK: Sign-in / accounts (after the standalone sync section)
 
+    @MainActor
     private var accountsSection: some View {
         VStack(alignment: .leading, spacing: 24) {
+            let _ = accountRefreshTick
             sectionTitle("تسجيل الدخول والحسابات", "Sign-In & Accounts")
 
             row("الحساب النشط", "Active Account",
@@ -1020,6 +1091,7 @@ struct SettingsView: View {
         }
     }
 
+    @MainActor
     private func connectStremio() async {
         isStremioBusy = true
         defer { isStremioBusy = false }
@@ -1038,6 +1110,7 @@ struct SettingsView: View {
         }
     }
 
+    @MainActor
     private func importStremioAddons() async {
         isStremioBusy = true
         defer { isStremioBusy = false }
@@ -1066,6 +1139,7 @@ struct SettingsView: View {
 
     // MARK: Debrid settings (Real-Debrid / TorBox)
 
+    @MainActor
     private var debridSection: some View {
         VStack(alignment: .leading, spacing: 24) {
             subheader("خدمات Debrid", "Debrid Services")
@@ -1086,6 +1160,7 @@ struct SettingsView: View {
         }
     }
 
+    @MainActor
     private func debridProviderCard(
         _ provider: DebridProvider,
         keyInput: Binding<String>
@@ -1151,6 +1226,7 @@ struct SettingsView: View {
         .cornerRadius(store.palette.cardCornerRadius)
     }
 
+    @MainActor
     private func testDebrid(_ provider: DebridProvider) async {
         debridBusyProvider = provider
         defer { debridBusyProvider = nil }
@@ -1162,6 +1238,7 @@ struct SettingsView: View {
         }
     }
 
+    @MainActor
     private func accountStateText(_ state: AccountConnectionState) -> String {
         switch state {
         case .disconnected:
@@ -1175,6 +1252,7 @@ struct SettingsView: View {
 
     // MARK: Add-ons
 
+    @MainActor
     private var addonsSection: some View {
         VStack(alignment: .leading, spacing: 24) {
             sectionTitle("الإضافات", "Add-ons")
@@ -1214,8 +1292,13 @@ struct SettingsView: View {
                         Spacer()
                         Toggle(store.tr("مفعّلة", "Enabled"), isOn: Binding(
                             get: { addon.isEnabled },
-                            set: { store.setAddonEnabled(
-                                manifestURL: addon.manifestURL, enabled: $0) }
+                            set: { newValue in
+                                MainActor.assumeIsolated {
+                                    store.setAddonEnabled(
+                                        manifestURL: addon.manifestURL,
+                                        enabled: newValue)
+                                }
+                            }
                         ))
                         .frame(width: 280)
                         Button(store.tr("حذف", "Remove"), role: .destructive) {
@@ -1230,6 +1313,7 @@ struct SettingsView: View {
         }
     }
 
+    @MainActor
     private func importAddon() async {
         isImportingAddon = true
         defer { isImportingAddon = false }
@@ -1251,8 +1335,12 @@ struct SettingsView: View {
     /// Stremio/Nuvio add-on & library sync, Trakt, TMDB, last-sync state.
     /// Stremio connects in Accounts; Nuvio has no public API;
     /// TMDB sync is still pending — status text says so honestly.
+    @MainActor
     private var syncSection: some View {
         VStack(alignment: .leading, spacing: 24) {
+            // Group chunks: ViewBuilder buildBlock caps at 10
+            // children; grouping also bounds type-check time.
+            Group {
             sectionTitle("المزامنة", "Sync")
 
             Text(store.tr(
@@ -1295,6 +1383,8 @@ struct SettingsView: View {
             row("مزامنة Trakt", "Trakt Sync") {
                 Toggle("", isOn: bind(\.traktSyncEnabled)).labelsHidden()
             }
+            }
+            Group {
             Text(store.tr(
                 "عشان يرتبط سجل التقدّم والمشاهدة بين Wamda وInfuse: ١) فعّل نفس حساب Trakt داخل Infuse (الإعدادات ← Trakt) — المزامنة باتجاهين في Infuse تحتاج Infuse Pro، والمجاني يرسل لـ Trakt. ٢) سوِّ تطبيق API خاص فيك على trakt.tv/oauth/applications وحط رابط إعادة التوجيه urn:ietf:wg:oauth:2.0:oob. ٣) الصق Client ID وClient Secret هنا واضغط ربط، ثم أدخل الرمز اللي يظهر على trakt.tv/activate. المطابقة تعتمد على معرّفات IMDb/TMDB؛ العناوين بدونها تتخطى المزامنة.",
                 "To bridge progress and watched history between Wamda and Infuse: 1) Enable the same Trakt account inside Infuse (Settings > Trakt) — two-way sync in Infuse needs Infuse Pro; free sends to Trakt. 2) Create your own API app at trakt.tv/oauth/applications with redirect urn:ietf:wg:oauth:2.0:oob. 3) Paste its Client ID and Client Secret here, tap Connect, then enter the shown code at trakt.tv/activate. Matching depends on IMDb/TMDB ids; titles without them skip sync."))
@@ -1376,6 +1466,8 @@ struct SettingsView: View {
                 Toggle("", isOn: bind(\.traktPushWatchedEnabled)).labelsHidden()
             }
 
+            }
+            Group {
             row("مزامنة TMDB", "TMDB Sync") {
                 Toggle("", isOn: bind(\.tmdbSyncEnabled)).labelsHidden()
             }
@@ -1399,6 +1491,7 @@ struct SettingsView: View {
                 "مزامنة TMDB تجي في تحديث لاحق ورمزها ينحفظ في Keychain فقط. Stremio يرتبط من قسم الحسابات، وNuvio ما له واجهة حسابات عامة. بيانات Trakt ورموزه في Keychain فقط بعد، ما تنحفظ في الكود ولا الإعدادات المصدّرة.",
                 "TMDB sync arrives in a later update; its token is stored in the Keychain only. Stremio connects from the Accounts section; Nuvio has no public account API. Trakt credentials and tokens also live only in the Keychain — never in code or exported settings."))
                 .foregroundColor(store.palette.secondaryText)
+            }
         }
         .padding(36)
         .background(store.palette.surface)
@@ -1408,6 +1501,7 @@ struct SettingsView: View {
                 .stroke(store.palette.accent.opacity(0.45), lineWidth: 2))
     }
 
+    @MainActor
     private func syncStatusRow(title: String, detail: String) -> some View {
         HStack(spacing: 24) {
             Image(systemName: "arrow.triangle.2.circlepath")
@@ -1428,8 +1522,12 @@ struct SettingsView: View {
 
     // MARK: Streams, ratings, trailer, PIN & kids, notifications
 
+    @MainActor
     private var extrasSection: some View {
         VStack(alignment: .leading, spacing: 24) {
+            // Group chunks: ViewBuilder buildBlock caps at 10
+            // children; grouping also bounds type-check time.
+            Group {
             sectionTitle("إضافات مميزة", "Extras")
             note("«إضافات مميزة» هي ميزات اختيارية داخل Wamda نفسها — مو إضافات محتوى. هنا ترتيب الروابط والتشغيل الذكي، تخطي المقدمة والملخص والنهاية، مصادر التقييم، التنبيهات، والرقم السري ووضع الأطفال. كل مفتاح مشروح: فعّل اللي يناسبك وخلّ الباقي.",
                  "Extras are optional built-in Wamda features — not content add-ons. Stream ordering and Smart Play, intro/recap/outro skip, rating sources, notifications, PIN and kids mode live here. Every toggle is explained: enable what suits you.")
@@ -1466,6 +1564,8 @@ struct SettingsView: View {
                 }
                 .labelsHidden()
             }
+            }
+            Group {
             Text(store.tr(
                 "زر «تشغيل ذكي» في صفحة التفاصيل يختار أفضل رابط حسب هذه التفضيلات ولغة الصوت والجودة المفضلة، ويعرض شارات توضح سبب الاختيار.",
                 "Smart Play on the detail page picks the best stream by these preferences plus preferred audio language and quality, with badges explaining the pick."))
@@ -1499,6 +1599,8 @@ struct SettingsView: View {
                 "Autoplay Trailer on Focus") {
                 trailerPreviewDelayPicker
             }
+            }
+            Group {
             Text(store.tr(
                 "عند وقوف المؤشر على بوستر أو البانر أو بلاطة الكاميرا «الإعلان» في صفحة التفاصيل هذي المدة (الافتراضي ٣ ثوانٍ)، يشتغل الإعلان صامتًا، ويوقف أول ما يتحرك المؤشر. الضغط على بلاطة الإعلان يشغّله بملء الشاشة مع الصوت. الإعلانات المتوفرة على يوتيوب فقط ما تشتغل داخل التطبيق.",
                 "When focus rests on a poster, the hero, or the camera Trailer tile on the detail page for this long (default 3 seconds), the trailer plays muted and stops as soon as focus moves. Selecting the trailer tile plays fullscreen with sound. YouTube-only trailers cannot play in-app."))
@@ -1532,6 +1634,8 @@ struct SettingsView: View {
                 Toggle("", isOn: bind(\.skipRecapEnabled))
                     .labelsHidden()
             }
+            }
+            Group {
             row("وضع تخطي الملخص", "Skip Recap Mode") {
                 Picker("", selection: bind(\.skipRecapMode)) {
                     Text(store.tr("يدوي (زر)", "Manual (button)"))
@@ -1576,6 +1680,8 @@ struct SettingsView: View {
                 }
                 .labelsHidden()
             }
+            }
+            Group {
             row("أقصى جودة", "Maximum Quality") {
                 Picker("", selection: bind(\.autoMaxQualityRank)) {
                     Text("720p").tag(2)
@@ -1613,6 +1719,8 @@ struct SettingsView: View {
             sectionTitle("ربط خدمات التقييم", "Link Rating Services")
             note("صناديق التقييم في صفحة التفاصيل (فوق القصة) تظهر بس للخدمات المربوطة والمفعّلة هنا. IMDb وRotten Tomatoes وMetacritic ما عندهم مفاتيح مجانية مباشرة للتطبيقات، فالطريق العملي مفتاح OMDb واحد مجاني يجيب الثلاثة. Trakt يرتبط بحسابك من قسم المزامنة، وTMDB برمزك. كل المفاتيح في Keychain فقط، ما في أي مفتاح مدمج بالتطبيق.",
                  "Rating boxes on the detail page (above the synopsis) show only for services linked and enabled here. IMDb, Rotten Tomatoes and Metacritic offer no free direct API keys for apps, so one free OMDb key is the practical route to all three. Trakt links via your account in Sync; TMDB via your token. All keys live in the Keychain only — no embedded key.")
+            }
+            Group {
             ratingServiceRows
             // OMDb key: one key covers IMDb + RT + Metacritic.
             subheader("مفتاح OMDb (IMDb + Rotten Tomatoes + Metacritic)",
@@ -1689,6 +1797,8 @@ struct SettingsView: View {
               }
             }
             // Trakt: account link lives in Sync; status + test here.
+            }
+            Group {
             subheader("Trakt", "Trakt")
             VStack(alignment: .leading, spacing: 18) {
                 Text(trakt.isConnected
@@ -1720,13 +1830,18 @@ struct SettingsView: View {
             row("تنبيهات الحلقات الجديدة",
                 "New Episode Notifications") {
                 Toggle("", isOn: Binding(
-                    get: { store.settings
-                        .episodeNotificationsEnabled },
+                    get: {
+                        MainActor.assumeIsolated {
+                            store.settings.episodeNotificationsEnabled
+                        }
+                    },
                     set: { enabled in
-                        store.settings
-                            .episodeNotificationsEnabled = enabled
+                        MainActor.assumeIsolated {
+                            store.settings
+                                .episodeNotificationsEnabled = enabled
+                        }
                         if enabled {
-                            Task {
+                            Task { @MainActor in
                                 let granted = await CalendarService
                                     .requestPermission()
                                 if !granted {
@@ -1748,6 +1863,8 @@ struct SettingsView: View {
 
             sectionTitle("الرقم السري ووضع الأطفال",
                          "PIN & Kids Mode")
+            }
+            Group {
             HStack(spacing: 24) {
                 SecureField(store.tr("رقم سري من ٤ أرقام للملف الحالي",
                                      "4-digit PIN for current profile"),
@@ -1782,10 +1899,18 @@ struct SettingsView: View {
             }
             row("ملف أطفال", "Kids Profile") {
                 Toggle("", isOn: Binding(
-                    get: { store.activeProfile.isKidsProfile },
-                    set: { store.setKidsProfile(
-                        profileID: store.activeProfileID,
-                        isKids: $0) })).labelsHidden()
+                    get: {
+                        MainActor.assumeIsolated {
+                            store.activeProfile.isKidsProfile
+                        }
+                    },
+                    set: { newValue in
+                        MainActor.assumeIsolated {
+                            store.setKidsProfile(
+                                profileID: store.activeProfileID,
+                                isKids: newValue)
+                        }
+                    })).labelsHidden()
             }
             row("أقصى تصنيف عمري للأطفال",
                 "Kids Max Certification") {
@@ -1801,11 +1926,13 @@ struct SettingsView: View {
                 "الرقم السري يُحفظ مشفّرًا (hash) في Keychain. ملف الأطفال: الخروج منه وفتح الإعدادات يحتاجان رقمًا سريًا من ملف غير أطفال، والعناوين ذات التصنيف العمري المعروف فوق الحد تُخفى (التصنيف غير المعروف يبقى ظاهرًا لأن أغلب الإضافات ما توفره). عيّن الرقم السري على ملفك أنت أولًا قبل تفعيل ملف الأطفال.",
                 "The PIN is stored hashed in the Keychain. Kids profile: leaving it and opening Settings require a PIN from a non-kids profile, and titles with a known certification above the limit are hidden (unknown certification stays visible — most add-ons omit it). Set a PIN on your own profile before enabling a kids profile."))
                 .foregroundColor(store.palette.secondaryText)
+            }
         }
     }
 
     /// Per-service enable toggle + clear linked status.
     /// `ratingStatusTick` is read so rows refresh after key changes.
+    @MainActor
     private var ratingServiceRows: some View {
         let _ = ratingStatusTick
         return VStack(alignment: .leading, spacing: 24) {
@@ -1838,6 +1965,7 @@ struct SettingsView: View {
         }
     }
 
+    @MainActor
     private func ratingRow(
         _ name: String, source: TitleRating.Source,
         binding: Binding<Bool>,
@@ -1860,6 +1988,7 @@ struct SettingsView: View {
     }
 
     /// «اختبار الربط» button + inline plain-language result.
+    @MainActor
     private func ratingTestButton(
         id: String,
         test: @escaping () async -> RatingsService.TestResult)
@@ -1867,7 +1996,7 @@ struct SettingsView: View {
         HStack(spacing: 20) {
             Button(store.tr("اختبار الربط", "Test Connection")) {
                 ratingTesting = id
-                Task {
+                Task { @MainActor in
                     let result = await test()
                     ratingTesting = nil
                     switch result {
@@ -1898,6 +2027,7 @@ struct SettingsView: View {
         }
     }
 
+    @MainActor
     private func offsetPicker(_ binding: Binding<Int>) -> some View {
         Picker("", selection: binding) {
             ForEach([-2000, -1000, -500, -250, -100, -50, 0,
@@ -1910,6 +2040,7 @@ struct SettingsView: View {
         .labelsHidden()
     }
 
+    @MainActor
     private var aboutSection: some View {
         VStack(alignment: .leading, spacing: 24) {
             sectionTitle("حول Wamda", "About Wamda")
@@ -1943,6 +2074,7 @@ struct SettingsView: View {
 
     // MARK: Import / export
 
+    @MainActor
     private var importExportSection: some View {
         VStack(alignment: .leading, spacing: 24) {
             sectionTitle("استيراد وتصدير الإعدادات", "Settings Import / Export")
@@ -1967,6 +2099,7 @@ struct SettingsView: View {
         }
     }
 
+    @MainActor
     private func exportSettings() {
         let json = store.exportSettingsJSON()
         do {
@@ -1992,6 +2125,7 @@ struct SettingsView: View {
         }
     }
 
+    @MainActor
     private func importSettings() {
         do {
             try store.importSettingsFromFile()
@@ -2015,6 +2149,7 @@ enum SettingsPopup: String, Identifiable {
     var id: String { rawValue }
 }
 
+@MainActor
 extension SettingsView {
 
     func setTextSizePercent(_ percent: Int) {
@@ -2249,7 +2384,7 @@ extension SettingsView {
     }
 
     func choiceButton(_ title: String, selected: Bool,
-                      action: @escaping () -> Void) -> some View {
+                      action: @escaping @MainActor () -> Void) -> some View {
         Button {
             action()
             activePopup = nil

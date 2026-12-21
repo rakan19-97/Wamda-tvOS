@@ -530,7 +530,7 @@ struct HomeView: View {
             return
         }
         stopPreview()
-        previewTask = Task {
+        previewTask = Task { @MainActor in
             async let fetchedTrailer = DiscoveryService.directTrailer(
                 for: item, store: store)
             try? await Task.sleep(

@@ -81,6 +81,7 @@ struct CalendarView: View {
         .task { await load() }
     }
 
+    @MainActor
     private var emptyMessage: String {
         if !result.traktConnected {
             return store.tr(
@@ -92,6 +93,7 @@ struct CalendarView: View {
             "Trakt is linked, but nothing you follow is scheduled in the next 14 days. Follow more shows on Trakt or add them to My List.")
     }
 
+    @MainActor
     private func infoCard(symbol: String, text: String) -> some View {
         HStack(alignment: .top, spacing: 20) {
             Image(systemName: symbol)
@@ -107,6 +109,7 @@ struct CalendarView: View {
         .cornerRadius(20)
     }
 
+    @MainActor
     private func entryRow(_ entry: CalendarEntry) -> some View {
         NavigationLink(value: MetaPreview(
             id: entry.metaID, type: entry.type,
@@ -145,22 +148,19 @@ struct CalendarView: View {
                                            scale: 1.01))
     }
 
-    private static let dayKeyFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        return formatter
-    }()
-
+    @MainActor
     private func group(_ entries: [CalendarEntry]) -> [DayGroup] {
         let titleFormatter = DateFormatter()
         titleFormatter.locale = Locale(
             identifier: store.settings.language == .arabic
                 ? "ar" : "en")
         titleFormatter.dateStyle = .full
+        let dayKeyFormatter = DateFormatter()
+        dayKeyFormatter.dateFormat = "yyyy-MM-dd"
+        dayKeyFormatter.locale = Locale(identifier: "en_US_POSIX")
         var groups: [DayGroup] = []
         for entry in entries {
-            let day = Self.dayKeyFormatter.string(from: entry.airDate)
+            let day = dayKeyFormatter.string(from: entry.airDate)
             if let index = groups.firstIndex(where: { $0.day == day }) {
                 groups[index].entries.append(entry)
             } else {
@@ -178,6 +178,7 @@ struct CalendarView: View {
             from: date, dateStyle: .none, timeStyle: .short)
     }
 
+    @MainActor
     private func load() async {
         guard !isLoading else { return }
         isLoading = true
@@ -202,24 +203,29 @@ struct StatsView: View {
     @State private var traktStats: TraktStatsSummary?
     @State private var traktStatsLoaded = false
 
+    @MainActor
     private var history: [WatchEvent] {
         store.activeProfile.watchHistory
     }
 
+    @MainActor
     private var localHours: Double {
         history.reduce(0) { $0 + $1.seconds } / 3600
     }
 
+    @MainActor
     private var completedMovies: Int {
         Set(history.filter { $0.completed && $0.type == "movie" }
             .map { $0.metaID }).count
     }
 
+    @MainActor
     private var completedEpisodes: Int {
         Set(history.filter { $0.completed && $0.type != "movie" }
             .map { $0.videoID }).count
     }
 
+    @MainActor
     private var topGenres: [(name: String, hours: Double)] {
         var totals: [String: Double] = [:]
         for event in history {
@@ -271,7 +277,8 @@ struct StatsView: View {
                 if !topGenres.isEmpty {
                     sectionTitle(store.tr("أكثر الأنواع مشاهدة",
                                           "Top Genres"))
-                    ForEach(topGenres, id: \.name) { genre in
+                    ForEach(topGenres.indices, id: \.self) { genreIndex in
+                        let genre = topGenres[genreIndex]
                         HStack(spacing: 24) {
                             Text(genre.name)
                                 .font(.system(size: 30,
@@ -361,12 +368,13 @@ struct StatsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .focusSection()
-        .task {
+        .task { @MainActor in
             traktStats = await store.trakt.fetchStats()
             traktStatsLoaded = true
         }
     }
 
+    @MainActor
     private func sectionTitle(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 38, weight: .bold))
@@ -375,6 +383,7 @@ struct StatsView: View {
             .minimumScaleFactor(0.75)
     }
 
+    @MainActor
     private func statCard(title: String, value: String) -> some View {
         VStack(spacing: 12) {
             Text(value)

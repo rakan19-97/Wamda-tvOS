@@ -3,8 +3,8 @@ import Foundation
 /// One rating from one source, shown in the detail-page ratings row
 /// above the synopsis. Scores are never fabricated: a source with no
 /// data is simply hidden.
-struct TitleRating: Codable, Identifiable, Hashable {
-    enum Source: String, Codable {
+struct TitleRating: Codable, Identifiable, Hashable, Sendable {
+    enum Source: String, Codable, Sendable {
         case imdb, trakt, tmdb, rottenTomatoes, metacritic
         var label: String {
             switch self {
@@ -283,7 +283,7 @@ enum RatingsService {
 
     // MARK: Connection tests (Settings -> Rating Sources)
 
-    enum TestResult {
+    enum TestResult: Sendable {
         case ok(String)       // detail, e.g. a sample rating
         case notLinked
         case failed(String)   // plain-language reason

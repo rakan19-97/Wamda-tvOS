@@ -232,7 +232,7 @@ struct AddonStream: Codable, Identifiable, Hashable {
     }
 }
 
-private extension AddonStream.BehaviorHints {
+fileprivate extension AddonStream.BehaviorHints {
     var behaviorProxyHeaders: [String: String] { proxyHeaders?.request ?? [:] }
 }
 

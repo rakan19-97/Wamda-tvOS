@@ -19,7 +19,7 @@ import UserNotifications
 // on launch. tvOS shows local notification alerts while the app is
 // installed; there is no notification centre history on tvOS.
 
-struct CalendarEntry: Identifiable, Hashable {
+struct CalendarEntry: Identifiable, Hashable, Sendable {
     var metaID: String
     var type: String
     var showName: String
@@ -35,7 +35,7 @@ struct CalendarEntry: Identifiable, Hashable {
 
 /// Calendar load outcome so the UI can show honest Arabic states:
 /// not-linked vs Trakt error vs genuinely empty.
-struct CalendarLoadResult {
+struct CalendarLoadResult: Sendable {
     var entries: [CalendarEntry] = []
     var traktConnected = false
     /// Trakt error surfaced by this load (nil when it succeeded or
@@ -116,25 +116,32 @@ enum CalendarService {
         // Bounded-concurrency meta fetch (6 at a time) instead of
         // 30 sequential round-trips freezing the screen.
         let addons = store.enabledAddons
-        let localEntries = await withTaskGroup(
+        let addonEntries = await withTaskGroup(
             of: [CalendarEntry].self) { group in
             var collected: [CalendarEntry] = []
-            var iterator = checked.makeIterator()
-            func enqueueNext() {
-                guard let item = iterator.next() else { return }
+            var nextIndex = 0
+            while nextIndex < min(6, checked.count) {
+                let item = checked[nextIndex]
+                nextIndex += 1
                 group.addTask {
                     await localEntries(for: item, addons: addons,
                                        now: now, horizon: horizon)
                 }
             }
-            for _ in 0..<min(6, checked.count) { enqueueNext() }
             for await batch in group {
                 collected.append(contentsOf: batch)
-                enqueueNext()
+                if nextIndex < checked.count {
+                    let item = checked[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        await localEntries(for: item, addons: addons,
+                                           now: now, horizon: horizon)
+                    }
+                }
             }
             return collected
         }
-        entries.append(contentsOf: localEntries)
+        entries.append(contentsOf: addonEntries)
 
         // De-duplicate (same title + episode + day; Trakt and local
         // labels for the same episode share the "S<season> E<ep>"
@@ -235,17 +242,29 @@ enum CalendarService {
     // MARK: Notifications (opt-in)
 
     /// Request permission — call ONLY when the user enables the toggle.
+    /// tvOS cannot present user notifications, so this honestly
+    /// reports not-granted there (the in-app calendar still works);
+    /// it also keeps tvOS-unavailable UserNotifications members
+    /// (authorization options / provisional status) out of the build.
     static func requestPermission() async -> Bool {
+        #if os(tvOS)
+        return false
+        #else
         let center = UNUserNotificationCenter.current()
         return (try? await center.requestAuthorization(
             options: [.alert, .sound])) ?? false
+        #endif
     }
 
     static func authorizationGranted() async -> Bool {
+        #if os(tvOS)
+        return false
+        #else
         let settings = await UNUserNotificationCenter.current()
             .notificationSettings()
         return settings.authorizationStatus == .authorized
             || settings.authorizationStatus == .provisional
+        #endif
     }
 
     /// (Re)schedule local notifications for upcoming episodes.
@@ -253,18 +272,19 @@ enum CalendarService {
     /// never prompts from here.
     static func scheduleNotifications(entries: [CalendarEntry],
                                       enabled: Bool) async {
+        #if os(tvOS)
+        // tvOS has no user-notification presentation (title/body/sound
+        // are unavailable); upcoming episodes stay in-app only.
+        _ = entries
+        _ = enabled
+        return
+        #else
         let center = UNUserNotificationCenter.current()
         let pending = await center.pendingNotificationRequests()
         let ours = pending
             .filter { $0.identifier.hasPrefix("wamda.episode.") }
             .map { $0.identifier }
         center.removePendingNotificationRequests(withIdentifiers: ours)
-        #if os(tvOS)
-        // tvOS has no user-notification presentation (title/body/sound
-        // are unavailable); upcoming episodes stay in-app only.
-        _ = enabled
-        return
-        #else
         guard enabled, await authorizationGranted() else { return }
 
         for entry in entries.prefix(40) where entry.airDate > Date() {

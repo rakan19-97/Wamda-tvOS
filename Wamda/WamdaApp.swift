@@ -23,7 +23,7 @@ struct WamdaApp: App {
                     await store.trakt.pullSync()
                     store.trakt.startAutoRefresh()
                 }
-                .onChange(of: scenePhase) { phase in
+                .onChange(of: scenePhase) { _, phase in
                     switch phase {
                     case .active:
                         Task { await store.trakt.pullSync() }

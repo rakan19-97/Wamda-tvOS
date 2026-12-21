@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// قائمتي add/remove animation payload: the poster thumbnail,
@@ -818,15 +819,15 @@ final class AppStore: ObservableObject {
     func importAddon(manifestURL rawURL: String) async throws {
         let url = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let manifest = try await AddonClient().fetchManifest(manifestURL: url)
-        await MainActor.run {
-            let addon = InstalledAddon(manifestURL: url, manifest: manifest)
-            if let index = addons.firstIndex(where: { $0.manifestURL == url }) {
-                addons[index] = addon
-            } else {
-                addons.append(addon)
-            }
-            ensureCatalogRows(for: addon)
+        // AppStore is @MainActor, so this async method already
+        // resumes on the main actor after the await above.
+        let addon = InstalledAddon(manifestURL: url, manifest: manifest)
+        if let index = addons.firstIndex(where: { $0.manifestURL == url }) {
+            addons[index] = addon
+        } else {
+            addons.append(addon)
         }
+        ensureCatalogRows(for: addon)
     }
 
     func removeAddon(manifestURL: String) {

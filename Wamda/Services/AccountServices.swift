@@ -70,14 +70,14 @@ enum KeychainStore {
 
 // MARK: - Account services (Stremio / Nuvio)
 
-enum AccountConnectionState: Equatable {
+enum AccountConnectionState: Equatable, Sendable {
     case disconnected
     case connected(accountLabel: String)
     /// Kept for compatibility; no provider uses it any more.
     case pendingVerification
 }
 
-enum AccountError: LocalizedError {
+enum AccountError: LocalizedError, Sendable {
     case needsCredentials(AccountProvider)
     case invalidCredentials
     case notConnected(AccountProvider)
@@ -257,7 +257,7 @@ struct NuvioAccountService: AccountService {
 }
 
 enum AccountServices {
-    static func service(for provider: AccountProvider) -> AccountService {
+    static func service(for provider: AccountProvider) -> any AccountService {
         switch provider {
         case .stremio: return StremioAccountService()
         case .nuvio: return NuvioAccountService()

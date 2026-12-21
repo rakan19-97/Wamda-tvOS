@@ -29,7 +29,7 @@ import Foundation
 // additionally require settings.debridAutoResolve
 // (StreamRanker.isAutoCandidate).
 
-enum DebridError: LocalizedError {
+enum DebridError: LocalizedError, Sendable {
     case noKey(DebridProvider)
     case invalidKey(DebridProvider)
     case notCached(String)
@@ -90,7 +90,7 @@ enum DebridService {
         KeychainStore.delete(storageKey)
     }
 
-    private static func apiKey(for provider: DebridProvider) throws -> String {
+    fileprivate static func apiKey(for provider: DebridProvider) throws -> String {
         guard provider != .none else { throw DebridError.noProvider }
         guard let storageKey = keychainKey(for: provider),
               let key = KeychainStore.load(storageKey), !key.isEmpty else {
@@ -275,7 +275,7 @@ private enum RealDebrid {
                 || status == "virus" || status == "magnet_error" {
                 throw DebridError.notCached("حالة التورنت: \(status)")
             }
-            try await Task.sleep(nanoseconds: 2_000_000_000)
+            try await Task.sleep(for: .seconds(2))
         }
         guard status == "downloaded" else {
             throw DebridError.timedOut("حالة التورنت: \(status)")
@@ -377,7 +377,7 @@ private enum TorBox {
             let present = (torrent["download_present"] as? Bool) ?? false
             let finished = (torrent["download_finished"] as? Bool) ?? false
             if present || finished { ready = true; break }
-            try await Task.sleep(nanoseconds: 2_000_000_000)
+            try await Task.sleep(for: .seconds(2))
         }
         guard ready else {
             throw DebridError.timedOut("التورنت لسا يتحمّل عند TorBox")

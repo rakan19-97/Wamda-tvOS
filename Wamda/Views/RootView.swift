@@ -137,7 +137,7 @@ struct RootView: View {
             // popped by the navigation stack / their own handler,
             // since this root content is not on screen then.
             .onExitCommand(perform: section == .home
-                           ? nil : handleSectionExit)
+                           ? nil : { handleSectionExit() })
             .sheet(isPresented: $showProfileSwitcher) {
                 ProfileSwitcherView()
                     .environmentObject(store)

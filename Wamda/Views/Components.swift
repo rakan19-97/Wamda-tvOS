@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Built-in profile avatar: one of the 20 embedded cinematic scene
 /// images (`ProfileAvatarImages`), fill-cropped in a rounded square
@@ -173,6 +174,7 @@ struct PosterImage: View {
         .accessibilityLabel(title)
     }
 
+    @MainActor
     private func load() async {
         guard loadsArtwork else { return }
         let key = taskKey
@@ -462,18 +464,21 @@ private struct PosterShineSweep: View {
                                         style: .continuous))
             .allowsHitTesting(false)
             .accessibilityHidden(true)
-            .task {
-                // Sweep, rest, repeat while focused; the task is
-                // cancelled when focus leaves (view unmounts).
-                while !Task.isCancelled {
-                    swept = false
-                    withAnimation(.easeInOut(duration: 0.9)) {
-                        swept = true
-                    }
-                    try? await Task.sleep(
-                        nanoseconds: 4_200_000_000)
-                }
+            .task { await sweepLoop() }
+    }
+
+    /// Sweep, rest, repeat while focused; the task is
+    /// cancelled when focus leaves (view unmounts).
+    @MainActor
+    private func sweepLoop() async {
+        while !Task.isCancelled {
+            swept = false
+            withAnimation(.easeInOut(duration: 0.9)) {
+                swept = true
             }
+            try? await Task.sleep(
+                nanoseconds: 4_200_000_000)
+        }
     }
 }
 
@@ -820,15 +825,18 @@ struct ScreensaverPostersView: View {
         .onAppear { focused = true }
         .onExitCommand { onExit() }
         .onMoveCommand { _ in onExit() }
-        .task {
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
-                guard !Task.isCancelled, slides.count > 1 else {
-                    continue
-                }
-                withAnimation(.easeInOut(duration: 2)) {
-                    index += 1
-                }
+        .task { await advanceLoop() }
+    }
+
+    @MainActor
+    private func advanceLoop() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled, slides.count > 1 else {
+                continue
+            }
+            withAnimation(.easeInOut(duration: 2)) {
+                index += 1
             }
         }
     }
@@ -993,6 +1001,7 @@ private struct MyListFlightThumbnail: View {
         .task { await run() }
     }
 
+    @MainActor
     private func run() async {
         if event.adding {
             if reduceMotion {
@@ -1040,6 +1049,7 @@ private struct MyListFlightThumbnail: View {
 
     /// Highlight pulse on arrival: ring expands/fades here, and
     /// the nav item itself pulses via `myListPulseCount`.
+    @MainActor
     private func pulse() async {
         store.myListPulseCount += 1
         ringScale = 0.55
