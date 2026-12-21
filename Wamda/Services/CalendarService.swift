@@ -5,8 +5,15 @@ import UserNotifications
 //
 // Sources, merged and de-duplicated:
 // 1. Trakt calendar (/calendars/my/shows + movies) when connected.
-// 2. Local: episode release dates from add-on meta for series in the
-//    user's library/watchlist (followed shows).
+//    Verified against TraktService: `fetchCalendar` sends an
+//    authorized GET (Bearer token + trakt-api-key/version headers)
+//    to /calendars/my/shows/<yyyy-MM-dd>/<days>?extended=full and
+//    parses `first_aired` (shows) / `release_date` (movies) as
+//    ISO-8601. Trakt entries carry no poster, so posters are
+//    enriched from the user's own list/continue items by meta ID.
+// 2. Local: episode release dates from add-on meta for series in
+//    the user's library/watchlist/continue-watching (followed
+//    shows), fetched with bounded concurrency.
 // Window: next 14 days. Notifications are local, opt-in only —
 // permission is requested when the user enables the toggle, never
 // on launch. tvOS shows local notification alerts while the app is
@@ -26,86 +33,203 @@ struct CalendarEntry: Identifiable, Hashable {
     }
 }
 
+/// Calendar load outcome so the UI can show honest Arabic states:
+/// not-linked vs Trakt error vs genuinely empty.
+struct CalendarLoadResult {
+    var entries: [CalendarEntry] = []
+    var traktConnected = false
+    /// Trakt error surfaced by this load (nil when it succeeded or
+    /// Trakt is not linked).
+    var traktError: String?
+    /// Followed local series that were checked via add-ons.
+    var localShowsChecked = 0
+}
+
 enum CalendarService {
     @MainActor
-    static func upcoming(store: AppStore, days: Int = 14) async
-        -> [CalendarEntry] {
+    static func load(store: AppStore, days: Int = 14) async
+        -> CalendarLoadResult {
         let now = Date()
         let horizon = now.addingTimeInterval(
             Double(days) * 24 * 3600)
+        var result = CalendarLoadResult(
+            traktConnected: store.trakt.isConnected)
         var entries: [CalendarEntry] = []
 
+        // Posters Trakt doesn't provide, from the user's own data.
+        var posterByID: [String: String] = [:]
+        for item in store.myListItems {
+            if let poster = item.poster {
+                posterByID[item.metaID] = poster
+            }
+        }
+        for item in store.activeProfile.continueItems {
+            if let poster = item.poster,
+               posterByID[item.metaID] == nil {
+                posterByID[item.metaID] = poster
+            }
+        }
+
         // Trakt calendar
-        for entry in await store.trakt.fetchCalendar(days: days) {
-            entries.append(CalendarEntry(
-                metaID: entry.metaID, type: entry.type,
-                showName: entry.showName,
-                episodeLabel: entry.episodeLabel,
-                airDate: entry.airDate, poster: nil, source: "Trakt"))
-        }
-
-        // Local followed shows from add-on meta release dates
-        let followed = (store.activeProfile.library
-            + store.activeProfile.watchlist)
-            .filter { $0.type == "series" }
-        var seenShows = Set<String>()
-        let client = AddonClient()
-        for item in followed.prefix(30)
-        where seenShows.insert(item.metaID).inserted {
-            var detail: MetaDetail?
-            for addon in store.enabledAddons {
-                guard let resource = addon.manifest.resource(named: "meta"),
-                      resource.matches(type: item.type, id: item.metaID)
-                else { continue }
-                if let loaded = try? await client.meta(
-                    addon: addon, type: item.type, id: item.metaID) {
-                    detail = loaded
-                    break
-                }
-            }
-            guard let detail else { continue }
-            for video in detail.videos ?? [] {
-                guard let released = video.released,
-                      let date = parseDate(released),
-                      date >= now.addingTimeInterval(-24 * 3600),
-                      date <= horizon else { continue }
-                var label = video.displayTitle
-                if let season = video.season,
-                   let episode = video.episodeNumber {
-                    label = "S\(season) E\(episode) — \(label)"
-                }
+        if store.trakt.isConnected {
+            let errorBefore = store.trakt.lastError
+            for entry in await store.trakt.fetchCalendar(days: days) {
+                guard entry.airDate >= now.addingTimeInterval(-24 * 3600),
+                      entry.airDate <= horizon else { continue }
                 entries.append(CalendarEntry(
-                    metaID: item.metaID, type: item.type,
-                    showName: detail.name, episodeLabel: label,
-                    airDate: date, poster: detail.poster ?? item.poster,
-                    source: "إضافاتك"))
+                    metaID: entry.metaID, type: entry.type,
+                    showName: entry.showName,
+                    episodeLabel: entry.episodeLabel,
+                    airDate: entry.airDate,
+                    poster: posterByID[entry.metaID],
+                    source: "Trakt"))
+            }
+            // fetchCalendar records failures in lastError instead of
+            // throwing; only surface an error this load produced.
+            if entries.isEmpty,
+               let error = store.trakt.lastError,
+               error != errorBefore {
+                result.traktError = error
             }
         }
 
-        // De-duplicate (same title + episode label + day), soonest first.
-        var seen = Set<String>()
+        // Local followed shows from add-on meta release dates:
+        // library + watchlist + continue-watching series.
+        var followed: [MediaCollection.Item] = []
+        var seenShows = Set<String>()
+        for item in store.activeProfile.library
+            + store.activeProfile.watchlist
+        where item.type == "series"
+            && seenShows.insert(item.metaID).inserted {
+            followed.append(item)
+        }
+        for item in store.activeProfile.continueItems
+        where item.type == "series"
+            && seenShows.insert(item.metaID).inserted {
+            followed.append(MediaCollection.Item(
+                metaID: item.metaID, type: item.type,
+                name: item.name, poster: item.poster))
+        }
+        let checked = Array(followed.prefix(30))
+        result.localShowsChecked = checked.count
+
+        // Bounded-concurrency meta fetch (6 at a time) instead of
+        // 30 sequential round-trips freezing the screen.
+        let addons = store.enabledAddons
+        let localEntries = await withTaskGroup(
+            of: [CalendarEntry].self) { group in
+            var collected: [CalendarEntry] = []
+            var iterator = checked.makeIterator()
+            func enqueueNext() {
+                guard let item = iterator.next() else { return }
+                group.addTask {
+                    await localEntries(for: item, addons: addons,
+                                       now: now, horizon: horizon)
+                }
+            }
+            for _ in 0..<min(6, checked.count) { enqueueNext() }
+            for await batch in group {
+                collected.append(contentsOf: batch)
+                enqueueNext()
+            }
+            return collected
+        }
+        entries.append(contentsOf: localEntries)
+
+        // De-duplicate (same title + episode + day; Trakt and local
+        // labels for the same episode share the "S<season> E<ep>"
+        // prefix), soonest first. Prefer the entry with a poster.
+        var byKey: [String: CalendarEntry] = [:]
         let dayFormatter = DateFormatter()
         dayFormatter.dateFormat = "yyyy-MM-dd"
-        return entries
-            .sorted { $0.airDate < $1.airDate }
-            .filter { entry in
-                let key = entry.metaID + "|"
-                    + entry.episodeLabel.prefix(12) + "|"
-                    + dayFormatter.string(from: entry.airDate)
-                return seen.insert(String(key)).inserted
+        dayFormatter.locale = Locale(identifier: "en_US_POSIX")
+        for entry in entries {
+            let episodeKey = entry.episodeLabel
+                .components(separatedBy: " — ").first ?? ""
+            let key = entry.metaID + "|" + episodeKey + "|"
+                + dayFormatter.string(from: entry.airDate)
+            if let existing = byKey[key] {
+                if existing.poster == nil, entry.poster != nil {
+                    byKey[key] = entry
+                }
+            } else {
+                byKey[key] = entry
             }
+        }
+        result.entries = byKey.values.sorted {
+            $0.airDate < $1.airDate
+        }
+        return result
+    }
+
+    /// Back-compat wrapper (entries only).
+    @MainActor
+    static func upcoming(store: AppStore, days: Int = 14) async
+        -> [CalendarEntry] {
+        await load(store: store, days: days).entries
+    }
+
+    private static func localEntries(
+        for item: MediaCollection.Item,
+        addons: [InstalledAddon],
+        now: Date, horizon: Date) async -> [CalendarEntry] {
+        let client = AddonClient()
+        var detail: MetaDetail?
+        for addon in addons {
+            guard let resource = addon.manifest.resource(named: "meta"),
+                  resource.matches(type: item.type, id: item.metaID)
+            else { continue }
+            if let loaded = try? await client.meta(
+                addon: addon, type: item.type, id: item.metaID) {
+                detail = loaded
+                break
+            }
+        }
+        guard let detail else { return [] }
+        var entries: [CalendarEntry] = []
+        for video in detail.videos ?? [] {
+            guard let released = video.released,
+                  let date = parseDate(released),
+                  date >= now.addingTimeInterval(-24 * 3600),
+                  date <= horizon else { continue }
+            var label = video.displayTitle
+            if let season = video.season,
+               let episode = video.episodeNumber {
+                label = "S\(season) E\(episode) — \(label)"
+            }
+            entries.append(CalendarEntry(
+                metaID: item.metaID, type: item.type,
+                showName: detail.name, episodeLabel: label,
+                airDate: date, poster: detail.poster ?? item.poster,
+                source: "إضافاتك"))
+        }
+        return entries
     }
 
     static func parseDate(_ text: String) -> Date? {
+        let trimmed = text.trimmingCharacters(
+            in: .whitespacesAndNewlines)
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = iso.date(from: text) { return date }
+        if let date = iso.date(from: trimmed) { return date }
         iso.formatOptions = [.withInternetDateTime]
-        if let date = iso.date(from: text) { return date }
-        let day = DateFormatter()
-        day.dateFormat = "yyyy-MM-dd"
-        day.locale = Locale(identifier: "en_US_POSIX")
-        return day.date(from: text)
+        if let date = iso.date(from: trimmed) { return date }
+        // Common add-on variants: no colon in offset, date only,
+        // or a plain timestamp without timezone.
+        for format in ["yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+                       "yyyy-MM-dd'T'HH:mm:ssZ",
+                       "yyyy-MM-dd'T'HH:mm:ss",
+                       "yyyy-MM-dd HH:mm:ss",
+                       "yyyy-MM-dd"] {
+            let formatter = DateFormatter()
+            formatter.dateFormat = format
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            if let date = formatter.date(from: trimmed) {
+                return date
+            }
+        }
+        return nil
     }
 
     // MARK: Notifications (opt-in)
@@ -147,7 +271,7 @@ enum CalendarService {
             let content = UNMutableNotificationContent()
             content.title = entry.showName
             content.body = entry.episodeLabel.isEmpty
-                ? "حلقة جديدة متاحة الآن في ومضة"
+                ? "حلقة جديدة متاحة الآن في Wamda"
                 : "حلقة جديدة: \(entry.episodeLabel)"
             content.sound = .default
             let components = Calendar.current.dateComponents(

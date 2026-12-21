@@ -15,6 +15,9 @@ struct TitleRating: Codable, Identifiable, Hashable {
             case .metacritic: return "Metacritic"
             }
         }
+        static var allCasesForSignature: [Source] {
+            [.imdb, .rottenTomatoes, .metacritic, .trakt, .tmdb]
+        }
         var symbol: String {
             switch self {
             case .imdb: return "star.fill"
@@ -31,10 +34,17 @@ struct TitleRating: Codable, Identifiable, Hashable {
     var id: String { source.rawValue }
 }
 
-/// Multi-source ratings: IMDb from add-on meta, Trakt community,
-/// TMDB vote average (user token), Rotten Tomatoes + Metacritic via
-/// OMDb (user-supplied key in Keychain; no embedded key). Cached per
-/// title for 7 days in UserDefaults.
+/// Multi-source ratings, linked + enabled only:
+/// - IMDb: add-on meta first; OMDb fills it when the meta has none.
+///   (IMDb has no free public API key for apps — OMDb is the route,
+///   explained plainly in Settings.)
+/// - Rotten Tomatoes + Metacritic: via the same OMDb key.
+/// - Trakt: community rating, only when the Trakt account is linked.
+/// - TMDB: vote average with the user's token (Keychain).
+/// A source that is disabled or not linked is never fetched and
+/// never shown. Cached per title for 7 days; the cache key carries
+/// the linked-services signature, so linking a key/account later
+/// refetches instead of serving a stale partial row.
 enum RatingsService {
     private struct CacheEntry: Codable {
         var ratings: [TitleRating]
@@ -43,19 +53,43 @@ enum RatingsService {
     private static let cacheKey = "wamda.ratingsCache"
     private static let maxAge: Double = 7 * 24 * 3600
 
+    /// Which services are currently linked (key/account present).
+    @MainActor
+    static func isLinked(_ source: TitleRating.Source,
+                         store: AppStore) -> Bool {
+        switch source {
+        case .imdb, .rottenTomatoes, .metacritic:
+            return KeychainStore.load(
+                KeychainStore.Keys.omdbAPIKey) != nil
+        case .tmdb:
+            return KeychainStore.load(
+                KeychainStore.Keys.tmdbToken) != nil
+        case .trakt:
+            return store.trakt.isConnected
+        }
+    }
+
+    @MainActor
+    private static func linkedSignature(store: AppStore) -> String {
+        TitleRating.Source.allCasesForSignature
+            .map { isLinked($0, store: store) ? "1" : "0" }
+            .joined()
+    }
+
+    /// Drop cached ratings (key saved/removed in Settings) so the
+    /// boxes immediately reflect the new linked state.
+    static func clearCache() {
+        UserDefaults.standard.removeObject(forKey: cacheKey)
+    }
+
     @MainActor
     static func ratings(for meta: MetaDetail,
                         store: AppStore) async -> [TitleRating] {
         let settings = store.settings
         var result: [TitleRating] = []
 
-        if settings.showIMDbRating, let rating = meta.imdbRating {
-            result.append(TitleRating(
-                source: .imdb,
-                display: String(format: "%.1f/10", rating.value)))
-        }
-
-        let cacheID = "\(meta.type):\(meta.id)"
+        let cacheID = "\(meta.type):\(meta.id)|"
+            + linkedSignature(store: store)
         var cached = loadCache()[cacheID]
         if let entry = cached,
            Date().timeIntervalSince1970 - entry.fetchedAt > maxAge {
@@ -77,10 +111,23 @@ enum RatingsService {
                 saveCache(all)
             }
         }
-        for rating in remote {
+
+        // IMDb: add-on meta wins; OMDb fills the gap when linked.
+        if settings.showIMDbRating {
+            if let rating = meta.imdbRating {
+                result.append(TitleRating(
+                    source: .imdb,
+                    display: String(format: "%.1f/10",
+                                    rating.value)))
+            } else if let omdb = remote.first(
+                        where: { $0.source == .imdb }) {
+                result.append(omdb)
+            }
+        }
+        for rating in remote where rating.source != .imdb {
             let enabled: Bool
             switch rating.source {
-            case .imdb: enabled = false // handled from meta above
+            case .imdb: enabled = false // handled above
             case .trakt: enabled = settings.showTraktRating
             case .tmdb: enabled = settings.showTMDBRating
             case .rottenTomatoes:
@@ -101,19 +148,27 @@ enum RatingsService {
     private static func fetchRemote(meta: MetaDetail,
                                     store: AppStore) async
         -> [TitleRating] {
+        let settings = store.settings
         var result: [TitleRating] = []
-        if let percent = await store.trakt.fetchCommunityRating(
+        // Only fetch linked + enabled services.
+        if settings.showTraktRating, store.trakt.isConnected,
+           let percent = await store.trakt.fetchCommunityRating(
             metaID: meta.id, type: meta.type) {
             result.append(TitleRating(
                 source: .trakt,
                 display: "\(Int(percent.rounded()))%"))
         }
-        if let vote = await tmdbVote(meta: meta) {
+        if settings.showTMDBRating,
+           let vote = await tmdbVote(meta: meta) {
             result.append(TitleRating(
                 source: .tmdb,
                 display: String(format: "%.1f/10", vote)))
         }
-        result.append(contentsOf: await omdbRatings(meta: meta))
+        if settings.showIMDbRating
+            || settings.showRottenTomatoesRating
+            || settings.showMetacriticRating {
+            result.append(contentsOf: await omdbRatings(meta: meta))
+        }
         return result
     }
 
@@ -199,13 +254,23 @@ enum RatingsService {
         for entry in (json["Ratings"] as? [[String: Any]]) ?? [] {
             guard let source = entry["Source"] as? String,
                   let value = entry["Value"] as? String else { continue }
-            if source == "Rotten Tomatoes" {
+            if source == "Internet Movie Database" {
+                // OMDb value looks like "8.8/10".
+                result.append(TitleRating(
+                    source: .imdb, display: value))
+            } else if source == "Rotten Tomatoes" {
                 result.append(TitleRating(
                     source: .rottenTomatoes, display: value))
             } else if source == "Metacritic" {
                 result.append(TitleRating(
                     source: .metacritic, display: value))
             }
+        }
+        if !result.contains(where: { $0.source == .imdb }),
+           let imdb = json["imdbRating"] as? String,
+           imdb != "N/A" {
+            result.append(TitleRating(
+                source: .imdb, display: "\(imdb)/10"))
         }
         if !result.contains(where: { $0.source == .metacritic }),
            let metascore = json["Metascore"] as? String,
@@ -214,6 +279,69 @@ enum RatingsService {
                 source: .metacritic, display: "\(metascore)/100"))
         }
         return result
+    }
+
+    // MARK: Connection tests (Settings -> Rating Sources)
+
+    enum TestResult {
+        case ok(String)       // detail, e.g. a sample rating
+        case notLinked
+        case failed(String)   // plain-language reason
+    }
+
+    /// OMDb key test against a well-known title (The Shawshank
+    /// Redemption, tt0111161): proves IMDb/RT/Metacritic route.
+    static func testOMDb() async -> TestResult {
+        guard let key = KeychainStore.load(
+                KeychainStore.Keys.omdbAPIKey), !key.isEmpty else {
+            return .notLinked
+        }
+        guard let encoded = key.addingPercentEncoding(
+                withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string:
+                "https://www.omdbapi.com/?i=tt0111161&apikey=\(encoded)")
+        else { return .failed("bad key format") }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        guard let (data, response) = try? await URLSession.shared
+                .data(for: request) else {
+            return .failed("network")
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200,
+              let json = try? JSONSerialization.jsonObject(with: data)
+                as? [String: Any] else {
+            return .failed("HTTP \(status)")
+        }
+        if (json["Response"] as? String) == "False" {
+            return .failed(json["Error"] as? String
+                           ?? "OMDb rejected the key")
+        }
+        let imdb = json["imdbRating"] as? String ?? "?"
+        return .ok("IMDb \(imdb)/10")
+    }
+
+    /// TMDB token test: /configuration with the saved token/key.
+    static func testTMDB() async -> TestResult {
+        guard let token = KeychainStore.load(
+                KeychainStore.Keys.tmdbToken), !token.isEmpty else {
+            return .notLinked
+        }
+        if await tmdbGET(path: "/configuration", token: token) != nil {
+            return .ok("TMDB")
+        }
+        return .failed("TMDB rejected the token")
+    }
+
+    /// Trakt test: linked account + a live community-rating fetch.
+    @MainActor
+    static func testTrakt(store: AppStore) async -> TestResult {
+        guard store.trakt.isConnected else { return .notLinked }
+        if let percent = await store.trakt.fetchCommunityRating(
+            metaID: "tt0111161", type: "movie") {
+            return .ok("Trakt \(Int(percent.rounded()))%")
+        }
+        return .failed("Trakt did not answer")
     }
 
     // MARK: Cache

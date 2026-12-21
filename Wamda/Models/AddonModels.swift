@@ -212,11 +212,19 @@ struct AddonStream: Codable, Identifiable, Hashable {
         return parts.isEmpty ? "Stream" : parts.joined(separator: " — ")
     }
 
-    /// Only direct-URL streams are playable. Hash-only streams would need a
-    /// torrent engine, which Wamda intentionally does not include.
+    /// Only direct-URL streams play as-is. Hash-only streams need
+    /// Debrid resolution first (no torrent engine in Wamda).
     var isPlayable: Bool {
         guard let url, let parsed = URL(string: url) else { return false }
         return parsed.scheme == "http" || parsed.scheme == "https"
+    }
+
+    /// Torrent stream a configured Debrid provider can turn into a
+    /// direct URL (see DebridService / DetailView.playStream).
+    var isDebridResolvable: Bool {
+        !isPlayable
+            && !(infoHash?.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 
     var requestHeaders: [String: String] {

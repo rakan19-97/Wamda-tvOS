@@ -12,6 +12,93 @@ enum AppLanguage: String, Codable, CaseIterable, Identifiable {
 enum AppTheme: String, Codable, CaseIterable, Identifiable {
     case dark, oledBlack, glass, cinematic
     var id: String { rawValue }
+
+    // Distinct character per theme (not just palette): background
+    // treatment, card corner radius/material, accent behaviour and
+    // focus motion. Other views consume these via ThemePalette.
+    var labelArabic: String {
+        switch self {
+        case .dark: return "داكن"
+        case .oledBlack: return "أسود OLED"
+        case .glass: return "زجاجي"
+        case .cinematic: return "سينمائي (مسائي)"
+        }
+    }
+    var labelEnglish: String {
+        switch self {
+        case .dark: return "Dark"
+        case .oledBlack: return "OLED Black"
+        case .glass: return "Glass"
+        case .cinematic: return "Cinematic (Evening)"
+        }
+    }
+    var characterArabic: String {
+        switch self {
+        case .dark:
+            return "خلفية كحلية هادئة وبطاقات مسطحة بحواف متوسطة وتركيز واضح بحلقة ملوّنة."
+        case .oledBlack:
+            return "أسود حقيقي يطفئ بكسلات OLED، بطاقات شبه مسطحة وحواف حادة وتركيز عالي التباين."
+        case .glass:
+            return "طبقات زجاجية شفافة فوق تدرّج ملوّن، حواف دائرية كبيرة وحركة تركيز ناعمة متمددة."
+        case .cinematic:
+            return "أجواء مسائية دافئة بتدرّج عنبري، حواف صغيرة وبطاقات دافئة وتركيز ذهبي متوهج."
+        }
+    }
+    /// Card/poster corner radius character.
+    var cardCornerRadius: CGFloat {
+        switch self {
+        case .dark: return 18
+        case .oledBlack: return 10
+        case .glass: return 28
+        case .cinematic: return 14
+        }
+    }
+    /// Focus zoom character (glass breathes most, OLED barely moves).
+    var focusScale: CGFloat {
+        switch self {
+        case .dark: return 1.04
+        case .oledBlack: return 1.02
+        case .glass: return 1.07
+        case .cinematic: return 1.05
+        }
+    }
+    var focusAnimationDuration: Double {
+        switch self {
+        case .dark: return 0.18
+        case .oledBlack: return 0.12
+        case .glass: return 0.32
+        case .cinematic: return 0.24
+        }
+    }
+    /// Focus ring width. Cinematic/evening is deliberately thick and
+    /// fully opaque — the old thin translucent ring read as a
+    /// "ghost cursor" on the warm dark background.
+    var focusBorderWidth: CGFloat {
+        switch self {
+        case .dark: return 4
+        case .oledBlack: return 4
+        case .glass: return 3
+        case .cinematic: return 5
+        }
+    }
+    var focusGlowOpacity: Double {
+        switch self {
+        case .dark: return 0.55
+        case .oledBlack: return 0.75
+        case .glass: return 0.45
+        case .cinematic: return 0.90
+        }
+    }
+    /// How strongly the accent tints surfaces (glass/cinematic wash
+    /// surfaces with the accent; dark/OLED keep accent to the cursor).
+    var accentSurfaceWashOpacity: Double {
+        switch self {
+        case .dark: return 0.0
+        case .oledBlack: return 0.0
+        case .glass: return 0.10
+        case .cinematic: return 0.07
+        }
+    }
 }
 
 enum NavigationStyle: String, Codable, CaseIterable, Identifiable {
@@ -37,15 +124,64 @@ enum PosterSize: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// Real fonts shipped with tvOS (Arabic-capable first). The old
+/// system/rounded/serif design options are gone; saved values
+/// migrate: system -> Geeza Pro, rounded -> Avenir Next,
+/// serif -> Damascus. If a named font is ever missing on a tvOS
+/// build, Font.custom falls back to the system font automatically.
 enum FontChoice: String, Codable, CaseIterable, Identifiable {
-    case system, rounded, serif
+    case geezaPro, alNile, damascus
+    case helveticaNeue, avenirNext, futura
     var id: String { rawValue }
-    var design: Font.Design {
+
+    /// PostScript name as installed on tvOS.
+    var fontName: String {
         switch self {
-        case .system: return .default
-        case .rounded: return .rounded
-        case .serif: return .serif
+        case .geezaPro: return "GeezaPro"
+        case .alNile: return "AlNile"
+        case .damascus: return "Damascus"
+        case .helveticaNeue: return "HelveticaNeue"
+        case .avenirNext: return "AvenirNext-Regular"
+        case .futura: return "Futura-Medium"
         }
+    }
+    var label: String {
+        switch self {
+        case .geezaPro: return "Geeza Pro"
+        case .alNile: return "Al Nile"
+        case .damascus: return "Damascus"
+        case .helveticaNeue: return "Helvetica Neue"
+        case .avenirNext: return "Avenir Next"
+        case .futura: return "Futura"
+        }
+    }
+    var supportsArabic: Bool {
+        switch self {
+        case .geezaPro, .alNile, .damascus: return true
+        case .helveticaNeue, .avenirNext, .futura: return false
+        }
+    }
+    /// Kept for existing call sites that build `.system(size:design:)`;
+    /// new code should use `font(size:weight:)` so the named font
+    /// actually applies.
+    var design: Font.Design { .default }
+
+    func font(size: CGFloat, weight: Font.Weight = .regular) -> Font {
+        Font.custom(fontName, size: size).weight(weight)
+    }
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        switch raw {
+        case "system": self = .geezaPro
+        case "rounded": self = .avenirNext
+        case "serif": self = .damascus
+        default: self = FontChoice(rawValue: raw) ?? .geezaPro
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
     }
 }
 
@@ -151,6 +287,38 @@ enum AccountProvider: String, Codable, CaseIterable, Identifiable {
     var label: String { self == .stremio ? "Stremio" : "Nuvio" }
 }
 
+/// Debrid service used to turn torrent (infoHash) streams into direct
+/// HTTPS links with the user's own API key (Keychain only).
+enum DebridProvider: String, Codable, CaseIterable, Identifiable {
+    case none, realDebrid, torBox
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .none: return "—"
+        case .realDebrid: return "Real-Debrid"
+        case .torBox: return "TorBox"
+        }
+    }
+}
+
+/// Personal verdict replacing the old 1...5 star rating UI:
+/// like / dislike only. Trakt mapping is like = 10, dislike = 2,
+/// which equals 5 / 1 stars on the existing stars x 2 Trakt sync,
+/// so TraktService/AppStore rating plumbing keeps working.
+enum PersonalVerdict: String, Codable, CaseIterable, Identifiable {
+    case like, dislike
+    var id: String { rawValue }
+    var traktRating: Int { self == .like ? 10 : 2 }
+    /// Equivalent on the legacy 1...5 star scale (stars x 2 = Trakt).
+    var starsEquivalent: Int { self == .like ? 5 : 1 }
+    /// Migrate a legacy star rating: 4-5 like, 1-2 dislike, 3 neutral.
+    init?(stars: Int) {
+        if stars >= 4 { self = .like }
+        else if stars <= 2 { self = .dislike }
+        else { return nil }
+    }
+}
+
 /// How the detail page orders streams from the user's add-ons.
 /// Poster/backdrop artwork quality. 4K requests the original/largest
 /// variant the source CDN offers; actual resolution depends on what
@@ -172,6 +340,49 @@ enum SkipSegmentMode: String, Codable, CaseIterable, Identifiable {
 enum ClockPosition: String, Codable, CaseIterable, Identifiable {
     case right, left
     var id: String { rawValue }
+}
+
+/// Muted trailer preview delay: how long focus must rest on a
+/// poster / hero / trailer tile before the preview starts.
+/// Direct-URL trailers only (YouTube-only never previews).
+/// Raw value is the delay in seconds; 0 = off.
+enum TrailerPreviewDelay: Int, Codable, CaseIterable, Identifiable {
+    case off = 0
+    case oneSecond = 1
+    case threeSeconds = 3
+    case fiveSeconds = 5
+    var id: Int { rawValue }
+    /// Nil when off, else the focus-rest delay.
+    var seconds: TimeInterval? {
+        self == .off ? nil : TimeInterval(rawValue)
+    }
+    var labelArabic: String {
+        switch self {
+        case .off: return "إيقاف"
+        case .oneSecond: return "بعد ثانية"
+        case .threeSeconds: return "بعد ٣ ثوانٍ"
+        case .fiveSeconds: return "بعد ٥ ثوانٍ"
+        }
+    }
+    var labelEnglish: String {
+        switch self {
+        case .off: return "Off"
+        case .oneSecond: return "After 1 second"
+        case .threeSeconds: return "After 3 seconds"
+        case .fiveSeconds: return "After 5 seconds"
+        }
+    }
+
+    /// Tolerant: an unknown saved value falls back to the default
+    /// instead of failing the whole settings decode.
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(Int.self)
+        self = TrailerPreviewDelay(rawValue: raw) ?? .threeSeconds
+    }
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 }
 
 enum PosterQuality: String, Codable, CaseIterable, Identifiable {
@@ -285,14 +496,45 @@ struct CustomizationSettings: Codable, Hashable {
     // Language & appearance
     var language: AppLanguage = .arabic
     var theme: AppTheme = .dark
-    var accentHex: String = "#FFB43C"          // ومضة amber
+    var accentHex: String = "#FFB43C"          // Wamda amber
     var backgroundHex: String? = nil           // nil = theme default
     var navigationStyle: NavigationStyle = .sidebar
     var posterShape: PosterShape = .portrait
     var posterSize: PosterSize = .standard
     var posterQuality: PosterQuality = .high
-    var fontChoice: FontChoice = .system
+    /// Detail page artwork (backdrop/poster/episode stills) always
+    /// requests the maximum variant the source offers (TMDB
+    /// original), decoded at display size — independent of the
+    /// row poster quality above. Default on.
+    var detailArtworkMaxQuality: Bool = true
+    var fontChoice: FontChoice = .geezaPro
     var textSize: TextSizeChoice = .standard
+    /// Numeric text size 30...200 (%). `textScale` is the value new
+    /// code should multiply font sizes by; legacy `textSize` is kept
+    /// in sync (nearest step) for views not yet migrated.
+    var textSizePercent: Int = 100
+    /// Extra-black OLED background on top of any theme.
+    var oledExtraBlack: Bool = false
+    /// 0.5 / 0.75 / 1.0 — 1.0 is true black (pixels off).
+    var oledBlackIntensity: Double = 1.0
+    /// Show the title under posters (default off, clean posters).
+    var showPosterTitle: Bool = false
+    /// Subtitle font (same tvOS font list as the UI font).
+    var subtitleFontChoice: FontChoice = .geezaPro
+    /// Debrid provider for infoHash streams (key in Keychain only).
+    var debridProvider: DebridProvider = .none
+    /// Automatically resolve infoHash streams via debrid on play.
+    var debridAutoResolve: Bool = true
+
+    var textScale: CGFloat {
+        CGFloat(min(max(textSizePercent, 30), 200)) / 100.0
+    }
+    /// Nearest legacy step for a percent value.
+    static func nearestTextSize(percent: Int) -> TextSizeChoice {
+        if percent < 95 { return .small }
+        if percent > 108 { return .large }
+        return .standard
+    }
 
     // Poster badges — clean by default: no overlays on posters.
     // (Rating badge removed entirely; field kept for import compat.)
@@ -386,7 +628,13 @@ struct CustomizationSettings: Codable, Hashable {
     var showRottenTomatoesRating: Bool = true
     var showMetacriticRating: Bool = true
     /// تشغيل الإعلان تلقائيًا عند التركيز على بلاطة الكاميرا.
+    /// Legacy master switch; `trailerPreviewDelay` supersedes it
+    /// (kept so older saves/exports migrate — see decoder).
     var trailerAutoplayOnFocus: Bool = true
+    /// Focus-rest delay before the muted trailer preview starts
+    /// (poster rows, hero/banner, detail trailer tile).
+    /// Default 3 s; .off disables every preview.
+    var trailerPreviewDelay: TrailerPreviewDelay = .threeSeconds
     /// Optional on-screen clock (top corner overlay).
     var showClock: Bool = true
     var clockPosition: ClockPosition = .right
@@ -461,8 +709,19 @@ struct CustomizationSettings: Codable, Hashable {
         posterShape = try c.decodeIfPresent(PosterShape.self, forKey: .posterShape) ?? d.posterShape
         posterSize = try c.decodeIfPresent(PosterSize.self, forKey: .posterSize) ?? d.posterSize
         posterQuality = try c.decodeIfPresent(PosterQuality.self, forKey: .posterQuality) ?? d.posterQuality
+        detailArtworkMaxQuality = try c.decodeIfPresent(Bool.self, forKey: .detailArtworkMaxQuality) ?? d.detailArtworkMaxQuality
         fontChoice = try c.decodeIfPresent(FontChoice.self, forKey: .fontChoice) ?? d.fontChoice
         textSize = try c.decodeIfPresent(TextSizeChoice.self, forKey: .textSize) ?? d.textSize
+        // Percent migrates from the legacy 3-step size when absent.
+        textSizePercent = min(max(
+            try c.decodeIfPresent(Int.self, forKey: .textSizePercent)
+                ?? Int((textSize.scale * 100).rounded()), 30), 200)
+        oledExtraBlack = try c.decodeIfPresent(Bool.self, forKey: .oledExtraBlack) ?? d.oledExtraBlack
+        oledBlackIntensity = try c.decodeIfPresent(Double.self, forKey: .oledBlackIntensity) ?? d.oledBlackIntensity
+        showPosterTitle = try c.decodeIfPresent(Bool.self, forKey: .showPosterTitle) ?? d.showPosterTitle
+        subtitleFontChoice = try c.decodeIfPresent(FontChoice.self, forKey: .subtitleFontChoice) ?? d.subtitleFontChoice
+        debridProvider = try c.decodeIfPresent(DebridProvider.self, forKey: .debridProvider) ?? d.debridProvider
+        debridAutoResolve = try c.decodeIfPresent(Bool.self, forKey: .debridAutoResolve) ?? d.debridAutoResolve
         showRatingBadge = try c.decodeIfPresent(Bool.self, forKey: .showRatingBadge) ?? d.showRatingBadge
         showYearBadge = try c.decodeIfPresent(Bool.self, forKey: .showYearBadge) ?? d.showYearBadge
         showQualityBadge = try c.decodeIfPresent(Bool.self, forKey: .showQualityBadge) ?? d.showQualityBadge
@@ -515,6 +774,13 @@ struct CustomizationSettings: Codable, Hashable {
         showClock = try c.decodeIfPresent(Bool.self, forKey: .showClock) ?? d.showClock
         clockPosition = try c.decodeIfPresent(ClockPosition.self, forKey: .clockPosition) ?? d.clockPosition
         posterFocusPreviewEnabled = try c.decodeIfPresent(Bool.self, forKey: .posterFocusPreviewEnabled) ?? d.posterFocusPreviewEnabled
+        // Trailer preview delay migration: older saves only had the
+        // two legacy bools — either switched off means .off,
+        // otherwise the new default (3 s).
+        trailerPreviewDelay = try c.decodeIfPresent(
+            TrailerPreviewDelay.self, forKey: .trailerPreviewDelay)
+            ?? ((trailerAutoplayOnFocus && posterFocusPreviewEnabled)
+                ? d.trailerPreviewDelay : .off)
         showSmartTopRatedRow = try c.decodeIfPresent(Bool.self, forKey: .showSmartTopRatedRow) ?? d.showSmartTopRatedRow
         showSmartUnwatchedRow = try c.decodeIfPresent(Bool.self, forKey: .showSmartUnwatchedRow) ?? d.showSmartUnwatchedRow
         showSmartNewThisWeekRow = try c.decodeIfPresent(Bool.self, forKey: .showSmartNewThisWeekRow) ?? d.showSmartNewThisWeekRow
@@ -800,8 +1066,12 @@ struct Profile: Codable, Identifiable, Hashable {
     /// Kids profile: settings locked behind a parent PIN, certification
     /// filter applied, leaving the profile requires a PIN (when set).
     var isKidsProfile: Bool = false
-    /// Personal star ratings (1...5) by metaID, synced to Trakt.
+    /// Legacy personal star ratings (1...5) by metaID, synced to
+    /// Trakt. Kept for compatibility; the UI now uses verdicts.
     var personalRatings: [String: Int] = [:]
+    /// Like/dislike verdicts by metaID (replaces star UI).
+    /// Trakt: like = 10, dislike = 2 (see PersonalVerdict).
+    var verdicts: [String: PersonalVerdict] = [:]
     /// Server memory by metaID.
     var serverMemory: [String: ServerMemory] = [:]
     /// Learned skip marks by show metaID.
@@ -820,7 +1090,7 @@ struct Profile: Codable, Identifiable, Hashable {
              collections, watchedVideoIDs, progress, progressUpdatedAt,
              continueItems, watchlist, watchlistSyncedIDs, watchHistory,
              subtitleOffsetsMs, audioOffsetsMs, isKidsProfile, personalRatings,
-             serverMemory, skipMarks
+             verdicts, serverMemory, skipMarks
     }
 
     /// Tolerant decoding: profiles saved before avatars existed (only
@@ -859,6 +1129,15 @@ struct Profile: Codable, Identifiable, Hashable {
         audioOffsetsMs = try c.decodeIfPresent([String: Int].self, forKey: .audioOffsetsMs) ?? [:]
         isKidsProfile = try c.decodeIfPresent(Bool.self, forKey: .isKidsProfile) ?? false
         personalRatings = try c.decodeIfPresent([String: Int].self, forKey: .personalRatings) ?? [:]
+        if let saved = try c.decodeIfPresent(
+            [String: PersonalVerdict].self, forKey: .verdicts) {
+            verdicts = saved
+        } else {
+            // Migrate legacy stars: 4-5 like, 1-2 dislike, 3 neutral.
+            verdicts = personalRatings.compactMapValues {
+                PersonalVerdict(stars: $0)
+            }
+        }
         serverMemory = try c.decodeIfPresent([String: ServerMemory].self, forKey: .serverMemory) ?? [:]
         skipMarks = try c.decodeIfPresent([String: SkipMarks].self, forKey: .skipMarks) ?? [:]
     }
@@ -883,6 +1162,7 @@ struct Profile: Codable, Identifiable, Hashable {
         try c.encode(audioOffsetsMs, forKey: .audioOffsetsMs)
         try c.encode(isKidsProfile, forKey: .isKidsProfile)
         try c.encode(personalRatings, forKey: .personalRatings)
+        try c.encode(verdicts, forKey: .verdicts)
         try c.encode(serverMemory, forKey: .serverMemory)
         try c.encode(skipMarks, forKey: .skipMarks)
     }
@@ -896,27 +1176,86 @@ struct ThemePalette {
     var accent: Color
     var primaryText: Color
     var secondaryText: Color
+    // Theme character values (see AppTheme). Views should consume
+    // these instead of hard-coding radius/focus behaviour.
+    var theme: AppTheme
+    var backgroundGradient: [Color]
+    var cardCornerRadius: CGFloat
+    var focusScale: CGFloat
+    var focusAnimationDuration: Double
+    var focusBorderWidth: CGFloat
+    /// Cursor/focus ring colour. The accent changes ONLY this (and
+    /// the glow); text under the cursor keeps `focusTextColor`,
+    /// which is always the normal primary text colour.
+    var focusRingColor: Color
+    var focusGlowColor: Color
+    var focusTextColor: Color
+    /// Fill behind a focused row: surface + slight accent wash,
+    /// never a solid accent block (that flipped text colour).
+    var focusFillColor: Color
 
     init(settings: CustomizationSettings) {
+        let theme = settings.effectiveTheme()
+        self.theme = theme
         accent = Color(hex: settings.accentHex) ?? .orange
         primaryText = .white
-        secondaryText = Color.white.opacity(0.65)
-        switch settings.effectiveTheme() {
+        focusTextColor = .white
+        focusRingColor = accent
+        focusGlowColor = accent.opacity(theme.focusGlowOpacity)
+        cardCornerRadius = theme.cardCornerRadius
+        focusScale = theme.focusScale
+        focusAnimationDuration = theme.focusAnimationDuration
+        focusBorderWidth = theme.focusBorderWidth
+        switch theme {
         case .dark:
             background = Color(red: 0.05, green: 0.05, blue: 0.08)
+            backgroundGradient = [Color(red: 0.07, green: 0.07, blue: 0.11),
+                                  Color(red: 0.03, green: 0.03, blue: 0.05)]
             surface = Color.white.opacity(0.08)
+            secondaryText = Color.white.opacity(0.68)
         case .oledBlack:
             background = .black
+            backgroundGradient = [.black, .black]
             surface = Color.white.opacity(0.06)
+            secondaryText = Color.white.opacity(0.70)
         case .glass:
             background = Color(red: 0.10, green: 0.12, blue: 0.18)
-            surface = Color.white.opacity(0.14)
+            backgroundGradient = [Color(red: 0.16, green: 0.20, blue: 0.34),
+                                  Color(red: 0.05, green: 0.06, blue: 0.12)]
+            surface = Color.white.opacity(0.16)
+            secondaryText = Color.white.opacity(0.74)
         case .cinematic:
-            background = Color(red: 0.07, green: 0.04, blue: 0.03)
-            surface = Color(red: 0.16, green: 0.10, blue: 0.07)
+            // Evening theme: warmer but brighter than before, with
+            // stronger secondary text — the old values made the
+            // focus ring and labels nearly invisible (ghost cursor).
+            background = Color(red: 0.10, green: 0.06, blue: 0.04)
+            backgroundGradient = [Color(red: 0.20, green: 0.10, blue: 0.05),
+                                  Color(red: 0.05, green: 0.03, blue: 0.02)]
+            surface = Color(red: 0.24, green: 0.15, blue: 0.10)
+            secondaryText = Color.white.opacity(0.80)
         }
+        // Glass/cinematic surfaces carry a hint of the accent via
+        // focusFillColor and gradients; the base surface stays a
+        // readable neutral so text contrast never depends on accent.
+        focusFillColor = accent.opacity(0.18)
         if let hex = settings.backgroundHex, let custom = Color(hex: hex) {
             background = custom
+            backgroundGradient = [custom, custom]
+        }
+        // OLED extra-black overrides the background (not surfaces,
+        // so cards stay readable). Intensity 1.0 = true black.
+        if settings.oledExtraBlack {
+            let intensity = min(max(settings.oledBlackIntensity, 0), 1)
+            if intensity >= 0.99 {
+                background = .black
+                backgroundGradient = [.black, .black]
+            } else if intensity >= 0.7 {
+                background = Color(red: 0.012, green: 0.012, blue: 0.016)
+                backgroundGradient = [background, .black]
+            } else {
+                background = Color(red: 0.03, green: 0.03, blue: 0.04)
+                backgroundGradient = [background, .black]
+            }
         }
     }
 }

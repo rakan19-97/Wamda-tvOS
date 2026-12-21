@@ -6,6 +6,7 @@ import AVKit
 /// episodes for series, and streams aggregated across all enabled add-ons.
 struct DetailView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
     let preview: MetaPreview
 
     @State private var detail: MetaDetail?
@@ -15,15 +16,18 @@ struct DetailView: View {
     @State private var isLoadingStreams = false
     @State private var playback: PlaybackRequest?
     @State private var externalPlayerMessage: String?
+    /// Debrid resolve progress/error (Arabic), shown by the
+    /// actions and the stream list.
+    @State private var debridStatus: String?
+    @State private var debridResolving = false
     @State private var sortOrder: StreamSortOrder = .smart
     @State private var sortOrderLoaded = false
     @State private var qualityFilter: Int? = nil   // qualityRank
     @State private var hdrFilter: HDRKind? = nil
     @State private var ratings: [TitleRating] = []
-    @FocusState private var trailerTileFocused: Bool
     @State private var trailerPreviewActive = false
     @State private var trailerFocusTask: Task<Void, Never>?
-    @State private var trailerNote: String?
+    @State private var actionNote: String?
     @State private var selectedSeason: Int?
     // Discovery extras (cast / similar / Arabic subtitles)
     @State private var castMembers: [PersonCredit] = []
@@ -41,6 +45,32 @@ struct DetailView: View {
     /// preferred-language sync. Restored from per-title memory.
     @State private var selectedSubtitleURL: String?
     @State private var subtitleChoiceLoaded = false
+    /// Focus starts on Play so the remote lands on the primary
+    /// action (previously nothing owned initial focus and the
+    /// disabled Play button could not be reached at all).
+    @FocusState private var focusedAction: DetailAction?
+    @State private var didSetInitialFocus = false
+    enum DetailAction: Hashable {
+        case play, source, trailer, myList, like, dislike, watched
+    }
+
+    /// Persisted verdict (Profile.verdicts via AppStore.setVerdict);
+    /// legacy star ratings migrate on read for old saves.
+    private var verdict: PersonalVerdict? {
+        if let stored = store.activeProfile.verdicts[preview.id] {
+            return stored
+        }
+        if let stars = store.personalRating(metaID: preview.id) {
+            return PersonalVerdict(stars: stars)
+        }
+        return nil
+    }
+
+    private func toggleVerdict(_ choice: PersonalVerdict) {
+        let next: PersonalVerdict? = verdict == choice ? nil : choice
+        store.setVerdict(metaID: preview.id, type: preview.type,
+                         verdict: next)
+    }
 
     /// Direct-URL trailer from add-on meta, if any.
     private var directTrailer: AddonStream? {
@@ -74,7 +104,8 @@ struct DetailView: View {
         // and passes auto filters, prefer it (auto-restore).
         if let memory = store.serverMemory(metaID: preview.id) {
             let remembered = rankedStreams.filter { ranked in
-                ranked.stream.isPlayable
+                StreamRanker.isAutoCandidate(
+                    stream: ranked.stream, settings: store.settings)
                     && StreamRanker.signature(
                         addonName: ranked.addonName,
                         info: ranked.info) == memory.signature
@@ -88,9 +119,12 @@ struct DetailView: View {
     }
 
     private func runSpeedTest() {
-        guard let candidate = bestStream
-                ?? StreamRanker.bestIgnoringFilters(
-                    groups: streamGroups, settings: store.settings),
+        guard !speedTesting else { return }
+        // Direct streams only: a Debrid (infoHash) pick has no URL
+        // to sample until resolved.
+        guard let candidate = rankedStreams
+                .filter({ $0.stream.isPlayable })
+                .max(by: { $0.score < $1.score }),
               let urlString = candidate.stream.url,
               let url = URL(string: urlString) else {
             speedTestText = store.tr(
@@ -119,12 +153,23 @@ struct DetailView: View {
     }
 
     private var meta: MetaPreview { detail?.asPreview ?? preview }
+
+    /// Detail artwork defaults to maximum quality (TMDB original /
+    /// largest CDN variant), decoded at display size. The Layout
+    /// setting can turn this off to follow poster quality instead.
+    private var detailQuality: PosterQuality? {
+        store.settings.detailArtworkMaxQuality ? .uhd4k : nil
+    }
     private var videos: [MetaVideo] { detail?.videos ?? [] }
     private var isSeries: Bool { !videos.isEmpty }
 
     /// The video streams are requested for: selected episode, else the item itself.
     private var activeVideoID: String {
-        selectedVideoID ?? videos.first?.id ?? preview.id
+        // Default episode = first of the default season (first
+        // season >= 1; Season 0 specials only if nothing else),
+        // matching what the episodes row shows selected.
+        selectedVideoID ?? seasonVideos.first?.id
+            ?? videos.first?.id ?? preview.id
     }
 
     /// Episode after the active one, for تخطي النهاية والحلقة التالية.
@@ -151,19 +196,21 @@ struct DetailView: View {
                 VStack(alignment: .leading, spacing: 40) {
                     header
                     actions(proxy)
-                    personalRatingRow
-                    if isSeries { episodesSection }
-                    castSection
+                    if isSeries { episodesSection(proxy) }
                     similarSection
                     streamsSection
                         .id("streams")
                 }
                 .padding(.horizontal, 60)
                 .padding(.vertical, 40)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .focusSection()
+            .defaultFocus($focusedAction, .play)
         }
-        .background(store.palette.background.ignoresSafeArea())
+        .background { detailBackdrop }
+        // Menu/back pops exactly this page (never exits the app).
+        .onExitCommand { dismiss() }
         .fullScreenCover(item: $playback) { request in
             PlayerView(request: request,
                        onSkipToNextEpisode: nextVideo == nil
@@ -184,6 +231,13 @@ struct DetailView: View {
             await store.trakt.pullSync()
         }
         .onAppear {
+            // Land focus on Play once the hierarchy exists
+            // (first appearance only, so returning from the
+            // player does not yank focus back).
+            if !didSetInitialFocus {
+                didSetInitialFocus = true
+                DispatchQueue.main.async { focusedAction = .play }
+            }
             if !sortOrderLoaded {
                 sortOrderLoaded = true
                 sortOrder = store.settings.streamSortOrder
@@ -202,234 +256,480 @@ struct DetailView: View {
         .task(id: activeVideoID) { await loadStreams() }
     }
 
-    // MARK: Header (layout follows customization)
-
-    @ViewBuilder
-    private var header: some View {
-        switch store.settings.detailLayout {
-        case .backdropFirst:
-            // Backdrop fills the header; title/meta/ratings/synopsis
-            // sit over it on a gradient scrim (reference layout).
-            ZStack(alignment: .bottomLeading) {
-                PosterImage(urlString: meta.background ?? meta.poster,
-                            title: meta.name, kind: .backdrop)
-                    .frame(height: 780)
-                if trailerPreviewActive, let trailer = directTrailer,
-                   let url = trailer.url.flatMap(URL.init(string:)) {
-                    TrailerPreviewView(url: url,
-                                       headers: trailer.requestHeaders)
-                        .frame(height: 780)
-                        .transition(.opacity)
-                }
-                LinearGradient(
-                    colors: [.clear,
-                             store.palette.background.opacity(0.55),
-                             store.palette.background.opacity(0.96)],
-                    startPoint: .top, endPoint: .bottom)
-                titleBlock(onBackdrop: true)
-                    .padding(48)
+    /// Detail artwork as a full-screen background (both layouts),
+    /// scrimmed into the theme background so text stays readable.
+    /// Hit-testing off: artwork/gradient/preview must never sit in
+    /// the focus path or swallow remote presses.
+    private var detailBackdrop: some View {
+        ZStack {
+            store.palette.background
+            PosterImage(urlString: meta.background ?? meta.poster,
+                        title: meta.name, kind: .backdrop,
+                        fallbackURLString: meta.poster,
+                        qualityOverride: detailQuality,
+                        maxPixelSize: 3840)
+                .ignoresSafeArea()
+            if trailerPreviewActive, let trailer = directTrailer,
+               let url = trailer.url.flatMap(URL.init(string:)) {
+                TrailerPreviewView(url: url,
+                                   headers: trailer.requestHeaders)
+                    .ignoresSafeArea()
+                    .transition(.opacity)
             }
-            .cornerRadius(24)
-        case .posterFirst:
-            HStack(alignment: .top, spacing: 48) {
-                PosterImage(urlString: meta.poster, title: meta.name)
-                    .frame(width: 380, height: 570)
-                    .cornerRadius(24)
-                titleBlock(onBackdrop: false)
-            }
+            LinearGradient(
+                colors: [store.palette.background.opacity(0.25),
+                         store.palette.background.opacity(0.72),
+                         store.palette.background],
+                startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+            LinearGradient(
+                colors: [store.palette.background.opacity(0.55),
+                         .clear],
+                startPoint: .leading, endPoint: .center)
+                .ignoresSafeArea()
         }
+        .allowsHitTesting(false)
     }
 
-    private func titleBlock(onBackdrop: Bool) -> some View {
+    // MARK: Header (reference layout over full-screen backdrop)
+    //
+    // Rakan's reference (The Mentalist): full-screen backdrop,
+    // poster card floating at the physical LEFT, right side has
+    // the big title, one meta line (genres • duration • years •
+    // IMDb), a country/awards-style line when data exists (the
+    // add-on model carries director/status/certification, so
+    // those show here — country/awards are not in the model),
+    // Arabic synopsis, circular cast headshots + names, then the
+    // icon action row below, season chips, episode cards.
+    // Other linked ratings sit as Origin-style boxes near the
+    // meta line. No nav bar is hardcoded here — the top bar in
+    // the reference is the user's optional navigation style.
+    // Both detailLayout settings use this layout now;
+    // posterFirst only enlarges the floating poster.
+
+    private var header: some View {
+        let posterWidth: CGFloat =
+            store.settings.detailLayout == .posterFirst ? 420 : 360
+        // LTR HStack pins the poster to the physical left and the
+        // text column to its right in both UI languages; the text
+        // column itself follows the UI direction (Arabic aligns
+        // to the right edge of the column).
+        return HStack(alignment: .bottom, spacing: 52) {
+            PosterImage(urlString: meta.poster, title: meta.name,
+                        fallbackURLString: meta.background,
+                        qualityOverride: detailQuality,
+                        maxPixelSize: 1024)
+                .frame(width: posterWidth,
+                       height: posterWidth * 1.5)
+                .clipShape(RoundedRectangle(cornerRadius: 24,
+                                            style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 24,
+                                     style: .continuous)
+                        .stroke(Color.white.opacity(0.18),
+                                lineWidth: 1))
+                .shadow(color: .black.opacity(0.55),
+                        radius: 28, y: 14)
+                // قائمتي fly animation starts from this poster
+                // when toggled from the detail action row.
+                .background(PosterFrameReporter(metaID: preview.id))
+                .allowsHitTesting(false)
+            titleBlock
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .environment(\.layoutDirection,
+                             store.settings.language
+                                .layoutDirection)
+        }
+        .environment(\.layoutDirection, .leftToRight)
+        // First screen: artwork visible above, header + actions
+        // fill the rest; episodes peek below on scroll.
+        .frame(minHeight: 780, alignment: .bottomLeading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// genres • duration • years • IMDb on one wrapping line.
+    private var metaLine: String {
+        var parts: [String] = []
+        if let genres = meta.genres, !genres.isEmpty {
+            parts.append(genres.prefix(3).joined(separator: "، "))
+        }
+        if let runtime = meta.runtime, !runtime.isEmpty {
+            parts.append(runtime)
+        }
+        if let year = meta.displayYear, !year.isEmpty {
+            parts.append(year)
+        }
+        if let rating = meta.imdbRating {
+            parts.append("IMDb "
+                         + String(format: "%.1f", rating.value))
+        }
+        return parts.joined(separator: "  •  ")
+    }
+
+    /// Director / status / certification when the add-on sent
+    /// them (country/awards are not in the add-on model).
+    private var secondaryMetaLine: String? {
+        var parts: [String] = []
+        if let directors = detail?.director?.values,
+           !directors.isEmpty {
+            parts.append(store.tr("إخراج: ", "Director: ")
+                         + directors.prefix(2)
+                            .joined(separator: "، "))
+        }
+        if let status = detail?.status, !status.isEmpty {
+            parts.append(status)
+        }
+        if let certification = meta.certification,
+           !certification.isEmpty {
+            parts.append(certification)
+        }
+        return parts.isEmpty
+            ? nil : parts.joined(separator: "  •  ")
+    }
+
+    private var titleBlock: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(meta.name)
-                .font(.system(size: 72, weight: .bold,
-                              design: store.settings.fontChoice.design))
-                .foregroundColor(onBackdrop
-                                 ? .white
-                                 : store.palette.primaryText)
+                .font(.system(size: 76, weight: .bold,
+                              design: store.settings
+                                  .fontChoice.design))
+                .foregroundColor(.white)
+                .lineLimit(2)
+                .minimumScaleFactor(0.65)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 1150, alignment: .leading)
 
-            // genres/classification • duration • production year(s)
-            HStack(spacing: 16) {
-                if let genres = meta.genres, !genres.isEmpty {
-                    Text(genres.joined(separator: "، "))
-                }
-                if let certification = meta.certification {
-                    Text("• " + certification)
-                }
-                if let runtime = meta.runtime {
-                    Text("• " + runtime)
-                }
-                if let year = meta.displayYear {
-                    Text("• " + year)
-                }
+            if !metaLine.isEmpty {
+                Text(metaLine)
+                    .font(.system(size: 29, weight: .semibold))
+                    .foregroundColor(Color.white.opacity(0.92))
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.85)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 1150, alignment: .leading)
             }
-            .font(.system(size: 28, weight: .medium))
-            .foregroundColor(onBackdrop
-                             ? Color.white.opacity(0.9)
-                             : store.palette.secondaryText)
+            if let secondaryMetaLine {
+                Text(secondaryMetaLine)
+                    .font(.system(size: 26, weight: .medium))
+                    .foregroundColor(Color.white.opacity(0.75))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 1150, alignment: .leading)
+            }
 
             if !ratings.isEmpty {
-                // Ratings row ABOVE the synopsis (فوق القصة).
-                HStack(spacing: 18) {
-                    ForEach(ratings) { rating in
-                        HStack(spacing: 10) {
-                            Image(systemName: rating.source.symbol)
-                                .foregroundColor(store.palette.accent)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(rating.display)
-                                    .font(.system(size: 30,
-                                                  weight: .bold))
-                                    .foregroundColor(
-                                        store.palette.primaryText)
-                                Text(rating.source.label)
-                                    .font(.system(size: 20))
-                                    .foregroundColor(
-                                        store.palette.secondaryText)
-                            }
-                        }
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 12)
-                        .background(store.palette.surface)
-                        .cornerRadius(16)
-                    }
-                }
+                // Origin-style boxes near the meta line; only
+                // linked + enabled sources reach this row.
+                RatingsChipsRow(ratings: ratings)
             }
 
-            if let description = meta.description {
+            if let description = meta.description,
+               !description.isEmpty {
                 Text(description)
                     .font(.system(size: 28))
-                    .foregroundColor(onBackdrop
-                                     ? Color.white.opacity(0.92)
-                                     : store.palette.primaryText
-                                        .opacity(0.9))
-                    .frame(maxWidth: 1300, alignment: .leading)
+                    .foregroundColor(Color.white.opacity(0.92))
+                    .lineLimit(4)
+                    .minimumScaleFactor(0.9)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 1100, alignment: .leading)
             }
 
-            if let cast = detail?.cast?.values, !cast.isEmpty {
-                Text(store.tr("بطولة: ", "Cast: ") + cast.prefix(6).joined(separator: "، "))
-                    .font(.system(size: 24))
-                    .foregroundColor(store.palette.secondaryText)
-            }
+            headerCastRow
         }
     }
 
-    private func actions(_ proxy: ScrollViewProxy) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-        HStack(spacing: 28) {
-            // تشغيل — smart one-click play (best stream + badges).
-            Button {
-                if let best = bestStream {
-                    playStream(best.stream, addonName: best.addonName)
-                }
-            } label: {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label(
-                        store.settings.playerPreference
-                            == .externalInfuse
-                            ? store.tr("تشغيل في Infuse",
-                                       "Play in Infuse")
-                            : store.tr("تشغيل", "Play"),
-                        systemImage: "play.fill")
-                        .font(.system(size: 32, weight: .bold))
-                    if let best = bestStream {
-                        badgeRow(best.info.badges)
-                    } else if isLoadingStreams {
-                        Text(store.tr("جارٍ جلب الروابط…",
-                                      "Loading streams…"))
-                            .font(.system(size: 22))
+    /// Circular cast headshots + names (first 6), each focusable
+    /// to the person's works. Falls back to cast names text while
+    /// photos load / when the add-on sent names only.
+    @ViewBuilder
+    private var headerCastRow: some View {
+        if !castMembers.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 28) {
+                    ForEach(Array(castMembers.prefix(8))) { person in
+                        NavigationLink(value: PersonRef(
+                            name: person.name,
+                            tmdbPersonID: person.tmdbPersonID,
+                            photoURL: person.photoURL)) {
+                            AccentFocusRing(
+                                palette: store.palette,
+                                cornerRadius: 60) {
+                                VStack(spacing: 10) {
+                                    PosterImage(
+                                        urlString: person.photoURL,
+                                        title: person.name,
+                                        qualityOverride:
+                                            detailQuality,
+                                        maxPixelSize: 400)
+                                        .frame(width: 116,
+                                               height: 116)
+                                        .clipShape(Circle())
+                                        .overlay(
+                                            Circle().stroke(
+                                                Color.white
+                                                    .opacity(0.25),
+                                                lineWidth: 1))
+                                    Text(person.name)
+                                        .font(.system(
+                                            size: 22,
+                                            weight: .semibold))
+                                        .foregroundColor(.white)
+                                        .lineLimit(2)
+                                        .minimumScaleFactor(0.8)
+                                        .multilineTextAlignment(
+                                            .center)
+                                        .frame(width: 150)
+                                }
+                                .padding(6)
+                            }
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .foregroundColor(.white)
-                .padding(.horizontal, 36)
-                .padding(.vertical, 20)
-                .background(store.palette.accent.opacity(0.9))
-                .cornerRadius(20)
+                .padding(.vertical, 8)
             }
-            .buttonStyle(.plain)
-            .disabled(bestStream == nil)
-
-            // اختيار السيرفر — jump to the stream/server list.
-            Button {
-                withAnimation {
-                    proxy.scrollTo("streams", anchor: .top)
-                }
-            } label: {
-                Label(store.tr("اختيار السيرفر", "Choose Server"),
-                      systemImage: "server.rack")
-            }
-
-            Button {
-                store.toggleMyList(MediaCollection.Item(
-                    metaID: preview.id, type: preview.type,
-                    name: meta.name, poster: meta.poster,
-                    year: meta.year?.value,
-                    rating: meta.imdbRating?.value,
-                    background: meta.background,
-                    overview: meta.description,
-                    genres: meta.genres,
-                    runtimeMinutes: parsedRuntimeMinutes))
-            } label: {
-                Label(
-                    store.isInMyList(metaID: preview.id)
-                        ? store.tr("في قائمتي", "In My List")
-                        : store.tr("إضافة للقائمة", "Add to List"),
-                    systemImage: store.isInMyList(metaID: preview.id)
-                        ? "checkmark" : "plus")
-            }
-
-            if hasTrailer {
-                trailerTile
-            }
-
-            Button {
-                let watched = store.isWatched(videoID: activeVideoID)
-                store.setWatched(videoID: activeVideoID, watched: !watched,
-                                 metaID: preview.id, type: preview.type)
-            } label: {
-                Label(
-                    store.isWatched(videoID: activeVideoID)
-                        ? store.tr("شفته", "Watched")
-                        : store.tr("علّم كمشاهَد", "Mark Watched"),
-                    systemImage: "eye")
-            }
-
-            // Arabic subtitle availability (checked before playback;
-            // negative is "unconfirmed", never a hard no).
-            Label(
-                arabicSubtitles == true
-                    ? store.tr("ترجمة عربية متوفرة",
-                               "Arabic subtitles available")
-                    : arabicSubtitles == false
-                        ? store.tr("الترجمة العربية غير مؤكدة",
-                                   "Arabic subtitles unconfirmed")
-                        : store.tr("جارٍ فحص الترجمة العربية…",
-                                   "Checking Arabic subtitles…"),
-                systemImage: arabicSubtitles == true
-                    ? "captions.bubble.fill" : "captions.bubble")
-                .foregroundColor(arabicSubtitles == true
-                                 ? store.palette.accent
-                                 : store.palette.secondaryText)
-            if !subtitles.isEmpty {
-                Text(store.tr("ترجمات متاحة: \(subtitles.count)",
-                              "Subtitles available: \(subtitles.count)"))
-                    .foregroundColor(store.palette.secondaryText)
-            }
-        }
-        .font(.system(size: 28))
-        if let trailerNote {
-            Text(trailerNote)
+            .environment(\.layoutDirection, .leftToRight)
+            .frame(maxWidth: 1150, alignment: .leading)
+            .focusSection()
+        } else if let cast = detail?.cast?.values,
+                  !cast.isEmpty {
+            Text(store.tr("بطولة: ", "Cast: ")
+                 + cast.prefix(6).joined(separator: "، "))
+                .font(.system(size: 25))
+                .foregroundColor(Color.white.opacity(0.8))
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 1100, alignment: .leading)
+        } else if castLoaded {
+            Text(store.tr(
+                "الإضافة ما وفّرت طاقم عمل لهذا العنوان. الصور والأدوار تظهر إذا حفظت توكن TMDB في قسم ربط خدمات التقييم/المزامنة وكان للعنوان معرّف IMDb/TMDB.",
+                "The add-on provided no cast for this title. Photos and roles appear with a TMDB token saved in Rating Services/Sync and an IMDb/TMDB id."))
                 .font(.system(size: 24))
                 .foregroundColor(store.palette.secondaryText)
-        }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 1100, alignment: .leading)
         }
     }
 
-    /// Camera-shaped trailer tile: focus (debounced ~600ms) starts a
-    /// muted inline preview in the backdrop; select plays fullscreen
-    /// with sound. YouTube-only trailers cannot play in-app — the
-    /// tile says so honestly instead of faking playback.
-    private var trailerTile: some View {
+    // MARK: Actions (icon-only row)
+
+    /// One row of circular icon-only actions (reference order):
+    /// play, trailer, المصدر/info (source list), add-to-list,
+    /// watched (eye), like, dislike. Play is
+    /// NEVER disabled — a disabled button is unfocusable on tvOS,
+    /// which is why Play could not be reached while streams were
+    /// loading or filtered out; tapping it explains/scrolls
+    /// instead. Every button is a real plain-style Button with
+    /// the single accent focus ring, and the row is narrow enough
+    /// to always fit on screen.
+    private func actions(_ proxy: ScrollViewProxy) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 22) {
+                // تشغيل — smart one-click play (best stream).
+                Button {
+                    if let best = bestStream {
+                        playStream(best.stream,
+                                   addonName: best.addonName)
+                    } else if isLoadingStreams {
+                        actionNote = store.tr(
+                            "جارٍ جلب الروابط من إضافاتك… جرّب بعد لحظات، أو افتح «المصدر» لمتابعة الروابط أول ما توصل.",
+                            "Loading streams from your add-ons… try again in a moment, or open Source to watch them arrive.")
+                    } else {
+                        actionNote = store.tr(
+                            "ما في رابط جاهز للتشغيل التلقائي حاليًا. افتح «المصدر» واختر رابطًا يدويًا.",
+                            "No stream is ready for auto-play right now. Open Source and pick one manually.")
+                        withAnimation {
+                            proxy.scrollTo("streams", anchor: .top)
+                        }
+                    }
+                } label: {
+                    DetailIconLabel(
+                        symbol: "play.fill", palette: store.palette,
+                        isPrimary: true, isActive: false)
+                }
+                .buttonStyle(.plain)
+                .focused($focusedAction, equals: .play)
+                .accessibilityLabel(store.settings.playerPreference
+                    == .externalInfuse
+                    ? store.tr("تشغيل في Infuse", "Play in Infuse")
+                    : store.tr("تشغيل", "Play"))
+
+                trailerButton
+
+                // المصدر — jump to the stream/source list.
+                Button {
+                    withAnimation {
+                        proxy.scrollTo("streams", anchor: .top)
+                    }
+                } label: {
+                    AccentFocusRing(palette: store.palette,
+                                    cornerRadius: 46) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "play.rectangle.on.rectangle")
+                            .font(.system(size: 30, weight: .semibold))
+                        Text(store.tr("المصدر", "Source"))
+                            .font(.system(size: 28, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(store.palette.primaryText)
+                    .padding(.horizontal, 30)
+                    .frame(height: 92)
+                    .background(store.palette.surface)
+                    .cornerRadius(46)
+                    .overlay(
+                        Capsule().stroke(
+                            Color.white.opacity(0.14), lineWidth: 1))
+                    }
+                }
+                .buttonStyle(.plain)
+                .focused($focusedAction, equals: .source)
+                .accessibilityLabel(store.tr("المصدر", "Source"))
+
+                // إضافة للقائمة / في قائمتي
+                Button {
+                    store.toggleMyList(MediaCollection.Item(
+                        metaID: preview.id, type: preview.type,
+                        name: meta.name, poster: meta.poster,
+                        year: meta.year?.value,
+                        rating: meta.imdbRating?.value,
+                        background: meta.background,
+                        overview: meta.description,
+                        genres: meta.genres,
+                        runtimeMinutes: parsedRuntimeMinutes))
+                } label: {
+                    DetailIconLabel(
+                        symbol: store.isInMyList(metaID: preview.id)
+                            ? "bookmark.fill" : "plus",
+                        palette: store.palette,
+                        isPrimary: false,
+                        isActive: store.isInMyList(metaID: preview.id))
+                }
+                .buttonStyle(.plain)
+                .focused($focusedAction, equals: .myList)
+                .accessibilityLabel(
+                    store.isInMyList(metaID: preview.id)
+                        ? store.tr("في قائمتي", "In My List")
+                        : store.tr("إضافة للقائمة", "Add to List"))
+
+                // علّم كمشاهَد — eye icon.
+                Button {
+                    let watched = store.isWatched(
+                        videoID: activeVideoID)
+                    store.setWatched(
+                        videoID: activeVideoID, watched: !watched,
+                        metaID: preview.id, type: preview.type)
+                } label: {
+                    DetailIconLabel(
+                        symbol: store.isWatched(videoID: activeVideoID)
+                            ? "eye.fill" : "eye.slash",
+                        palette: store.palette,
+                        isPrimary: false,
+                        isActive: store.isWatched(
+                            videoID: activeVideoID))
+                }
+                .buttonStyle(.plain)
+                .focused($focusedAction, equals: .watched)
+                .accessibilityLabel(
+                    store.isWatched(videoID: activeVideoID)
+                        ? store.tr("شفته", "Watched")
+                        : store.tr("علّم كمشاهَد", "Mark Watched"))
+
+                // أعجبني / ما أعجبني (replaces the star rating;
+                // like = Trakt 10, dislike = Trakt 2, tap again
+                // to clear).
+                Button {
+                    toggleVerdict(.like)
+                } label: {
+                    DetailIconLabel(
+                        symbol: verdict == .like
+                            ? "hand.thumbsup.fill" : "hand.thumbsup",
+                        palette: store.palette,
+                        isPrimary: false,
+                        isActive: verdict == .like)
+                }
+                .buttonStyle(.plain)
+                .focused($focusedAction, equals: .like)
+                .accessibilityLabel(store.tr("أعجبني", "Like"))
+
+                Button {
+                    toggleVerdict(.dislike)
+                } label: {
+                    DetailIconLabel(
+                        symbol: verdict == .dislike
+                            ? "hand.thumbsdown.fill" : "hand.thumbsdown",
+                        palette: store.palette,
+                        isPrimary: false,
+                        isActive: verdict == .dislike)
+                }
+                .buttonStyle(.plain)
+                .focused($focusedAction, equals: .dislike)
+                .accessibilityLabel(store.tr("ما أعجبني", "Dislike"))
+
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .focusSection()
+
+            // Best-stream badges / loading state under the row.
+            if let best = bestStream {
+                HStack(spacing: 16) {
+                    Text(store.tr("أفضل رابط: \(best.addonName)",
+                                  "Best stream: \(best.addonName)"))
+                        .font(.system(size: 23, weight: .medium))
+                        .foregroundColor(store.palette.secondaryText)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    badgeRow(best.info.badges)
+                }
+            } else if isLoadingStreams {
+                Text(store.tr("جارٍ جلب الروابط…",
+                              "Loading streams…"))
+                    .font(.system(size: 23))
+                    .foregroundColor(store.palette.secondaryText)
+            }
+
+            // Arabic subtitles: only the positive is shown. The
+            // old "غير مؤكدة" line is gone — absence of proof is
+            // not presented as a warning.
+            if arabicSubtitles == true {
+                Label(store.tr("ترجمة عربية متوفرة",
+                               "Arabic subtitles available"),
+                      systemImage: "captions.bubble.fill")
+                    .font(.system(size: 24, weight: .medium))
+                    .foregroundColor(store.palette.accent)
+                    .lineLimit(1)
+            }
+
+            if let actionNote {
+                Text(actionNote)
+                    .font(.system(size: 24))
+                    .foregroundColor(store.palette.secondaryText)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 1400, alignment: .leading)
+            }
+
+            if let debridStatus {
+                HStack(spacing: 14) {
+                    if debridResolving { ProgressView() }
+                    Text(debridStatus)
+                        .font(.system(size: 24, weight: .medium))
+                        .foregroundColor(store.palette.accent)
+                        .lineLimit(4)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: 1400, alignment: .leading)
+            }
+        }
+    }
+
+    /// Trailer icon button — always present and focusable.
+    /// Focus resting for the configured preview delay (off/1/3/5 s,
+    /// default 3) starts a muted inline preview in the full-screen
+    /// backdrop; moving focus stops it, select plays fullscreen
+    /// with sound. YouTube-only / missing trailers say so honestly
+    /// instead of the button vanishing or doing nothing.
+    private var trailerButton: some View {
         Button {
             stopTrailerPreview()
             if let trailer = directTrailer {
@@ -441,38 +741,34 @@ struct DetailView: View {
                     videoID: preview.id + "-trailer",
                     metaID: preview.id, poster: meta.poster,
                     isTrailer: true)
-            } else {
-                trailerNote = store.tr(
-                    "إعلان هذا العمل متوفر على يوتيوب فقط من الإضافة، وما يقدر يشتغل داخل ومضة مباشرة. افتح تطبيق يوتيوب على Apple TV وابحث عن إعلان «\(meta.name)».",
+            } else if youtubeTrailerID != nil {
+                actionNote = store.tr(
+                    "إعلان هذا العمل متوفر على يوتيوب فقط من الإضافة، وما يقدر يشتغل داخل Wamda مباشرة. افتح تطبيق يوتيوب على Apple TV وابحث عن إعلان «\(meta.name)».",
                     "This trailer is YouTube-only from the add-on and can't play inside Wamda. Open the YouTube app on Apple TV and search for the \(meta.name) trailer.")
+            } else {
+                actionNote = store.tr(
+                    "إضافاتك ما وفّرت إعلانًا لهذا العمل.",
+                    "Your add-ons provided no trailer for this title.")
             }
         } label: {
-            VStack(spacing: 8) {
-                Image(systemName: "video.fill")
-                    .font(.system(size: 40))
-                Text(store.tr("الإعلان", "Trailer"))
-                    .font(.system(size: 24, weight: .semibold))
-            }
-            .frame(width: 170, height: 120)
-            .background(store.palette.surface)
-            .cornerRadius(20)
-            .overlay(
-                RoundedRectangle(cornerRadius: 20)
-                    .stroke(trailerTileFocused
-                            ? store.palette.accent : .clear,
-                            lineWidth: 4))
+            DetailIconLabel(
+                symbol: "video.fill", palette: store.palette,
+                isPrimary: false, isActive: hasTrailer)
         }
         .buttonStyle(.plain)
-        .focused($trailerTileFocused)
-        .onChange(of: trailerTileFocused) { _, focused in
+        .focused($focusedAction, equals: .trailer)
+        .accessibilityLabel(store.tr("الإعلان", "Trailer"))
+        .onChange(of: focusedAction) { _, focused in
             trailerFocusTask?.cancel()
-            if focused {
-                guard store.settings.trailerAutoplayOnFocus,
+            if focused == .trailer {
+                guard let delay = store.settings
+                        .trailerPreviewDelay.seconds,
                       directTrailer != nil else { return }
                 trailerFocusTask = Task {
-                    try? await Task.sleep(nanoseconds: 600_000_000)
-                    guard !Task.isCancelled, trailerTileFocused
-                    else { return }
+                    try? await Task.sleep(
+                        nanoseconds: UInt64(delay * 1_000_000_000))
+                    guard !Task.isCancelled,
+                          focusedAction == .trailer else { return }
                     withAnimation { trailerPreviewActive = true }
                 }
             } else {
@@ -491,19 +787,26 @@ struct DetailView: View {
 
     // MARK: Episodes
 
+    /// Season chips start at 1: Season 0 (specials) is hidden
+    /// unless it is the only season the add-on provided.
     private var seasons: [Int] {
-        Array(Set(videos.map { $0.season ?? 1 })).sorted()
+        let all = Array(Set(videos.map { $0.season ?? 1 })).sorted()
+        let regular = all.filter { $0 >= 1 }
+        return regular.isEmpty ? all : regular
     }
 
     private var activeSeason: Int {
-        selectedSeason ?? seasons.first ?? 1
+        if let selectedSeason, seasons.contains(selectedSeason) {
+            return selectedSeason
+        }
+        return seasons.first ?? 1
     }
 
     private var seasonVideos: [MetaVideo] {
         videos.filter { ($0.season ?? 1) == activeSeason }
     }
 
-    private var episodesSection: some View {
+    private func episodesSection(_ proxy: ScrollViewProxy) -> some View {
         VStack(alignment: .leading, spacing: 24) {
             // Seasons selector chips (الموسم 1، الموسم 2…)
             ScrollView(.horizontal, showsIndicators: false) {
@@ -516,113 +819,169 @@ struct DetailView: View {
                                 selectedVideoID = first.id
                             }
                         } label: {
-                            Text(store.tr("الموسم \(season)",
-                                          "Season \(season)"))
-                                .font(.system(size: 28,
-                                              weight: .semibold))
-                                .foregroundColor(
-                                    season == activeSeason
-                                        ? .black
-                                        : store.palette.primaryText)
-                                .padding(.horizontal, 34)
-                                .padding(.vertical, 16)
-                                .background(
-                                    season == activeSeason
-                                        ? store.palette.accent
-                                        : store.palette.surface)
-                                .cornerRadius(999)
+                            SeasonChipLabel(
+                                title: store.tr("الموسم \(season)",
+                                                "Season \(season)"),
+                                isSelected: season == activeSeason,
+                                palette: store.palette)
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 .padding(.vertical, 8)
             }
+            // LTR row geometry (RTL focus fix, see PosterRow).
+            .environment(\.layoutDirection, .leftToRight)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .focusSection()
 
             // Horizontal landscape episode cards (reference layout).
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 32) {
                     ForEach(seasonVideos) { video in
-                        episodeCard(video)
+                        episodeCard(video, proxy: proxy)
                     }
                 }
                 .padding(.vertical, 12)
             }
+            .environment(\.layoutDirection, .leftToRight)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .focusSection()
         }
     }
 
-    private func episodeCard(_ video: MetaVideo) -> some View {
+    private func episodeCard(_ video: MetaVideo,
+                             proxy: ScrollViewProxy) -> some View {
         let watched = store.isWatched(videoID: video.id)
         let hideDetails = store.settings.hideSpoilers && !watched
         let progress = store.activeProfile.progress[video.id] ?? 0
         let isSelected = selectedVideoID == video.id
-            || (selectedVideoID == nil && video.id == videos.first?.id)
+            || (selectedVideoID == nil
+                && video.id == seasonVideos.first?.id)
         return Button {
+            // Select the episode (streams reload for it via
+            // .task(id: activeVideoID)) and scroll to the source
+            // list so the press has visible effect immediately.
             selectedVideoID = video.id
-        } label: {
-            VStack(alignment: .leading, spacing: 12) {
-                ZStack(alignment: .bottomLeading) {
-                    PosterImage(
-                        urlString: hideDetails
-                            ? nil : video.thumbnail,
-                        title: "")
-                        .frame(width: 540, height: 304)
-                    if watched {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 40))
-                            .foregroundColor(store.palette.accent)
-                            .padding(16)
-                    }
-                    if progress > 0 && progress < 0.95 {
-                        ProgressView(value: progress)
-                            .tint(store.palette.accent)
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, 12)
-                    }
-                }
-                .cornerRadius(18)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18)
-                        .stroke(isSelected
-                                ? store.palette.accent : .clear,
-                                lineWidth: 4))
-
-                Text(hideDetails
-                     ? "\(video.episodeNumber ?? 0). "
-                        + store.tr("حلقة لم تشاهدها بعد",
-                                   "Unwatched episode")
-                     : "\(video.episodeNumber ?? 0). "
-                        + video.displayTitle)
-                    .font(.system(size: 30, weight: .semibold))
-                    .foregroundColor(store.palette.primaryText)
-                    .lineLimit(1)
-                if let detail,
-                   let finale = DiscoveryService.finaleBadge(
-                       video: video, detail: detail) {
-                    Text(finale)
-                        .font(.system(size: 22, weight: .bold))
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 5)
-                        .background(store.palette.accent)
-                        .cornerRadius(8)
-                }
-                if let released = video.released {
-                    Text(airDateText(released))
-                        .font(.system(size: 24))
-                        .foregroundColor(store.palette.secondaryText)
-                }
-                if !hideDetails,
-                   let overview = video.overview ?? video.description {
-                    Text(overview)
-                        .font(.system(size: 24))
-                        .foregroundColor(store.palette.secondaryText)
-                        .lineLimit(2)
-                        .frame(width: 540, alignment: .leading)
-                }
+            if let season = video.season,
+               seasons.contains(season) {
+                selectedSeason = season
             }
-            .frame(width: 540, alignment: .leading)
+            withAnimation {
+                proxy.scrollTo("streams", anchor: .top)
+            }
+        } label: {
+            AccentFocusRing(palette: store.palette,
+                            cornerRadius: 18) {
+                VStack(alignment: .leading, spacing: 12) {
+                    ZStack(alignment: .topLeading) {
+                        // Still -> backdrop -> poster -> dark
+                        // gradient + episode title (PosterImage
+                        // placeholder). Never blank white.
+                        // Spoiler-hidden episodes skip the still
+                        // and use the title artwork instead.
+                        PosterImage(
+                            urlString: hideDetails
+                                ? (meta.background ?? meta.poster)
+                                : video.thumbnail,
+                            title: hideDetails
+                                ? store.tr("حلقة لم تشاهدها بعد",
+                                           "Unwatched episode")
+                                : video.displayTitle,
+                            kind: .backdrop,
+                            fallbackURLString: hideDetails
+                                ? meta.poster
+                                : (meta.background ?? meta.poster),
+                            qualityOverride: detailQuality,
+                            maxPixelSize: 1280)
+                            .frame(width: 540, height: 304)
+                        if hideDetails {
+                            Color.black.opacity(0.45)
+                                .frame(width: 540, height: 304)
+                                .allowsHitTesting(false)
+                        }
+                        // Watched mark overlaid on top of the card.
+                        if watched {
+                            Image(systemName: "eye.fill")
+                                .font(.system(size: 30,
+                                              weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(14)
+                                .background(
+                                    Circle().fill(
+                                        store.palette.accent))
+                                .padding(16)
+                                .accessibilityLabel(store.tr(
+                                    "مشاهَدة", "Watched"))
+                        }
+                        if progress > 0 && progress < 0.95 {
+                            VStack {
+                                Spacer()
+                                ProgressView(value: progress)
+                                    .tint(store.palette.accent)
+                                    .padding(.horizontal, 16)
+                                    .padding(.bottom, 12)
+                            }
+                            .frame(width: 540, height: 304)
+                        }
+                    }
+                    .frame(width: 540, height: 304)
+                    .cornerRadius(18)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18)
+                            .stroke(isSelected
+                                    ? store.palette.accent.opacity(0.65)
+                                    : .clear,
+                                    lineWidth: 3))
+
+                    Text(hideDetails
+                         ? "\(video.episodeNumber ?? 0). "
+                            + store.tr("حلقة لم تشاهدها بعد",
+                                       "Unwatched episode")
+                         : "\(video.episodeNumber ?? 0). "
+                            + video.displayTitle)
+                        .font(.system(size: 30, weight: .semibold))
+                        .foregroundColor(store.palette.primaryText)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.85)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: 540, alignment: .leading)
+                    if let detail,
+                       let finale = DiscoveryService.finaleBadge(
+                           video: video, detail: detail) {
+                        Text(finale)
+                            .font(.system(size: 22, weight: .bold))
+                            .foregroundColor(.black)
+                            .lineLimit(1)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 5)
+                            .background(store.palette.accent)
+                            .cornerRadius(8)
+                    }
+                    if let released = video.released {
+                        Text(airDateText(released))
+                            .font(.system(size: 24))
+                            .foregroundColor(
+                                store.palette.secondaryText)
+                            .lineLimit(1)
+                    }
+                    if !hideDetails,
+                       let overview = video.overview
+                           ?? video.description {
+                        Text(overview)
+                            .font(.system(size: 24))
+                            .foregroundColor(
+                                store.palette.secondaryText)
+                            .lineLimit(3)
+                            .minimumScaleFactor(0.9)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                            .frame(width: 540, alignment: .leading)
+                    }
+                }
+                .frame(width: 540, alignment: .leading)
+                .padding(6)
+            }
         }
         .buttonStyle(.plain)
     }
@@ -654,42 +1013,7 @@ struct DetailView: View {
     }
 
 
-    // MARK: Personal rating / cast / similar
-
-    private var personalRatingRow: some View {
-        HStack(spacing: 20) {
-            Text(store.tr("تقييمي", "My Rating"))
-                .font(.system(size: 30, weight: .bold))
-                .foregroundColor(store.palette.primaryText)
-            ForEach(1...5, id: \.self) { star in
-                Button {
-                    let current = store.personalRating(
-                        metaID: preview.id)
-                    store.setPersonalRating(
-                        metaID: preview.id, type: preview.type,
-                        stars: current == star ? nil : star)
-                } label: {
-                    Image(systemName:
-                        (store.personalRating(metaID: preview.id) ?? 0)
-                            >= star ? "star.fill" : "star")
-                        .font(.system(size: 40))
-                        .foregroundColor(store.palette.accent)
-                }
-                .buttonStyle(.plain)
-            }
-            Text(store.isGuestMode
-                 ? store.tr("وضع الضيف: التقييم ما ينحفظ",
-                            "Guest mode: rating is not saved")
-                 : store.trakt.isConnected
-                    ? store.tr("ينزامن مع Trakt تلقائيًا",
-                               "Syncs to Trakt automatically")
-                    : store.tr("تقييمك الشخصي، منفصل عن تقييمات الجمهور",
-                               "Your personal rating, separate from community scores"))
-                .font(.system(size: 23))
-                .foregroundColor(store.palette.secondaryText)
-            Spacer()
-        }
-    }
+    // MARK: Cast / similar
 
     @ViewBuilder
     private var castSection: some View {
@@ -705,6 +1029,8 @@ struct DetailView: View {
                     "The add-on provided no cast for this title. Photos and roles appear with a TMDB token saved in Sync and an IMDb/TMDB id."))
                     .font(.system(size: 25))
                     .foregroundColor(store.palette.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 1500, alignment: .leading)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 30) {
@@ -713,10 +1039,15 @@ struct DetailView: View {
                                 name: person.name,
                                 tmdbPersonID: person.tmdbPersonID,
                                 photoURL: person.photoURL)) {
+                                AccentFocusRing(
+                                    palette: store.palette,
+                                    cornerRadius: 18) {
                                 VStack(spacing: 12) {
                                     PosterImage(
                                         urlString: person.photoURL,
-                                        title: person.name)
+                                        title: person.name,
+                                        qualityOverride: detailQuality,
+                                        maxPixelSize: 600)
                                         .frame(width: 220, height: 300)
                                         .cornerRadius(18)
                                     Text(person.name)
@@ -725,6 +1056,9 @@ struct DetailView: View {
                                         .foregroundColor(
                                             store.palette.primaryText)
                                         .lineLimit(2)
+                                        .minimumScaleFactor(0.8)
+                                        .fixedSize(horizontal: false,
+                                                   vertical: true)
                                         .multilineTextAlignment(.center)
                                     if let role = person.role,
                                        !role.isEmpty {
@@ -739,12 +1073,16 @@ struct DetailView: View {
                                     }
                                 }
                                 .frame(width: 230)
+                                .padding(6)
+                                }
                             }
                             .buttonStyle(.plain)
                         }
                     }
                     .padding(.vertical, 10)
                 }
+                .environment(\.layoutDirection, .leftToRight)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .focusSection()
             }
         }
@@ -775,14 +1113,31 @@ struct DetailView: View {
 
     private var streamsSection: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Text(store.tr("روابط المشاهدة من إضافاتك", "Streams from your add-ons"))
+            Text(store.tr("المصدر — روابط المشاهدة من إضافاتك", "Source — streams from your add-ons"))
                 .font(.system(size: 38, weight: .bold))
                 .foregroundColor(store.palette.primaryText)
+                .lineLimit(2)
+                .minimumScaleFactor(0.85)
 
             if let externalPlayerMessage {
                 Text(externalPlayerMessage)
                     .font(.system(size: 26))
                     .foregroundColor(store.palette.accent)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 1500, alignment: .leading)
+            }
+
+            if let debridStatus {
+                HStack(spacing: 14) {
+                    if debridResolving { ProgressView() }
+                    Text(debridStatus)
+                        .font(.system(size: 26, weight: .medium))
+                        .foregroundColor(store.palette.accent)
+                        .lineLimit(4)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: 1500, alignment: .leading)
             }
 
             if store.enabledAddons.isEmpty {
@@ -811,23 +1166,30 @@ struct DetailView: View {
                     Button {
                         showComparison = true
                     } label: {
-                        Label(store.tr("مقارنة السيرفرات",
-                                       "Compare Servers"),
-                              systemImage: "tablecells")
+                        DetailPillLabel(
+                            title: store.tr("مقارنة المصادر",
+                                            "Compare Sources"),
+                            symbol: "tablecells",
+                            palette: store.palette)
                     }
+                    .buttonStyle(.plain)
                     subtitleFilePicker
                     Button {
                         runSpeedTest()
                     } label: {
-                        Label(speedTesting
-                              ? store.tr("جارٍ القياس…", "Measuring…")
-                              : store.tr("قياس سرعة هذا الرابط",
-                                         "Test This Stream's Speed"),
-                              systemImage: "speedometer")
+                        DetailPillLabel(
+                            title: speedTesting
+                                ? store.tr("جارٍ القياس…",
+                                           "Measuring…")
+                                : store.tr("قياس سرعة هذا الرابط",
+                                           "Test This Stream's Speed"),
+                            symbol: "speedometer",
+                            palette: store.palette)
                     }
-                    .disabled(speedTesting)
+                    .buttonStyle(.plain)
                 }
                 .font(.system(size: 26))
+                .focusSection()
                 if let speedTestText {
                     Text(speedTestText)
                         .font(.system(size: 25))
@@ -860,6 +1222,8 @@ struct DetailView: View {
                                                   weight: .bold))
                                     .foregroundColor(
                                         store.palette.primaryText)
+                                    .lineLimit(2)
+                                    .minimumScaleFactor(0.85)
                                 Text("\(groupStreams.count)")
                                     .font(.system(size: 24,
                                                   weight: .semibold))
@@ -911,8 +1275,9 @@ struct DetailView: View {
                     "No external subtitle files from add-ons — embedded tracks are picked in the player"))
             }
         } label: {
-            Label(chosenSubtitleLabel,
-                  systemImage: "captions.bubble.fill")
+            DetailPillLabel(title: chosenSubtitleLabel,
+                            symbol: "captions.bubble.fill",
+                            palette: store.palette)
         }
     }
 
@@ -942,6 +1307,8 @@ struct DetailView: View {
             Button {
                 playStream(best.stream)
             } label: {
+                AccentFocusRing(palette: store.palette,
+                                cornerRadius: 20) {
                 HStack(spacing: 24) {
                     Image(systemName: "play.circle.fill")
                         .font(.system(size: 64))
@@ -951,11 +1318,15 @@ struct DetailView: View {
                                         "Smart Play in Infuse")
                              : store.tr("تشغيل ذكي", "Smart Play"))
                             .font(.system(size: 36, weight: .bold))
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.85)
                         Text(store.tr(
                             "أفضل رابط حسب تفضيلاتك من \(best.addonName)",
                             "Best stream for your preferences, from \(best.addonName)"))
                             .font(.system(size: 24))
                             .foregroundColor(.white.opacity(0.85))
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.85)
                         badgeRow(best.info.badges)
                     }
                     Spacer()
@@ -964,6 +1335,7 @@ struct DetailView: View {
                 .padding(28)
                 .background(store.palette.accent.opacity(0.85))
                 .cornerRadius(20)
+                }
             }
             .buttonStyle(.plain)
         }
@@ -971,9 +1343,11 @@ struct DetailView: View {
 
     private func badgeRow(_ badges: [String]) -> some View {
         HStack(spacing: 10) {
-            ForEach(badges, id: \.self) { badge in
+            ForEach(Array(badges.prefix(5)), id: \.self) { badge in
                 Text(badge)
                     .font(.system(size: 21, weight: .bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .foregroundColor(.white)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 5)
@@ -1014,9 +1388,55 @@ struct DetailView: View {
         .font(.system(size: 26))
     }
 
+    /// Turns an infoHash stream into a direct-URL stream via the
+    /// configured Debrid provider (user's own key). Direct streams
+    /// pass through unchanged. Progress/errors are Arabic and land
+    /// in `debridStatus`; nil means "do not play".
+    private func debridResolved(_ stream: AddonStream) async
+        -> AddonStream? {
+        if stream.isPlayable { return stream }
+        guard stream.isDebridResolvable,
+              let infoHash = stream.infoHash else { return nil }
+        let provider = store.settings.debridProvider
+        guard provider != .none else {
+            debridStatus = store.tr(
+                "هذا رابط تورنت (infoHash) ويحتاج خدمة Debrid عشان يتحوّل لرابط مباشر. اختر Real-Debrid أو TorBox والصق مفتاحك من الإعدادات ← الحسابات ← Debrid.",
+                "This is a torrent (infoHash) stream and needs a Debrid service to become a direct link. Pick Real-Debrid or TorBox and paste your key in Settings → Accounts → Debrid.")
+            return nil
+        }
+        guard DebridService.hasKey(for: provider) else {
+            debridStatus = store.tr(
+                "ما في مفتاح API محفوظ لخدمة \(provider.label). الصقه من الإعدادات ← الحسابات ← Debrid.",
+                "No API key saved for \(provider.label). Paste it in Settings → Accounts → Debrid.")
+            return nil
+        }
+        guard !debridResolving else { return nil }
+        debridResolving = true
+        debridStatus = store.tr(
+            "جارٍ تحويل رابط التورنت عبر \(provider.label)… ممكن ياخذ ثواني إذا كان مخزّنًا عندهم.",
+            "Converting the torrent stream via \(provider.label)… a few seconds if it is cached with them.")
+        defer { debridResolving = false }
+        do {
+            let url = try await DebridService.resolve(
+                settings: store.settings, infoHash: infoHash,
+                fileIdx: stream.fileIdx)
+            debridStatus = nil
+            var resolved = stream
+            resolved.url = url.absoluteString
+            resolved.infoHash = nil
+            return resolved
+        } catch {
+            // DebridError descriptions are Arabic already.
+            debridStatus = (error as? LocalizedError)?
+                .errorDescription ?? error.localizedDescription
+            return nil
+        }
+    }
+
     private func playStream(_ stream: AddonStream,
                             addonName: String? = nil) {
-        guard stream.isPlayable else { return }
+        guard stream.isPlayable || stream.isDebridResolvable
+        else { return }
         // ذاكرة السيرفر: remember signature + subtitle choice.
         if let addonName {
             store.rememberServer(
@@ -1025,10 +1445,12 @@ struct DetailView: View {
                 subtitleLanguage:
                     store.settings.preferredSubtitleLanguage)
         }
-        if store.settings.playerPreference == .externalInfuse {
-            Task { await playInInfuse(stream) }
-        } else {
-            Task {
+        Task {
+            guard let ready = await debridResolved(stream)
+            else { return }
+            if store.settings.playerPreference == .externalInfuse {
+                await playInInfuse(ready)
+            } else {
                 await store.trakt.pullSync(force: true)
                 let canonicalID = TraktIdentity.parse(
                     videoID: activeVideoID, metaID: preview.id,
@@ -1042,7 +1464,7 @@ struct DetailView: View {
                         * Double(parsedRuntimeMinutes ?? 0) * 60
                     : 0
                 playback = PlaybackRequest(
-                    stream: stream,
+                    stream: ready,
                     title: meta.name,
                     type: preview.type,
                     videoID: activeVideoID,
@@ -1065,9 +1487,15 @@ struct DetailView: View {
         Button {
             playStream(stream, addonName: ranked.addonName)
         } label: {
+            AccentFocusRing(palette: store.palette,
+                            cornerRadius: 16) {
             HStack(spacing: 20) {
-                Image(systemName: stream.isPlayable ? "play.fill" : "play.slash")
+                Image(systemName: stream.isPlayable
+                      ? "play.fill"
+                      : (stream.isDebridResolvable
+                         ? "bolt.fill" : "play.slash"))
                     .foregroundColor(stream.isPlayable
+                                     || stream.isDebridResolvable
                                      ? store.palette.accent
                                      : store.palette.secondaryText)
                 VStack(alignment: .leading, spacing: 4) {
@@ -1075,17 +1503,32 @@ struct DetailView: View {
                         .font(.system(size: 28))
                         .foregroundColor(store.palette.primaryText)
                         .lineLimit(2)
+                        .minimumScaleFactor(0.85)
+                        .fixedSize(horizontal: false, vertical: true)
                     if let description = stream.description, !description.isEmpty {
                         Text(description)
                             .font(.system(size: 22))
                             .foregroundColor(store.palette.secondaryText)
-                            .lineLimit(2)
+                            .lineLimit(3)
+                            .minimumScaleFactor(0.9)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
                     }
                     if !ranked.info.badges.isEmpty {
                         badgeRow(ranked.info.badges)
                     }
-                    if !stream.isPlayable {
-                        Text(store.tr("رابط غير مباشر — غير قابل للتشغيل في ومضة",
+                    if stream.isDebridResolvable {
+                        Text(store.settings.debridProvider == .none
+                             ? store.tr(
+                                "رابط تورنت — فعّل Debrid من الإعدادات ← الحسابات عشان يشتغل",
+                                "Torrent stream — enable Debrid in Settings → Accounts to play it")
+                             : store.tr(
+                                "رابط تورنت — يتحوّل عبر \(store.settings.debridProvider.label) عند التشغيل",
+                                "Torrent stream — converted via \(store.settings.debridProvider.label) on play"))
+                            .font(.system(size: 22))
+                            .foregroundColor(store.palette.secondaryText)
+                    } else if !stream.isPlayable {
+                        Text(store.tr("رابط غير مباشر — غير قابل للتشغيل في Wamda",
                                       "No direct URL — not playable in Wamda"))
                             .font(.system(size: 22))
                             .foregroundColor(store.palette.secondaryText)
@@ -1105,14 +1548,25 @@ struct DetailView: View {
             .padding(22)
             .background(store.palette.surface)
             .cornerRadius(16)
+            }
         }
-        .disabled(!stream.isPlayable)
+        .buttonStyle(.plain)
+        // Debrid rows stay focusable even without a provider so a
+        // tap explains how to enable it instead of dead-ending.
+        .disabled(!stream.isPlayable && !stream.isDebridResolvable)
 
         // Per-stream external player action, available regardless of the
-        // default player preference.
+        // default player preference. Torrent rows resolve via
+        // Debrid first, then hand the direct URL to Infuse.
         Button {
-            Task { await playInInfuse(stream) }
+            Task {
+                if let ready = await debridResolved(stream) {
+                    await playInInfuse(ready)
+                }
+            }
         } label: {
+            AccentFocusRing(palette: store.palette,
+                            cornerRadius: 16) {
             VStack(spacing: 8) {
                 Image(systemName: "arrow.up.forward.app.fill")
                     .font(.system(size: 32))
@@ -1125,8 +1579,10 @@ struct DetailView: View {
             .padding(.vertical, 22)
             .background(store.palette.surface)
             .cornerRadius(16)
+            }
         }
-        .disabled(!stream.isPlayable)
+        .buttonStyle(.plain)
+        .disabled(!stream.isPlayable && !stream.isDebridResolvable)
         }
     }
 
@@ -1143,7 +1599,7 @@ struct DetailView: View {
         guard stream.isPlayable, let streamURL = stream.url else { return }
         guard ExternalPlayerService.isInfuseAvailable else {
             externalPlayerMessage = store.tr(
-                "Infuse غير مثبّت على هذا الجهاز. ثبّته من App Store (إصدار 8.4.7 أو أحدث) أو شغّل الرابط بمشغّل ومضة الداخلي.",
+                "Infuse غير مثبّت على هذا الجهاز. ثبّته من App Store (إصدار 8.4.7 أو أحدث) أو شغّل الرابط بمشغّل Wamda الداخلي.",
                 "Infuse is not installed on this device. Install it from the App Store (8.4.7 or later), or play this stream with Wamda's built-in player.")
             return
         }
@@ -1181,11 +1637,11 @@ struct DetailView: View {
 
         if !opened {
             externalPlayerMessage = store.tr(
-                "ما قدرنا نفتح Infuse. تأكد إنه مثبّت ومحدّث، أو جرّب مشغّل ومضة الداخلي.",
+                "ما قدرنا نفتح Infuse. تأكد إنه مثبّت ومحدّث، أو جرّب مشغّل Wamda الداخلي.",
                 "Could not open Infuse. Make sure it is installed and up to date, or try Wamda's built-in player.")
         } else if !stream.requestHeaders.isEmpty {
             externalPlayerMessage = store.tr(
-                "تنبيه: هذا الرابط يحتاج هيدرز خاصة ما تنتقل لـ Infuse، فممكن يفشل هناك. مشغّل ومضة الداخلي يدعمها.",
+                "تنبيه: هذا الرابط يحتاج هيدرز خاصة ما تنتقل لـ Infuse، فممكن يفشل هناك. مشغّل Wamda الداخلي يدعمها.",
                 "Note: this stream needs custom headers that cannot be passed to Infuse, so it may fail there. Wamda's built-in player supports them.")
         } else {
             externalPlayerMessage = nil
@@ -1288,6 +1744,113 @@ struct DetailView: View {
     }
 }
 
+
+/// Circular icon-only action label. Focus = the palette's single
+/// ring colour over its focus fill, subtle scale (<=1.05); the
+/// primary (Play) button is a larger accent disc.
+struct DetailIconLabel: View {
+    @Environment(\.isFocused) private var isFocused
+    let symbol: String
+    let palette: ThemePalette
+    let isPrimary: Bool
+    let isActive: Bool
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: isPrimary ? 42 : 34,
+                          weight: .semibold))
+            .foregroundColor(
+                isPrimary ? .white
+                    : (isActive ? palette.accent
+                       : palette.primaryText))
+            .frame(width: isPrimary ? 112 : 92,
+                   height: isPrimary ? 112 : 92)
+            .background(
+                Circle().fill(
+                    isPrimary ? palette.accent
+                        : (isFocused ? palette.focusFillColor
+                           : palette.surface)))
+            .overlay(
+                Circle().stroke(
+                    isFocused ? palette.focusRingColor
+                        : Color.white.opacity(0.14),
+                    lineWidth: isFocused
+                        ? palette.focusBorderWidth : 1))
+            .scaleEffect(isFocused
+                         ? min(palette.focusScale, 1.05) : 1.0)
+            .animation(.easeOut(
+                duration: palette.focusAnimationDuration),
+                value: isFocused)
+    }
+}
+
+/// Pill label for secondary Detail buttons (compare/subtitles/
+/// speed) with the same single focus ring.
+struct DetailPillLabel: View {
+    @Environment(\.isFocused) private var isFocused
+    let title: String
+    let symbol: String
+    let palette: ThemePalette
+
+    var body: some View {
+        Label(title, systemImage: symbol)
+            .font(.system(size: 26, weight: .semibold))
+            .foregroundColor(palette.primaryText)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .padding(.horizontal, 28)
+            .padding(.vertical, 16)
+            .background(
+                Capsule().fill(isFocused ? palette.focusFillColor
+                               : palette.surface))
+            .overlay(
+                Capsule().stroke(
+                    isFocused ? palette.focusRingColor
+                        : Color.white.opacity(0.14),
+                    lineWidth: isFocused
+                        ? palette.focusBorderWidth : 1))
+            .scaleEffect(isFocused
+                         ? min(palette.focusScale, 1.05) : 1.0)
+            .animation(.easeOut(
+                duration: palette.focusAnimationDuration),
+                value: isFocused)
+    }
+}
+
+/// Season chip with visible focus (selected = accent fill,
+/// focused = single accent ring; never both cursors at once
+/// beyond the one ring colour).
+struct SeasonChipLabel: View {
+    @Environment(\.isFocused) private var isFocused
+    let title: String
+    let isSelected: Bool
+    let palette: ThemePalette
+
+    var body: some View {
+        Text(title)
+            .font(.system(size: 28, weight: .semibold))
+            .foregroundColor(isSelected ? .black
+                             : palette.primaryText)
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .padding(.horizontal, 34)
+            .padding(.vertical, 16)
+            .background(
+                Capsule().fill(isSelected ? palette.accent
+                               : (isFocused ? palette.focusFillColor
+                                  : palette.surface)))
+            .overlay(
+                Capsule().stroke(
+                    isFocused ? palette.focusRingColor
+                        : Color.clear,
+                    lineWidth: palette.focusBorderWidth))
+            .scaleEffect(isFocused
+                         ? min(palette.focusScale, 1.05) : 1.0)
+            .animation(.easeOut(
+                duration: palette.focusAnimationDuration),
+                value: isFocused)
+    }
+}
 
 /// Muted inline trailer preview (AVPlayerLayer), looped, no controls.
 /// Created only while the camera tile holds focus (after debounce).

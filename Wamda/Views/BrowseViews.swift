@@ -1,90 +1,41 @@
 import SwiftUI
 
 // MARK: - Discover
+//
+// Perf (item 37 — lag/freeze/disappearing text): catalogs load
+// concurrently and publish progressively; publishing is cheap
+// (no per-arrival filtering pass over every section, kids filter
+// only for kids profiles); the list is a LazyVStack with stable
+// section IDs; items are de-duplicated and capped per row.
+// Poster artwork is downsampled + cached (Artwork/Components),
+// and PosterImage no longer uses a GeometryReader per tile.
+//
+// Layout (Rakan, photo round): NO filter row on Discover — it
+// clipped its Arabic labels and sat under the clock. Instead a
+// full-width rotating banner of series (like the Home hero)
+// tops the page; catalog rows follow. Back/Menu returns Home
+// (explicit onExitCommand below; focus used to get trapped in
+// the filter pickers / RTL rows).
 
 /// Every catalog from every enabled add-on, as rows.
 struct DiscoverView: View {
     @EnvironmentObject private var store: AppStore
-    @State private var sections: [(title: String, items: [MetaPreview])] = []
+
+    private struct Section: Identifiable {
+        var id: String          // manifestURL|type|catalogID
+        var title: String
+        var items: [MetaPreview]
+    }
+
+    @State private var sections: [Section] = []
     @State private var isLoading = false
-    // Filters (client-side + genre extra where add-ons support it)
-    @State private var typeFilter = "all"          // all/movie/series
-    @State private var genreFilter = ""
-    @State private var minRating = 0.0
-    @State private var yearRange = "all"
-    @State private var sortMode = "default"        // default/rating/year/title
-
-    private var availableGenres: [String] {
-        var set = Set<String>()
-        for section in sections {
-            for item in section.items {
-                for genre in item.genres ?? [] { set.insert(genre) }
-            }
-        }
-        for addon in store.enabledAddons {
-            for catalog in addon.manifest.catalogs ?? [] {
-                for extra in catalog.extra ?? []
-                where extra.name == "genre" {
-                    for option in extra.options ?? [] {
-                        set.insert(option)
-                    }
-                }
-            }
-        }
-        return set.sorted()
-    }
-
-    private func filtered(_ items: [MetaPreview]) -> [MetaPreview] {
-        var result = items.filter { item in
-            if typeFilter != "all", item.type != typeFilter {
-                return false
-            }
-            if !genreFilter.isEmpty,
-               !(item.genres ?? []).contains(where: {
-                   $0.caseInsensitiveCompare(genreFilter)
-                       == .orderedSame
-               }) {
-                return false
-            }
-            if minRating > 0,
-               (item.imdbRating?.value ?? 0) < minRating {
-                return false
-            }
-            if yearRange != "all", let year = item.yearValue {
-                switch yearRange {
-                case "2020s" where year < 2020: return false
-                case "2010s" where !(2010...2019).contains(year):
-                    return false
-                case "2000s" where !(2000...2009).contains(year):
-                    return false
-                case "classic" where year >= 2000: return false
-                default: break
-                }
-            }
-            return true
-        }
-        switch sortMode {
-        case "rating":
-            result.sort {
-                ($0.imdbRating?.value ?? 0) > ($1.imdbRating?.value ?? 0)
-            }
-        case "year":
-            result.sort { ($0.yearValue ?? 0) > ($1.yearValue ?? 0) }
-        case "title":
-            result.sort {
-                $0.name.localizedCaseInsensitiveCompare($1.name)
-                    == .orderedAscending
-            }
-        default: break
-        }
-        return result
-    }
-
-    private var visibleSections:
-        [(title: String, items: [MetaPreview])] {
-        sections.map { (title: $0.title, items: filtered($0.items)) }
-            .filter { !$0.items.isEmpty }
-    }
+    @State private var loadTask: Task<Void, Never>?
+    // Rotating series banner (5-10 titles, pauses while focused).
+    @State private var bannerIndex = 0
+    @FocusState private var bannerFocused: Bool
+    // Muted trailer preview when banner focus rests (direct only).
+    @State private var bannerTrailer: AddonStream?
+    @State private var bannerPreviewTask: Task<Void, Never>?
 
     var body: some View {
         Group {
@@ -100,25 +51,30 @@ struct DiscoverView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 36) {
-                        filterBar
-                        if visibleSections.isEmpty {
+                    LazyVStack(alignment: .leading, spacing: 36) {
+                        if let hero = bannerHero {
+                            discoverBanner(hero)
+                        }
+                        if sections.isEmpty && !isLoading {
                             Text(store.tr(
-                                "ما في نتائج تطابق الفلاتر. بعض الكتالوجات ما ترسل سنة/تقييم/نوع، فتختفي مع الفلترة.",
-                                "Nothing matches the filters. Some catalogs omit year/rating/genre, so items drop out when filtering."))
+                                "ما وصل محتوى من إضافاتك بعد. تأكد أن الإضافة مفعّلة، أو جرّب تحديثها من قسم الإضافات.",
+                                "No content arrived from your add-ons yet. Check the add-on is enabled, or refresh it in the Add-ons section."))
                                 .font(.system(size: 26))
                                 .foregroundColor(
                                     store.palette.secondaryText)
                                 .padding(.horizontal, 60)
                         }
-                        ForEach(visibleSections.indices, id: \.self) {
-                            index in
-                            PosterRow(
-                                title: visibleSections[index].title,
-                                items: visibleSections[index].items)
+                        ForEach(sections) { section in
+                            PosterRow(title: section.title,
+                                      items: section.items)
+                        }
+                        if isLoading {
+                            ProgressView()
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 24)
                         }
                     }
-                    .padding(.vertical, 40)
+                    .padding(.bottom, 40)
                 }
                 .focusSection()
             }
@@ -127,88 +83,288 @@ struct DiscoverView: View {
             .joined(separator: ",")) {
             await load()
         }
-        .onChange(of: genreFilter) { _, _ in
-            // Reload with genre extra where add-ons declare it.
-            Task { await load(force: true) }
+        // Banner rotation: every ~6s, paused while the banner
+        // holds focus so the title never changes under the cursor.
+        .task(id: bannerFocused) {
+            guard !bannerFocused else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                guard !Task.isCancelled, bannerCandidates.count > 1
+                else { continue }
+                withAnimation(.easeInOut(duration: 0.8)) {
+                    bannerIndex += 1
+                }
+            }
+        }
+        // Back/Menu: return Home. Explicit here because focus in
+        // the old filter pickers / horizontal rows swallowed the
+        // exit command and trapped the user on Discover. (Pushed
+        // detail pages have their own handler; this view is not
+        // on screen then.)
+        .onExitCommand {
+            store.requestedAppSection = "home"
+        }
+        .onChange(of: bannerFocused) { _, focused in
+            if focused, let hero = bannerHero {
+                scheduleBannerPreview(for: hero)
+            } else {
+                stopBannerPreview()
+            }
+        }
+        .onDisappear {
+            loadTask?.cancel()
+            stopBannerPreview()
         }
     }
 
-    private var filterBar: some View {
-        HStack(spacing: 22) {
-            Picker(store.tr("النوع", "Type"), selection: $typeFilter) {
-                Text(store.tr("الكل", "All")).tag("all")
-                Text(store.tr("أفلام", "Movies")).tag("movie")
-                Text(store.tr("مسلسلات", "Series")).tag("series")
-            }
-            .frame(width: 420)
-            Picker(store.tr("التصنيف", "Genre"),
-                   selection: $genreFilter) {
-                Text(store.tr("الكل", "All")).tag("")
-                ForEach(availableGenres, id: \.self) { genre in
-                    Text(genre).tag(genre)
+    // MARK: Rotating series banner
+
+    /// 5-10 series with backdrops from the loaded catalogs
+    /// (any title as fallback while series are still loading).
+    private var bannerCandidates: [MetaPreview] {
+        var seen = Set<String>()
+        var series: [MetaPreview] = []
+        var rest: [MetaPreview] = []
+        for section in sections {
+            for item in section.items
+            where seen.insert(item.id).inserted {
+                if item.type == "series", item.background != nil {
+                    series.append(item)
+                } else if item.background != nil {
+                    rest.append(item)
                 }
             }
-            .frame(width: 460)
-            Picker(store.tr("أقل تقييم", "Min Rating"),
-                   selection: $minRating) {
-                Text(store.tr("أي تقييم", "Any")).tag(0.0)
-                Text("6+").tag(6.0)
-                Text("7+").tag(7.0)
-                Text("8+").tag(8.0)
-            }
-            .frame(width: 440)
-            Picker(store.tr("السنة", "Year"), selection: $yearRange) {
-                Text(store.tr("كل السنوات", "All Years")).tag("all")
-                Text("2020+").tag("2020s")
-                Text("2010–2019").tag("2010s")
-                Text("2000–2009").tag("2000s")
-                Text(store.tr("قبل 2000", "Before 2000")).tag("classic")
-            }
-            .frame(width: 440)
-            Picker(store.tr("الترتيب", "Sort"), selection: $sortMode) {
-                Text(store.tr("الافتراضي", "Default")).tag("default")
-                Text(store.tr("التقييم", "Rating")).tag("rating")
-                Text(store.tr("السنة", "Year")).tag("year")
-                Text(store.tr("الاسم", "Title")).tag("title")
-            }
-            .frame(width: 420)
-            Spacer()
         }
-        .font(.system(size: 25))
-        .padding(.horizontal, 60)
+        return Array((series + rest).prefix(10))
+    }
+
+    private var bannerHero: MetaPreview? {
+        let candidates = bannerCandidates
+        guard !candidates.isEmpty else { return nil }
+        return candidates[bannerIndex % candidates.count]
+    }
+
+    /// Full-screen banner like the Home hero: edge-to-edge, full
+    /// height (1080pt), title/meta overlaid, rows below on scroll. The whole banner is
+    /// one focusable link: Select opens the detail page.
+    private func discoverBanner(_ meta: MetaPreview) -> some View {
+        NavigationLink(value: meta) {
+            ZStack(alignment: .bottomLeading) {
+                PosterImage(urlString: meta.background ?? meta.poster,
+                            title: meta.name, kind: .backdrop,
+                            fallbackURLString: meta.poster,
+                            qualityOverride: .uhd4k,
+                            maxPixelSize: 2560)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 1080)
+                    .id(meta.id)
+                    .transition(.opacity)
+                if bannerFocused,
+                   let trailer = bannerTrailer,
+                   let url = trailer.url.flatMap(URL.init(string:)) {
+                    TrailerPreviewView(url: url,
+                                       headers: trailer.requestHeaders)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 1080)
+                        .transition(.opacity)
+                }
+                LinearGradient(
+                    colors: [.clear,
+                             store.palette.background.opacity(0.55),
+                             store.palette.background],
+                    startPoint: .center, endPoint: .bottom)
+                    .frame(height: 1080)
+                    .allowsHitTesting(false)
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(store.tr("مسلسلات مميزة", "Featured Series"))
+                        .font(.system(size: 26, weight: .bold))
+                        .foregroundColor(store.palette.accent)
+                        .lineLimit(1)
+                    Text(meta.name)
+                        .font(.system(
+                            size: 68, weight: .bold,
+                            design: store.settings.fontChoice.design))
+                        .foregroundColor(.white)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.7)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: 1300, alignment: .leading)
+                    HStack(spacing: 14) {
+                        Text(meta.type == "series"
+                             ? store.tr("مسلسل", "Series")
+                             : store.tr("فيلم", "Movie"))
+                        if let year = meta.displayYear {
+                            Text("• " + year)
+                        }
+                        if let rating = meta.imdbRating {
+                            Text("• IMDb "
+                                 + String(format: "%.1f",
+                                          rating.value))
+                        }
+                    }
+                    .font(.system(size: 28, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.92))
+                    .lineLimit(1)
+                    if let description = meta.description,
+                       !description.isEmpty {
+                        Text(description)
+                            .font(.system(size: 27))
+                            .lineLimit(2)
+                            .foregroundColor(
+                                Color.white.opacity(0.85))
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                            .frame(maxWidth: 1150,
+                                   alignment: .leading)
+                    }
+                    Label(store.tr("اضغط للتفاصيل والتشغيل",
+                                   "Select for Details & Play"),
+                          systemImage: "play.fill")
+                        .font(.system(size: 27, weight: .bold))
+                        .foregroundColor(.black)
+                        .lineLimit(1)
+                        .padding(.horizontal, 30)
+                        .padding(.vertical, 14)
+                        .background(store.palette.accent)
+                        .cornerRadius(14)
+                }
+                .padding(.horizontal, 60)
+                .padding(.bottom, 40)
+                .id(meta.id)
+                .transition(.opacity)
+            }
+            .frame(maxWidth: .infinity)
+            .animation(.easeInOut(duration: 0.8), value: meta.id)
+        }
+        .buttonStyle(WamdaFocusButtonStyle(cornerRadius: 0,
+                                           scale: 1.0))
+        .focused($bannerFocused)
+        .focusSection()
+    }
+
+    /// Banner-focus preview: same delay/direct-only rules as Home.
+    private func scheduleBannerPreview(for item: MetaPreview) {
+        bannerPreviewTask?.cancel()
+        guard let delay = store.settings.trailerPreviewDelay.seconds
+        else {
+            bannerTrailer = nil
+            return
+        }
+        bannerTrailer = nil
+        bannerPreviewTask = Task {
+            async let fetchedTrailer = DiscoveryService.directTrailer(
+                for: item, store: store)
+            try? await Task.sleep(
+                nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, bannerFocused,
+                  bannerHero?.id == item.id,
+                  let trailer = await fetchedTrailer else { return }
+            guard !Task.isCancelled, bannerFocused else { return }
+            withAnimation { bannerTrailer = trailer }
+        }
+    }
+
+    private func stopBannerPreview() {
+        bannerPreviewTask?.cancel()
+        bannerPreviewTask = nil
+        if bannerTrailer != nil {
+            withAnimation { bannerTrailer = nil }
+        }
+    }
+
+    // MARK: Loading (concurrent, progressive, cancellable)
+
+    private struct CatalogJob {
+        var order: Int
+        var sectionID: String
+        var title: String
+        var addon: InstalledAddon
+        var type: String
+        var catalogID: String
+        var extra: [String: String]
     }
 
     private func load(force: Bool = false) async {
         guard force || !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
-        let client = AddonClient()
-        var loaded: [(title: String, items: [MetaPreview])] = []
+
+        var jobs: [CatalogJob] = []
         for addon in store.enabledAddons {
             for catalog in addon.manifest.catalogs ?? [] {
                 let requiresExtra = catalog.extra?.contains {
                     $0.isRequired == true
                 } ?? false
                 if requiresExtra { continue }
-                var extra: [String: String] = [:]
-                if !genreFilter.isEmpty,
-                   catalog.extra?.contains(where: {
-                       $0.name == "genre"
-                   }) == true {
-                    extra["genre"] = genreFilter
-                }
-                if let items = try? await client.catalog(
+                jobs.append(CatalogJob(
+                    order: jobs.count,
+                    sectionID: "\(addon.manifestURL)|\(catalog.type)"
+                        + "|\(catalog.id)",
+                    title: catalog.name ?? addon.manifest.name,
                     addon: addon, type: catalog.type,
-                    catalogID: catalog.id, extra: extra),
-                   !items.isEmpty {
-                    let title = catalog.name ?? addon.manifest.name
-                    loaded.append((title: title, items: items))
-                }
+                    catalogID: catalog.id, extra: [:]))
             }
         }
-        sections = loaded.map {
-            (title: $0.title, items: store.kidsFiltered($0.items))
-        }.filter { !$0.items.isEmpty }
+
+        // Fetch up to 4 catalogs at a time; publish each section as
+        // it lands (kept in manifest order) so the screen fills in
+        // instead of freezing until the slowest add-on answers.
+        var loadedByOrder: [Int: Section] = [:]
+        let client = AddonClient()
+        await withTaskGroup(of: (Int, Section?).self) { group in
+            var iterator = jobs.makeIterator()
+            func enqueueNext() {
+                guard let job = iterator.next() else { return }
+                group.addTask {
+                    let items = try? await client.catalog(
+                        addon: job.addon, type: job.type,
+                        catalogID: job.catalogID, extra: job.extra)
+                    guard let items, !items.isEmpty else {
+                        return (job.order, nil)
+                    }
+                    var seen = Set<String>()
+                    let unique = items.filter {
+                        seen.insert($0.id).inserted
+                    }
+                    return (job.order, Section(
+                        id: job.sectionID, title: job.title,
+                        items: Array(unique.prefix(40))))
+                }
+            }
+            for _ in 0..<min(4, jobs.count) { enqueueNext() }
+            for await (order, section) in group {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
+                if let section {
+                    loadedByOrder[order] = section
+                    publish(loadedByOrder)
+                }
+                enqueueNext()
+            }
+        }
+        guard !Task.isCancelled else { return }
+        publish(loadedByOrder)
+        // Share loaded catalog posters with the screensaver.
+        store.publishHomeCatalogItems(
+            sections.flatMap { $0.items })
+    }
+
+    private func publish(_ loadedByOrder: [Int: Section]) {
+        // Cheap publish: kids filtering only for kids profiles,
+        // no filtering/sorting pass over every section per arrival
+        // (that, plus a GeometryReader per poster, was the freeze).
+        let isKids = store.activeProfile.isKidsProfile
+        sections = loadedByOrder.keys.sorted().compactMap { order in
+            guard let section = loadedByOrder[order] else { return nil }
+            let items = isKids
+                ? store.kidsFiltered(section.items) : section.items
+            return items.isEmpty
+                ? nil
+                : Section(id: section.id, title: section.title,
+                          items: items)
+        }
     }
 }
 
@@ -256,43 +412,73 @@ struct LibraryView: View {
 // MARK: - Search
 
 /// Searches across add-on catalogs that declare the `search` extra.
+///
+/// Focus/keyboard notes (the old field could not be reached and
+/// dictation inserted nothing): the header row is its own
+/// focusSection, the field owns default focus when the section
+/// opens, and nothing disables or overlays it. Selecting the
+/// focused field opens the tvOS keyboard, whose microphone button
+/// provides Arabic/English dictation into the field; results
+/// update as the text changes (debounced) and on submit.
 struct SearchView: View {
     @EnvironmentObject private var store: AppStore
     @State private var query = ""
     @State private var results: [MetaPreview] = []
     @State private var isSearching = false
     @State private var searchedOnce = false
+    @State private var searchTask: Task<Void, Never>?
     @FocusState private var searchFieldFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 32) {
             HStack(spacing: 24) {
-                TextField(store.tr("ابحث عن فيلم أو مسلسل…", "Search movies & shows…"),
+                TextField(store.tr("ابحث عن فيلم أو مسلسل…",
+                                   "Search movies & shows…"),
                           text: $query)
                     .font(.system(size: 32))
                     .focused($searchFieldFocused)
-                    .onSubmit { Task { await search() } }
-                // Voice search: focuses the field so tvOS dictation
-                // (Siri Remote mic) appears; Arabic + English both
-                // work through the same catalog search.
+                    .submitLabel(.search)
+                    .autocorrectionDisabled(true)
+                    .onSubmit { runSearch() }
+                // Voice search: move focus to the field; selecting
+                // it opens the tvOS keyboard with its dictation
+                // microphone (Arabic + English).
                 Button {
                     searchFieldFocused = true
                 } label: {
-                    Label(store.tr("بحث صوتي", "Voice Search"),
-                          systemImage: "mic.fill")
+                    DetailPillLabel(
+                        title: store.tr("بحث صوتي", "Voice Search"),
+                        symbol: "mic.fill",
+                        palette: store.palette)
                 }
-                Button(store.tr("بحث", "Search")) {
-                    Task { await search() }
+                .buttonStyle(.plain)
+                // Never disabled: a disabled button is unfocusable
+                // on tvOS and breaks the focus path.
+                Button {
+                    if query.trimmingCharacters(
+                        in: .whitespaces).isEmpty {
+                        searchFieldFocused = true
+                    } else {
+                        runSearch()
+                    }
+                } label: {
+                    DetailPillLabel(
+                        title: store.tr("بحث", "Search"),
+                        symbol: "magnifyingglass",
+                        palette: store.palette)
                 }
-                .disabled(query.trimmingCharacters(in: .whitespaces).isEmpty || isSearching)
+                .buttonStyle(.plain)
             }
             .padding(.horizontal, 60)
             .padding(.top, 48)
+            .focusSection()
             Text(store.tr(
-                "للبحث الصوتي: اضغط «بحث صوتي» ثم زر الميكروفون في ريموت Siri وتكلّم بالعربي أو الإنجليزي — الإملاء من نظام tvOS نفسه.",
-                "For voice search: tap Voice Search, then hold the Siri Remote mic and speak Arabic or English — dictation is provided by tvOS itself."))
+                "اختر حقل البحث لفتح لوحة المفاتيح، ومنها زر الميكروفون للإملاء الصوتي بالعربي أو الإنجليزي. النتائج تتحدث أثناء الكتابة.",
+                "Select the search field to open the keyboard; its microphone button dictates in Arabic or English. Results update as you type."))
                 .font(.system(size: 23))
                 .foregroundColor(store.palette.secondaryText)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 60)
 
             if store.enabledAddons.isEmpty {
@@ -302,10 +488,10 @@ struct SearchView: View {
                     message: store.tr(
                         "البحث يشتغل عبر كتالوجات إضافاتك. استورد إضافة أولًا من الإعدادات.",
                         "Search runs across your add-ons' catalogs. Import an add-on in Settings first."))
-            } else if isSearching {
+            } else if isSearching && results.isEmpty {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if searchedOnce && results.isEmpty {
+            } else if searchedOnce && results.isEmpty && !isSearching {
                 EmptyStateView(
                     symbol: "magnifyingglass",
                     title: store.tr("ما لقينا شيئًا", "No results"),
@@ -323,22 +509,53 @@ struct SearchView: View {
                             NavigationLink(value: meta) {
                                 PosterCard(meta: meta)
                             }
-                            .buttonStyle(.card)
+                            .buttonStyle(WamdaFocusButtonStyle())
                         }
                     }
                     .padding(.horizontal, 60)
                     .padding(.vertical, 24)
+                    // LTR grid geometry (RTL focus fix, see
+                    // PosterRow); card text stays RTL-aware.
+                    .environment(\.layoutDirection, .leftToRight)
                 }
                 .focusSection()
             }
         }
+        .focusSection()
+        .defaultFocus($searchFieldFocused, true)
+        .onAppear {
+            DispatchQueue.main.async { searchFieldFocused = true }
+        }
+        .onChange(of: query) { _, newValue in
+            // Live results while typing/dictating (debounced so
+            // add-ons are not hit on every keystroke).
+            searchTask?.cancel()
+            let term = newValue.trimmingCharacters(
+                in: .whitespaces)
+            if term.isEmpty {
+                results = []
+                searchedOnce = false
+                isSearching = false
+                return
+            }
+            guard term.count >= 2 else { return }
+            searchTask = Task {
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                guard !Task.isCancelled else { return }
+                await search(term: term)
+            }
+        }
     }
 
-    private func search() async {
+    private func runSearch() {
+        searchTask?.cancel()
         let term = query.trimmingCharacters(in: .whitespaces)
         guard !term.isEmpty else { return }
+        searchTask = Task { await search(term: term) }
+    }
+
+    private func search(term: String) async {
         isSearching = true
-        defer { isSearching = false }
         searchedOnce = true
 
         let client = AddonClient()
@@ -356,46 +573,24 @@ struct SearchView: View {
                 }
             }
         }
+        // Drop stale responses if the query moved on meanwhile.
+        guard query.trimmingCharacters(in: .whitespaces) == term
+        else { return }
         results = store.kidsFiltered(found)
+        isSearching = false
     }
 }
 
 // MARK: - قائمتي (My List: local list unified with Trakt watchlist)
 
-enum MyListSort: String, CaseIterable, Identifiable {
-    case recentlyAdded, title, year, rating
-    var id: String { rawValue }
-    @MainActor
-    func label(_ store: AppStore) -> String {
-        switch self {
-        case .recentlyAdded:
-            return store.tr("الأحدث إضافة", "Recently Added")
-        case .title: return store.tr("الاسم", "Title")
-        case .year: return store.tr("السنة", "Year")
-        case .rating: return store.tr("التقييم", "Rating")
-        }
-    }
-}
-
 struct MyListView: View {
     @EnvironmentObject private var store: AppStore
-    @State private var sort: MyListSort = .recentlyAdded
 
+    /// Clean default order (most recently added first); the old
+    /// top sort bar was removed.
     private var items: [MetaPreview] {
         var list = store.myListItems
-        switch sort {
-        case .recentlyAdded:
-            list.sort { ($0.addedAt ?? 0) > ($1.addedAt ?? 0) }
-        case .title:
-            list.sort {
-                $0.name.localizedCaseInsensitiveCompare($1.name)
-                    == .orderedAscending
-            }
-        case .year:
-            list.sort { ($0.year ?? 0) > ($1.year ?? 0) }
-        case .rating:
-            list.sort { ($0.rating ?? 0) > ($1.rating ?? 0) }
-        }
+        list.sort { ($0.addedAt ?? 0) > ($1.addedAt ?? 0) }
         return store.kidsFiltered(list.map {
             MetaPreview(id: $0.metaID, type: $0.type, name: $0.name,
                         poster: $0.poster)
@@ -414,25 +609,15 @@ struct MyListView: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 32) {
-                        HStack(spacing: 24) {
-                            Text(store.tr("قائمتي", "My List"))
-                                .font(.system(
-                                    size: 48, weight: .bold,
-                                    design: store.settings.fontChoice
-                                        .design))
-                                .foregroundColor(
-                                    store.palette.primaryText)
-                            Spacer()
-                            Picker(store.tr("الترتيب", "Sort"),
-                                   selection: $sort) {
-                                ForEach(MyListSort.allCases) { option in
-                                    Text(option.label(store))
-                                        .tag(option)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .frame(width: 760)
-                        }
+                        Text(store.tr("قائمتي", "My List"))
+                            .font(.system(
+                                size: 48, weight: .bold,
+                                design: store.settings.fontChoice
+                                    .design))
+                            .foregroundColor(
+                                store.palette.primaryText)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                         LazyVGrid(
                             columns: [GridItem(.adaptive(
                                 minimum: store.settings.posterSize
@@ -442,9 +627,10 @@ struct MyListView: View {
                                 NavigationLink(value: meta) {
                                     PosterCard(meta: meta)
                                 }
-                                .buttonStyle(.card)
+                                .buttonStyle(WamdaFocusButtonStyle())
                             }
                         }
+                        .environment(\.layoutDirection, .leftToRight)
                     }
                     .padding(.horizontal, 60)
                     .padding(.vertical, 48)
@@ -460,6 +646,7 @@ struct MyListView: View {
 
 struct PersonWorksView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
     let person: PersonRef
     @State private var works: [MetaPreview] = []
     @State private var loaded = false
@@ -469,13 +656,19 @@ struct PersonWorksView: View {
             VStack(alignment: .leading, spacing: 36) {
                 HStack(spacing: 36) {
                     PosterImage(urlString: person.photoURL,
-                                title: person.name)
+                                title: person.name,
+                                qualityOverride: .uhd4k,
+                                maxPixelSize: 640)
                         .frame(width: 240, height: 320)
                         .cornerRadius(20)
                     VStack(alignment: .leading, spacing: 12) {
                         Text(person.name)
                             .font(.system(size: 52, weight: .bold))
                             .foregroundColor(store.palette.primaryText)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.7)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
                         Text(store.tr("أعماله", "Works"))
                             .font(.system(size: 30))
                             .foregroundColor(store.palette.secondaryText)
@@ -490,6 +683,8 @@ struct PersonWorksView: View {
                         "No works found from your add-ons. A full filmography needs a TMDB token in Sync; otherwise we search your add-on catalogs by name only."))
                         .font(.system(size: 26))
                         .foregroundColor(store.palette.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: 1500, alignment: .leading)
                 } else {
                     LazyVGrid(
                         columns: [GridItem(.adaptive(
@@ -500,15 +695,17 @@ struct PersonWorksView: View {
                             NavigationLink(value: meta) {
                                 PosterCard(meta: meta)
                             }
-                            .buttonStyle(.card)
+                            .buttonStyle(WamdaFocusButtonStyle())
                         }
                     }
+                    .environment(\.layoutDirection, .leftToRight)
                 }
             }
             .padding(60)
         }
         .focusSection()
         .background(store.palette.background.ignoresSafeArea())
+        .onExitCommand { dismiss() }
         .task {
             works = await DiscoveryService.personWorks(
                 person, store: store)
@@ -530,8 +727,8 @@ struct ServerComparisonView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 HStack {
-                    Text(store.tr("مقارنة السيرفرات",
-                                  "Server Comparison"))
+                    Text(store.tr("مقارنة المصادر",
+                                  "Source Comparison"))
                         .font(.system(size: 42, weight: .bold))
                         .foregroundColor(store.palette.primaryText)
                     Spacer()
@@ -546,7 +743,7 @@ struct ServerComparisonView: View {
 
                 // Header row
                 comparisonRow(
-                    cells: [store.tr("السيرفر", "Server"),
+                    cells: [store.tr("المصدر", "Source"),
                             store.tr("الجودة", "Quality"),
                             store.tr("الحجم", "Size"),
                             store.tr("الصوت", "Audio"),
@@ -557,6 +754,8 @@ struct ServerComparisonView: View {
                     Button {
                         onPick(ranked)
                     } label: {
+                        AccentFocusRing(palette: store.palette,
+                                        cornerRadius: 14) {
                         comparisonRow(cells: [
                             ranked.addonName,
                             [ranked.info.qualityLabel,
@@ -572,9 +771,11 @@ struct ServerComparisonView: View {
                                 ? "—" : ranked.info.hdr.label,
                             subtitleCell(ranked)
                         ], isHeader: false)
+                        }
                     }
                     .buttonStyle(.plain)
-                    .disabled(!ranked.stream.isPlayable)
+                    .disabled(!ranked.stream.isPlayable
+                              && !ranked.stream.isDebridResolvable)
                 }
             }
             .padding(56)
@@ -679,7 +880,9 @@ struct TonightView: View {
                     NavigationLink(value: pick) {
                         HStack(spacing: 40) {
                             PosterImage(urlString: pick.poster,
-                                        title: pick.name)
+                                        title: pick.name,
+                                        fallbackURLString: pick.background,
+                                        maxPixelSize: 1020)
                                 .frame(width: 340, height: 510)
                                 .cornerRadius(22)
                             VStack(alignment: .leading, spacing: 16) {

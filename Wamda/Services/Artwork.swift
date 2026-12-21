@@ -11,6 +11,9 @@ import ImageIO
 //   high w780/w1280, 4K original/original (poster/backdrop).
 // - Metahub (images.metahub.space/poster/<size>/…): medium/large/large
 //   (large is the biggest Metahub serves).
+// - TMDB crop sizes (w500_and_h282_face, episode stills) too.
+// - Amazon _SX300_ tokens, Google =w500 suffixes, YouTube
+//   hqdefault thumbnails, and ?width= query sizing are bumped.
 // - Generic "/w<digits>/" or "/original/" path segments are rewritten
 //   the same way when they look like an image-size segment.
 // Anything unrecognised is passed through unchanged.
@@ -19,12 +22,41 @@ import ImageIO
 // an NSCache, so requesting original/4K artwork does not blow up
 // tvOS memory: the full-size file is downloaded once, downsampled
 // to the tile, and only the small bitmap is retained.
+//
+// Perf (Discover freeze fix):
+// - Regexes are compiled once, not per poster.
+// - Identical in-flight requests are de-duplicated (a row of the
+//   same catalog no longer downloads the same poster N times).
+// - Download + ImageIO decode run off the main actor.
+// - Recently-failed URLs are negatively cached for a few minutes so
+//   scrolling past a broken poster does not refetch it every pass.
+// - Cache keys use a coarse size bucket, so near-identical display
+//   sizes share one decoded bitmap.
 
 enum ArtworkKind {
     case poster, backdrop
 }
 
 enum ArtworkURL {
+    // Also matches TMDB crop sizes used for episode stills, e.g.
+    // /t/p/w500_and_h282_face/… and /t/p/w227_and_h127_bestv2/… —
+    // the old pattern missed those, so stills stayed low-res.
+    private static let tmdbRegex = try? NSRegularExpression(
+        pattern: #"/t/p/(w\d+|h\d+|original|w\d+_and_h\d+[a-z0-9_]*)/"#)
+    /// Amazon image sizing tokens: _SX300_ / _SY450_ / _UX182_ …
+    private static let amazonRegex = try? NSRegularExpression(
+        pattern: #"_(SX|SY|UX|UY)\d+_"#)
+    /// Google-hosted sizing suffix: =w500-h750 / =s500 …
+    private static let googleRegex = try? NSRegularExpression(
+        pattern: #"=[wsh]\d+(-[a-z0-9-]+)?$"#)
+    /// Query-param sizing: ?width=300 / &w=300 …
+    private static let querySizeRegex = try? NSRegularExpression(
+        pattern: #"([?&](?:width|w)=)\d+"#)
+    private static let metahubRegex = try? NSRegularExpression(
+        pattern: #"/(poster|background)/(small|medium|large)/"#)
+    private static let genericRegex = try? NSRegularExpression(
+        pattern: #"/(w\d{3,4}|original)/"#)
+
     static func upgraded(_ urlString: String?,
                          quality: PosterQuality,
                          kind: ArtworkKind) -> String? {
@@ -41,8 +73,7 @@ enum ArtworkURL {
             case (.uhd4k, _): target = "original"
             }
             result = replaceSegment(
-                in: result,
-                pattern: #"/t/p/(w\d+|h\d+|original)/"#,
+                in: result, regex: tmdbRegex,
                 with: "/t/p/\(target)/")
             return result
         }
@@ -50,9 +81,50 @@ enum ArtworkURL {
         if result.contains("metahub.space") {
             let target = quality == .normal ? "medium" : "large"
             result = replaceSegment(
-                in: result,
-                pattern: #"/(poster|background)/(small|medium|large)/"#,
+                in: result, regex: metahubRegex,
                 with: "/$1/\(target)/")
+            return result
+        }
+
+        // YouTube thumbnails: hqdefault (480px) -> maxresdefault.
+        if result.contains("ytimg.com") {
+            for name in ["hqdefault", "mqdefault", "sddefault",
+                         "default"] where quality != .normal {
+                result = result.replacingOccurrences(
+                    of: "/\(name).jpg", with: "/maxresdefault.jpg")
+            }
+            return result
+        }
+
+        // Amazon (m.media-amazon.com): bump the sizing token.
+        if result.contains("media-amazon.com") {
+            let px = quality == .uhd4k ? 2000
+                : (quality == .high ? 1280 : 500)
+            result = replaceSegment(
+                in: result, regex: amazonRegex,
+                with: "_SX\(px)_")
+            return result
+        }
+
+        // Google-hosted (lh3.googleusercontent.com etc.): =w… suffix.
+        if result.contains("googleusercontent.com") {
+            let px = quality == .uhd4k ? 2000
+                : (quality == .high ? 1280 : 500)
+            result = replaceSegment(
+                in: result, regex: googleRegex,
+                with: "=w\(px)")
+            return result
+        }
+
+        // Query-param sizing (?width=300): request a larger width.
+        if result.contains("width=") || result.contains("?w=")
+            || result.contains("&w=") {
+            let px = quality == .uhd4k
+                ? (kind == .backdrop ? 2560 : 1280)
+                : (quality == .high ? 1280 : 500)
+            result = replaceSegment(
+                in: result, regex: querySizeRegex,
+                with: "$1\(px)")
             return result
         }
 
@@ -66,17 +138,15 @@ enum ArtworkURL {
         case (.uhd4k, _): genericTarget = "original"
         }
         result = replaceSegment(
-            in: result,
-            pattern: #"/(w\d{3,4}|original)/"#,
+            in: result, regex: genericRegex,
             with: "/\(genericTarget)/")
         return result
     }
 
     private static func replaceSegment(in text: String,
-                                       pattern: String,
+                                       regex: NSRegularExpression?,
                                        with replacement: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern)
-        else { return text }
+        guard let regex else { return text }
         return regex.stringByReplacingMatches(
             in: text,
             range: NSRange(text.startIndex..., in: text),
@@ -89,33 +159,100 @@ final class ArtworkImageCache {
     static let shared = ArtworkImageCache()
     private let cache = NSCache<NSString, UIImage>()
     private let session: URLSession
+    private let lock = NSLock()
+    /// In-flight downloads by cache key (de-duplication).
+    private var inFlight: [String: Task<UIImage?, Never>] = [:]
+    /// Recently failed URLs -> failure time (negative cache).
+    private var failures: [String: Date] = [:]
+    private static let failureTTL: TimeInterval = 5 * 60
 
     private init() {
-        cache.countLimit = 240
+        cache.countLimit = 300
         // ~96 MB of decoded bitmaps, plenty for poster rows on tvOS.
         cache.totalCostLimit = 96 * 1024 * 1024
         let config = URLSessionConfiguration.default
         config.urlCache = URLCache(
             memoryCapacity: 32 * 1024 * 1024,
             diskCapacity: 256 * 1024 * 1024)
+        config.timeoutIntervalForRequest = 20
+        config.httpMaximumConnectionsPerHost = 6
         session = URLSession(configuration: config)
+    }
+
+    /// Coarse size bucket: display sizes within 200px share a bitmap.
+    private static func bucket(for maxPixelSize: CGFloat) -> Int {
+        max(200, Int((maxPixelSize / 200).rounded(.up)) * 200)
+    }
+
+    private static func key(urlString: String,
+                            maxPixelSize: CGFloat) -> String {
+        "\(urlString)|\(bucket(for: maxPixelSize))"
+    }
+
+    /// Synchronous cache hit (no network, no decode) so scrolling
+    /// cells render artwork immediately instead of flashing.
+    func cachedImage(urlString: String,
+                     maxPixelSize: CGFloat) -> UIImage? {
+        cache.object(forKey: Self.key(urlString: urlString,
+                                      maxPixelSize: maxPixelSize)
+            as NSString)
     }
 
     /// Loads an image downsampled so its longest side is about
     /// `maxPixelSize` (display points × 2 for tvOS rendering).
     func image(urlString: String, maxPixelSize: CGFloat) async -> UIImage? {
-        let bucket = Int(maxPixelSize / 200) * 200
-        let key = "\(urlString)|\(bucket)" as NSString
-        if let cached = cache.object(forKey: key) { return cached }
+        let key = Self.key(urlString: urlString,
+                           maxPixelSize: maxPixelSize)
+        if let cached = cache.object(forKey: key as NSString) {
+            return cached
+        }
+        let task: Task<UIImage?, Never>
+        lock.lock()
+        if let existing = inFlight[key] {
+            task = existing
+            lock.unlock()
+            return await task.value
+        }
+        if let failedAt = failures[urlString],
+           Date().timeIntervalSince(failedAt) < Self.failureTTL {
+            lock.unlock()
+            return nil
+        }
+        let bucket = Self.bucket(for: maxPixelSize)
+        task = Task.detached(priority: .userInitiated) { [session] in
+            await Self.fetch(session: session, urlString: urlString,
+                             maxPixelSize: CGFloat(bucket))
+        }
+        inFlight[key] = task
+        lock.unlock()
+
+        let image = await task.value
+        lock.lock()
+        inFlight.removeValue(forKey: key)
+        if let image {
+            let cost = Int(image.size.width * image.size.height * 4)
+            cache.setObject(image, forKey: key as NSString, cost: cost)
+            failures.removeValue(forKey: urlString)
+        } else {
+            if failures.count > 400 { failures.removeAll() }
+            failures[urlString] = Date()
+        }
+        lock.unlock()
+        return image
+    }
+
+    /// Network + decode, always off the main actor (detached task).
+    private static func fetch(session: URLSession, urlString: String,
+                              maxPixelSize: CGFloat) async -> UIImage? {
         guard let url = URL(string: urlString) else { return nil }
         do {
-            let (data, _) = try await session.data(from: url)
-            guard let image = Self.downsample(
-                data: data, maxPixelSize: max(maxPixelSize, 200))
-            else { return nil }
-            let cost = Int(image.size.width * image.size.height * 4)
-            cache.setObject(image, forKey: key, cost: cost)
-            return image
+            let (data, response) = try await session.data(from: url)
+            if let http = response as? HTTPURLResponse,
+               !(200..<300).contains(http.statusCode) {
+                return nil
+            }
+            guard !data.isEmpty else { return nil }
+            return downsample(data: data, maxPixelSize: maxPixelSize)
         } catch {
             return nil
         }

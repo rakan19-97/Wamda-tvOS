@@ -4,80 +4,70 @@ import SwiftUI
 
 struct CalendarView: View {
     @EnvironmentObject private var store: AppStore
-    @State private var entries: [CalendarEntry] = []
+    @State private var result = CalendarLoadResult()
     @State private var isLoading = false
     @State private var loadedOnce = false
+    /// Day groups computed once per load, not on every body pass.
+    @State private var groupedDays: [DayGroup] = []
+
+    private struct DayGroup: Identifiable {
+        var day: String
+        var title: String
+        var entries: [CalendarEntry]
+        var id: String { day }
+    }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 32) {
+            LazyVStack(alignment: .leading, spacing: 32) {
                 Text(store.tr("تقويم الحلقات القادمة",
                               "Upcoming Episodes"))
-                    .font(.system(size: 48, weight: .bold,
+                    .font(.system(size: 52, weight: .bold,
                                   design: store.settings.fontChoice.design))
                     .foregroundColor(store.palette.primaryText)
+                    .lineLimit(2)
                 Text(store.tr(
                     "حلقات أعمالك اللي تتابعها خلال ١٤ يومًا، من تقويم Trakt وتواريخ إصدار الحلقات في إضافاتك.",
                     "Episodes of shows you follow in the next 14 days, from your Trakt calendar and episode release dates in your add-ons."))
+                    .font(.system(size: 27))
                     .foregroundColor(store.palette.secondaryText)
 
-                if isLoading && entries.isEmpty {
+                if loadedOnce && !result.traktConnected {
+                    infoCard(
+                        symbol: "link.badge.plus",
+                        text: store.tr(
+                            "Trakt غير مربوط — التقويم يعرض حاليًا حلقات مسلسلات قائمتك من إضافاتك فقط. اربط Trakt من قسم المزامنة عشان تظهر حلقات كل أعمالك اللي تتابعها هناك بعد.",
+                            "Trakt isn't linked — showing episodes from your list via your add-ons only. Link Trakt in Sync to also see everything you follow there."))
+                }
+                if let traktError = result.traktError {
+                    infoCard(
+                        symbol: "exclamationmark.triangle",
+                        text: store.tr(
+                            "ما قدرنا نجيب تقويم Trakt هالمرة (\(traktError)). المعروض تحت من إضافاتك؛ جرّب ترجع للتقويم بعد شوي.",
+                            "Couldn't load your Trakt calendar this time (\(traktError)). What's below is from your add-ons; try again shortly."))
+                }
+
+                if isLoading && result.entries.isEmpty {
                     ProgressView()
-                } else if loadedOnce && entries.isEmpty {
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 60)
+                } else if loadedOnce && result.entries.isEmpty {
                     EmptyStateView(
                         symbol: "calendar",
                         title: store.tr("ما في حلقات قادمة",
                                         "No upcoming episodes"),
-                        message: store.tr(
-                            "أضف مسلسلات لقائمتك، أو اربط Trakt، وبتظهر مواعيد حلقاتها هنا.",
-                            "Add shows to My List, or connect Trakt, and their episode dates will appear here."))
+                        message: emptyMessage)
+                        .frame(minHeight: 520)
                 } else {
-                    ForEach(groupedDays, id: \.day) { group in
+                    ForEach(groupedDays) { group in
                         VStack(alignment: .leading, spacing: 16) {
                             Text(group.title)
-                                .font(.system(size: 34, weight: .bold))
+                                .font(.system(size: 36, weight: .bold))
                                 .foregroundColor(store.palette.accent)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                             ForEach(group.entries) { entry in
-                                NavigationLink(value: MetaPreview(
-                                    id: entry.metaID, type: entry.type,
-                                    name: entry.showName,
-                                    poster: entry.poster)) {
-                                    HStack(spacing: 24) {
-                                        PosterImage(
-                                            urlString: entry.poster,
-                                            title: entry.showName)
-                                            .frame(width: 110, height: 165)
-                                            .cornerRadius(12)
-                                        VStack(alignment: .leading,
-                                               spacing: 8) {
-                                            Text(entry.showName)
-                                                .font(.system(
-                                                    size: 32,
-                                                    weight: .semibold))
-                                                .foregroundColor(
-                                                    store.palette
-                                                        .primaryText)
-                                            if !entry.episodeLabel.isEmpty {
-                                                Text(entry.episodeLabel)
-                                                    .font(.system(size: 26))
-                                                    .foregroundColor(
-                                                        store.palette
-                                                            .secondaryText)
-                                            }
-                                            Text(timeText(entry.airDate)
-                                                 + " • " + entry.source)
-                                                .font(.system(size: 23))
-                                                .foregroundColor(
-                                                    store.palette
-                                                        .secondaryText)
-                                        }
-                                        Spacer()
-                                    }
-                                    .padding(20)
-                                    .background(store.palette.surface)
-                                    .cornerRadius(18)
-                                }
-                                .buttonStyle(.plain)
+                                entryRow(entry)
                             }
                         }
                     }
@@ -85,32 +75,102 @@ struct CalendarView: View {
             }
             .padding(.horizontal, 60)
             .padding(.vertical, 48)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .focusSection()
         .task { await load() }
     }
 
-    private var groupedDays: [(day: String, title: String,
-                                entries: [CalendarEntry])] {
-        let dayFormatter = DateFormatter()
-        dayFormatter.dateFormat = "yyyy-MM-dd"
+    private var emptyMessage: String {
+        if !result.traktConnected {
+            return store.tr(
+                "أضف مسلسلات لقائمتك وبتظهر مواعيد حلقاتها هنا من إضافاتك، أو اربط Trakt من قسم المزامنة لعرض تقويمك الكامل.",
+                "Add shows to My List and their episode dates will appear here from your add-ons, or link Trakt in Sync for your full calendar.")
+        }
+        return store.tr(
+            "Trakt مربوط، بس ما في حلقات أو أفلام مجدولة لأعمالك خلال ١٤ يومًا. تابع مسلسلات أكثر في Trakt أو أضفها لقائمتك وبتظهر هنا.",
+            "Trakt is linked, but nothing you follow is scheduled in the next 14 days. Follow more shows on Trakt or add them to My List.")
+    }
+
+    private func infoCard(symbol: String, text: String) -> some View {
+        HStack(alignment: .top, spacing: 20) {
+            Image(systemName: symbol)
+                .font(.system(size: 34, weight: .semibold))
+                .foregroundColor(store.palette.accent)
+            Text(text)
+                .font(.system(size: 27))
+                .foregroundColor(store.palette.primaryText)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(28)
+        .background(store.palette.surface)
+        .cornerRadius(20)
+    }
+
+    private func entryRow(_ entry: CalendarEntry) -> some View {
+        NavigationLink(value: MetaPreview(
+            id: entry.metaID, type: entry.type,
+            name: entry.showName, poster: entry.poster)) {
+            HStack(spacing: 24) {
+                PosterImage(urlString: entry.poster,
+                            title: entry.showName)
+                    .frame(width: 110, height: 165)
+                    .cornerRadius(12)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(entry.showName)
+                        .font(.system(size: 34, weight: .semibold))
+                        .foregroundColor(store.palette.primaryText)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    if !entry.episodeLabel.isEmpty {
+                        Text(entry.episodeLabel)
+                            .font(.system(size: 27))
+                            .foregroundColor(
+                                store.palette.secondaryText)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                    Text(timeText(entry.airDate) + " • " + entry.source)
+                        .font(.system(size: 24))
+                        .foregroundColor(store.palette.secondaryText)
+                        .lineLimit(1)
+                }
+                Spacer()
+            }
+            .padding(20)
+            .background(store.palette.surface)
+            .cornerRadius(18)
+        }
+        .buttonStyle(WamdaFocusButtonStyle(cornerRadius: 18,
+                                           scale: 1.01))
+    }
+
+    private static let dayKeyFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return formatter
+    }()
+
+    private func group(_ entries: [CalendarEntry]) -> [DayGroup] {
         let titleFormatter = DateFormatter()
         titleFormatter.locale = Locale(
             identifier: store.settings.language == .arabic
                 ? "ar" : "en")
         titleFormatter.dateStyle = .full
-        var groups: [(String, String, [CalendarEntry])] = []
+        var groups: [DayGroup] = []
         for entry in entries {
-            let day = dayFormatter.string(from: entry.airDate)
-            if let index = groups.firstIndex(where: { $0.0 == day }) {
-                groups[index].2.append(entry)
+            let day = Self.dayKeyFormatter.string(from: entry.airDate)
+            if let index = groups.firstIndex(where: { $0.day == day }) {
+                groups[index].entries.append(entry)
             } else {
-                groups.append((day,
-                               titleFormatter.string(from: entry.airDate),
-                               [entry]))
+                groups.append(DayGroup(
+                    day: day,
+                    title: titleFormatter.string(from: entry.airDate),
+                    entries: [entry]))
             }
         }
-        return groups.map { (day: $0.0, title: $0.1, entries: $0.2) }
+        return groups
     }
 
     private func timeText(_ date: Date) -> String {
@@ -122,19 +182,25 @@ struct CalendarView: View {
         guard !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
-        entries = await CalendarService.upcoming(store: store)
+        result = await CalendarService.load(store: store)
+        groupedDays = group(result.entries)
         loadedOnce = true
         await CalendarService.scheduleNotifications(
-            entries: entries,
+            entries: result.entries,
             enabled: store.settings.episodeNotificationsEnabled)
     }
 }
 
 // MARK: - Viewing statistics (إحصائيات)
+//
+// Full-screen tvOS scale (item 21): flexible grid that fills the
+// content width, large type, no fixed narrow frames. Cards are
+// focusable so the remote can scroll the page.
 
 struct StatsView: View {
     @EnvironmentObject private var store: AppStore
     @State private var traktStats: TraktStatsSummary?
+    @State private var traktStatsLoaded = false
 
     private var history: [WatchEvent] {
         store.activeProfile.watchHistory
@@ -154,7 +220,7 @@ struct StatsView: View {
             .map { $0.videoID }).count
     }
 
-    private var topGenres: [(String, Double)] {
+    private var topGenres: [(name: String, hours: Double)] {
         var totals: [String: Double] = [:]
         for event in history {
             for genre in event.genres {
@@ -162,23 +228,29 @@ struct StatsView: View {
             }
         }
         return totals.sorted { $0.value > $1.value }
-            .prefix(6).map { ($0.key, $0.value / 3600) }
+            .prefix(6).map { (name: $0.key, hours: $0.value / 3600) }
     }
+
+    private let cardColumns = [
+        GridItem(.flexible(), spacing: 28),
+        GridItem(.flexible(), spacing: 28),
+        GridItem(.flexible(), spacing: 28),
+        GridItem(.flexible(), spacing: 28)
+    ]
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 36) {
+            LazyVStack(alignment: .leading, spacing: 40) {
                 Text(store.tr("إحصائيات المشاهدة", "Viewing Statistics"))
-                    .font(.system(size: 48, weight: .bold,
+                    .font(.system(size: 56, weight: .bold,
                                   design: store.settings.fontChoice.design))
                     .foregroundColor(store.palette.primaryText)
+                    .lineLimit(2)
                     .focusable()
 
-                Text(store.tr("في ومضة (هذا الملف)",
-                              "In Wamda (this profile)"))
-                    .font(.system(size: 34, weight: .bold))
-                    .foregroundColor(store.palette.accent)
-                HStack(spacing: 24) {
+                sectionTitle(store.tr("في Wamda (هذا الملف)",
+                                      "In Wamda (this profile)"))
+                LazyVGrid(columns: cardColumns, spacing: 28) {
                     statCard(
                         title: store.tr("ساعات مشاهدة", "Hours Watched"),
                         value: String(format: "%.1f", localHours))
@@ -197,34 +269,39 @@ struct StatsView: View {
                 }
 
                 if !topGenres.isEmpty {
-                    Text(store.tr("أكثر الأنواع مشاهدة",
-                                  "Top Genres"))
-                        .font(.system(size: 34, weight: .bold))
-                        .foregroundColor(store.palette.accent)
-                    ForEach(topGenres, id: \.0) { genre in
-                        HStack(spacing: 20) {
-                            Text(genre.0)
-                                .frame(width: 420, alignment: .leading)
+                    sectionTitle(store.tr("أكثر الأنواع مشاهدة",
+                                          "Top Genres"))
+                    ForEach(topGenres, id: \.name) { genre in
+                        HStack(spacing: 24) {
+                            Text(genre.name)
+                                .font(.system(size: 30,
+                                              weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
+                                .frame(width: 380, alignment: .leading)
                             ProgressView(
                                 value: topGenres.first.map {
-                                    genre.1 / max($0.1, 0.01)
+                                    genre.hours / max($0.hours, 0.01)
                                 } ?? 0)
                                 .tint(store.palette.accent)
-                            Text(String(format: "%.1f h", genre.1))
+                                .frame(maxWidth: .infinity)
+                            Text(String(format: "%.1f h", genre.hours))
+                                .font(.system(size: 28))
                                 .foregroundColor(
                                     store.palette.secondaryText)
+                                .lineLimit(1)
+                                .fixedSize()
                         }
-                        .font(.system(size: 27))
                         .foregroundColor(store.palette.primaryText)
+                        .padding(.vertical, 10)
+                        .focusable()
                     }
                 }
 
                 if store.trakt.isConnected {
-                    Text("Trakt")
-                        .font(.system(size: 34, weight: .bold))
-                        .foregroundColor(store.palette.accent)
+                    sectionTitle("Trakt")
                     if let traktStats {
-                        HStack(spacing: 24) {
+                        LazyVGrid(columns: cardColumns, spacing: 28) {
                             statCard(
                                 title: store.tr("أفلام على Trakt",
                                                 "Trakt Movies"),
@@ -249,46 +326,74 @@ struct StatsView: View {
                         Text(store.tr(
                             "أرقام Trakt تشمل مشاهداتك في Infuse والتطبيقات المرتبطة بعد.",
                             "Trakt numbers include your Infuse and other connected-app viewing too."))
+                            .font(.system(size: 27))
+                            .foregroundColor(store.palette.secondaryText)
+                    } else if traktStatsLoaded {
+                        Text(store.tr(
+                            "ما قدرنا نجيب إحصائيات Trakt هالمرة — تأكد من الربط في قسم المزامنة وارجع هنا.",
+                            "Couldn't load Trakt stats this time — check the link in Sync and come back."))
+                            .font(.system(size: 27))
                             .foregroundColor(store.palette.secondaryText)
                     } else {
                         ProgressView()
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 30)
                     }
                 } else {
+                    sectionTitle("Trakt")
                     Text(store.tr(
                         "اربط Trakt من قسم المزامنة عشان تشوف إحصائياتك الكاملة بما فيها مشاهدات Infuse.",
                         "Connect Trakt in the Sync section for full stats including Infuse viewing."))
+                        .font(.system(size: 28))
                         .foregroundColor(store.palette.secondaryText)
                 }
 
                 if history.isEmpty {
                     Text(store.tr(
-                        "لسا ما في جلسات مشاهدة مسجلة في ومضة — شغّل شيئًا وبتظهر إحصائياتك هنا.",
+                        "لسا ما في جلسات مشاهدة مسجلة في Wamda — شغّل شيئًا وبتظهر إحصائياتك هنا.",
                         "No viewing sessions recorded in Wamda yet — play something and your stats will appear here."))
+                        .font(.system(size: 28))
                         .foregroundColor(store.palette.secondaryText)
                 }
             }
-            .padding(.horizontal, 60)
-            .padding(.vertical, 48)
+            .padding(.horizontal, 70)
+            .padding(.vertical, 52)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .focusSection()
         .task {
             traktStats = await store.trakt.fetchStats()
+            traktStatsLoaded = true
         }
     }
 
+    private func sectionTitle(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 38, weight: .bold))
+            .foregroundColor(store.palette.accent)
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+    }
+
     private func statCard(title: String, value: String) -> some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 12) {
             Text(value)
-                .font(.system(size: 52, weight: .bold))
+                .font(.system(size: 68, weight: .bold,
+                              design: .rounded))
                 .foregroundColor(store.palette.accent)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
             Text(title)
-                .font(.system(size: 24))
+                .font(.system(size: 27, weight: .medium))
                 .foregroundColor(store.palette.secondaryText)
                 .multilineTextAlignment(.center)
+                .lineLimit(2)
         }
-        .frame(width: 300)
-        .padding(.vertical, 28)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 40)
         .background(store.palette.surface)
-        .cornerRadius(20)
+        .cornerRadius(24)
+        .focusable()
     }
 }

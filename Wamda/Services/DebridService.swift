@@ -1,0 +1,418 @@
+import Foundation
+
+// MARK: - Debrid (Real-Debrid / TorBox)
+//
+// Turns torrent streams (infoHash + optional fileIdx, as returned by
+// the user's own add-ons) into direct HTTPS download URLs using the
+// user's own API key. Keys live in the Keychain only; no key is
+// bundled with the app.
+//
+// Verified APIs:
+// Real-Debrid  https://api.real-debrid.com/rest/1.0  (Bearer key)
+//   GET  /user
+//   POST /torrents/addMagnet        (form: magnet=)
+//   POST /torrents/selectFiles/{id} (form: files=all or ids)
+//   GET  /torrents/info/{id}        (status, files, links)
+//   POST /unrestrict/link           (form: link=) -> download
+// TorBox       https://api.torbox.app/v1/api          (Bearer key)
+//   GET  /user/me
+//   POST /torrents/createtorrent    (multipart magnet, seed,
+//                                    allow_zip, add_only_if_cached)
+//   GET  /torrents/mylist?id=
+//   GET  /torrents/requestdl?token=&torrent_id=&file_id= -> data URL
+//   Envelope: {success, error, detail, data}
+//
+// Wired in DetailView.debridResolved: playing an infoHash stream
+// (manual row, Smart Play, or Infuse hand-off) resolves it here
+// first when settings.debridProvider != .none, then plays the
+// returned URL with the normal player selection. Smart/auto picks
+// additionally require settings.debridAutoResolve
+// (StreamRanker.isAutoCandidate).
+
+enum DebridError: LocalizedError {
+    case noKey(DebridProvider)
+    case invalidKey(DebridProvider)
+    case notCached(String)
+    case timedOut(String)
+    case server(String)
+    case network(String)
+    case noProvider
+
+    var errorDescription: String? {
+        switch self {
+        case .noKey(let provider):
+            return "ما في مفتاح API محفوظ لخدمة \(provider.label). الصقه في الإعدادات ← الحسابات ← Debrid."
+        case .invalidKey(let provider):
+            return "مفتاح \(provider.label) غير صالح أو منتهي. تأكد من المفتاح ومن اشتراكك."
+        case .notCached(let detail):
+            return "هذا الرابط غير مخزّن عند خدمة Debrid بعد، وبياخذ وقت للتحميل عندهم. جرّب رابطًا ثانيًا. (\(detail))"
+        case .timedOut(let detail):
+            return "انتهت مهلة الانتظار عند خدمة Debrid. جرّب مرة ثانية أو اختر رابطًا ثانيًا. (\(detail))"
+        case .server(let message):
+            return "ردت خدمة Debrid بخطأ: \(message)"
+        case .network(let message):
+            return "تعذر الاتصال بخدمة Debrid. تأكد من الإنترنت وحاول مرة ثانية. (\(message))"
+        case .noProvider:
+            return "ما اخترت خدمة Debrid بعد. اختر Real-Debrid أو TorBox من الإعدادات ← الحسابات."
+        }
+    }
+}
+
+enum DebridService {
+
+    // MARK: Key storage (Keychain only)
+
+    static func keychainKey(for provider: DebridProvider) -> String? {
+        switch provider {
+        case .realDebrid: return KeychainStore.Keys.realDebridAPIKey
+        case .torBox: return KeychainStore.Keys.torBoxAPIKey
+        case .none: return nil
+        }
+    }
+
+    static func hasKey(for provider: DebridProvider) -> Bool {
+        guard let key = keychainKey(for: provider) else { return false }
+        return KeychainStore.load(key) != nil
+    }
+
+    static func saveKey(_ key: String, for provider: DebridProvider) {
+        guard let storageKey = keychainKey(for: provider) else { return }
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            KeychainStore.delete(storageKey)
+        } else {
+            KeychainStore.save(trimmed, for: storageKey)
+        }
+    }
+
+    static func deleteKey(for provider: DebridProvider) {
+        guard let storageKey = keychainKey(for: provider) else { return }
+        KeychainStore.delete(storageKey)
+    }
+
+    private static func apiKey(for provider: DebridProvider) throws -> String {
+        guard provider != .none else { throw DebridError.noProvider }
+        guard let storageKey = keychainKey(for: provider),
+              let key = KeychainStore.load(storageKey), !key.isEmpty else {
+            throw DebridError.noKey(provider)
+        }
+        return key
+    }
+
+    // MARK: Public API
+
+    /// Test the saved key. Returns a short Arabic status line
+    /// (username / plan) for display in settings.
+    static func testConnection(provider: DebridProvider) async throws -> String {
+        switch provider {
+        case .realDebrid: return try await RealDebrid.test()
+        case .torBox: return try await TorBox.test()
+        case .none: throw DebridError.noProvider
+        }
+    }
+
+    /// Resolve an infoHash stream to a direct playable URL.
+    /// Polls briefly for cached/downloaded state; throws a clear
+    /// Arabic error when the torrent is not cached yet.
+    static func resolve(provider: DebridProvider,
+                        infoHash: String,
+                        fileIdx: Int?) async throws -> URL {
+        let hash = infoHash.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !hash.isEmpty else {
+            throw DebridError.server("رابط بدون infoHash")
+        }
+        switch provider {
+        case .realDebrid:
+            return try await RealDebrid.resolve(infoHash: hash, fileIdx: fileIdx)
+        case .torBox:
+            return try await TorBox.resolve(infoHash: hash, fileIdx: fileIdx)
+        case .none:
+            throw DebridError.noProvider
+        }
+    }
+
+    /// Convenience using the user's settings (provider + auto flag
+    /// is the caller's decision; this only checks the provider).
+    static func resolve(settings: CustomizationSettings,
+                        infoHash: String,
+                        fileIdx: Int?) async throws -> URL {
+        try await resolve(provider: settings.debridProvider,
+                          infoHash: infoHash, fileIdx: fileIdx)
+    }
+
+    static func magnet(infoHash: String) -> String {
+        "magnet:?xt=urn:btih:\(infoHash)"
+    }
+
+    // MARK: Shared HTTP helpers
+
+    fileprivate static func request(
+        _ urlString: String,
+        method: String = "GET",
+        bearer: String? = nil,
+        form: [String: String]? = nil,
+        multipart: [String: String]? = nil,
+        provider: DebridProvider
+    ) async throws -> [String: Any] {
+        guard let url = URL(string: urlString) else {
+            throw DebridError.server("رابط خدمة غير صالح")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = 30
+        if let bearer {
+            req.setValue("Bearer \(bearer)",
+                         forHTTPHeaderField: "Authorization")
+        }
+        if let form {
+            req.setValue("application/x-www-form-urlencoded",
+                         forHTTPHeaderField: "Content-Type")
+            req.httpBody = form
+                .map { "\(escape($0.key))=\(escape($0.value))" }
+                .joined(separator: "&")
+                .data(using: .utf8)
+        }
+        if let multipart {
+            let boundary = "WamdaBoundary\(UUID().uuidString)"
+            req.setValue("multipart/form-data; boundary=\(boundary)",
+                         forHTTPHeaderField: "Content-Type")
+            var body = Data()
+            for (name, value) in multipart {
+                body.append("--\(boundary)\r\n".data(using: .utf8)!)
+                body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n"
+                    .data(using: .utf8)!)
+                body.append("\(value)\r\n".data(using: .utf8)!)
+            }
+            body.append("--\(boundary)--\r\n".data(using: .utf8)!)
+            req.httpBody = body
+        }
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: req)
+        } catch {
+            throw DebridError.network(error.localizedDescription)
+        }
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 401 || http.statusCode == 403 {
+                throw DebridError.invalidKey(provider)
+            }
+            if !(200...299).contains(http.statusCode), data.isEmpty {
+                throw DebridError.server("HTTP \(http.statusCode)")
+            }
+        }
+        if data.isEmpty { return [:] }
+        return (try? JSONSerialization.jsonObject(with: data))
+            as? [String: Any] ?? [:]
+    }
+
+    fileprivate static func escape(_ value: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed)
+            ?? value
+    }
+
+    fileprivate static func intValue(_ value: Any?) -> Int? {
+        if let number = value as? NSNumber { return number.intValue }
+        if let string = value as? String { return Int(string) }
+        return nil
+    }
+
+    fileprivate static func doubleValue(_ value: Any?) -> Double? {
+        if let number = value as? NSNumber { return number.doubleValue }
+        if let string = value as? String { return Double(string) }
+        return nil
+    }
+}
+
+// MARK: - Real-Debrid
+
+private enum RealDebrid {
+    static let base = "https://api.real-debrid.com/rest/1.0"
+
+    static func test() async throws -> String {
+        let key = try DebridService.apiKey(for: .realDebrid)
+        let json = try await DebridService.request(
+            "\(base)/user", bearer: key, provider: .realDebrid)
+        guard let username = json["username"] as? String else {
+            throw DebridError.invalidKey(.realDebrid)
+        }
+        let type = (json["type"] as? String) ?? ""
+        let premium = DebridService.intValue(json["premium"]) ?? 0
+        if type == "premium" || premium > 0 {
+            let days = premium / 86400
+            return "متصل: \(username) — Premium (متبقي تقريبًا \(days) يوم)"
+        }
+        return "متصل: \(username) — حساب مجاني (روابط التورنت تحتاج Premium عادة)"
+    }
+
+    static func resolve(infoHash: String, fileIdx: Int?) async throws -> URL {
+        let key = try DebridService.apiKey(for: .realDebrid)
+        let added = try await DebridService.request(
+            "\(base)/torrents/addMagnet", method: "POST", bearer: key,
+            form: ["magnet": DebridService.magnet(infoHash: infoHash)],
+            provider: .realDebrid)
+        guard let torrentID = added["id"] as? String else {
+            throw DebridError.server(
+                (added["error"] as? String) ?? "تعذر إضافة التورنت")
+        }
+        // Select all files; the wanted one is picked from links after.
+        _ = try await DebridService.request(
+            "\(base)/torrents/selectFiles/\(torrentID)", method: "POST",
+            bearer: key, form: ["files": "all"], provider: .realDebrid)
+
+        // Poll briefly: cached torrents finish almost immediately.
+        var info: [String: Any] = [:]
+        var status = ""
+        for _ in 0..<15 {
+            info = try await DebridService.request(
+                "\(base)/torrents/info/\(torrentID)",
+                bearer: key, provider: .realDebrid)
+            status = (info["status"] as? String) ?? ""
+            if status == "downloaded" { break }
+            if status == "error" || status == "dead"
+                || status == "virus" || status == "magnet_error" {
+                throw DebridError.notCached("حالة التورنت: \(status)")
+            }
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+        guard status == "downloaded" else {
+            throw DebridError.timedOut("حالة التورنت: \(status)")
+        }
+        let files = (info["files"] as? [[String: Any]]) ?? []
+        let links = (info["links"] as? [String]) ?? []
+        guard !links.isEmpty else {
+            throw DebridError.notCached("لا توجد روابط جاهزة")
+        }
+        // links[] follows the selected files order. Prefer the
+        // add-on's fileIdx, else the largest file.
+        var linkIndex = 0
+        if let fileIdx, files.indices.contains(fileIdx),
+           links.indices.contains(fileIdx) {
+            linkIndex = fileIdx
+        } else if !files.isEmpty {
+            var largest = 0
+            var largestBytes = -1.0
+            for (index, file) in files.enumerated() {
+                let bytes = DebridService.doubleValue(file["bytes"]) ?? 0
+                if bytes > largestBytes {
+                    largestBytes = bytes
+                    largest = index
+                }
+            }
+            linkIndex = min(largest, links.count - 1)
+        }
+        let unrestricted = try await DebridService.request(
+            "\(base)/unrestrict/link", method: "POST", bearer: key,
+            form: ["link": links[linkIndex]], provider: .realDebrid)
+        guard let download = unrestricted["download"] as? String,
+              let url = URL(string: download) else {
+            throw DebridError.server(
+                (unrestricted["error"] as? String) ?? "تعذر فتح الرابط")
+        }
+        return url
+    }
+}
+
+// MARK: - TorBox
+
+private enum TorBox {
+    static let base = "https://api.torbox.app/v1/api"
+
+    /// Unwrap the {success, error, detail, data} envelope.
+    private static func unwrap(_ json: [String: Any]) throws -> Any? {
+        if let success = json["success"] as? Bool, !success {
+            let detail = (json["detail"] as? String)
+                ?? (json["error"] as? String) ?? "خطأ غير معروف"
+            throw DebridError.server(detail)
+        }
+        return json["data"]
+    }
+
+    static func test() async throws -> String {
+        let key = try DebridService.apiKey(for: .torBox)
+        let json = try await DebridService.request(
+            "\(base)/user/me", bearer: key, provider: .torBox)
+        guard let data = try unwrap(json) as? [String: Any] else {
+            throw DebridError.invalidKey(.torBox)
+        }
+        let email = (data["email"] as? String) ?? "TorBox"
+        let plan = DebridService.intValue(data["plan"]) ?? 0
+        return plan > 0
+            ? "متصل: \(email) — خطة مدفوعة"
+            : "متصل: \(email) — خطة مجانية"
+    }
+
+    static func resolve(infoHash: String, fileIdx: Int?) async throws -> URL {
+        let key = try DebridService.apiKey(for: .torBox)
+        let created = try await DebridService.request(
+            "\(base)/torrents/createtorrent", method: "POST", bearer: key,
+            multipart: [
+                "magnet": DebridService.magnet(infoHash: infoHash),
+                "seed": "1",
+                "allow_zip": "false",
+                "add_only_if_cached": "false"
+            ],
+            provider: .torBox)
+        let createdData = try unwrap(created) as? [String: Any]
+        guard let torrentID = DebridService.intValue(
+            createdData?["torrent_id"] ?? createdData?["id"]) else {
+            throw DebridError.server("تعذر إضافة التورنت إلى TorBox")
+        }
+
+        var torrent: [String: Any] = [:]
+        var ready = false
+        for _ in 0..<15 {
+            let list = try await DebridService.request(
+                "\(base)/torrents/mylist?id=\(torrentID)",
+                bearer: key, provider: .torBox)
+            let data = try unwrap(list)
+            if let dict = data as? [String: Any] {
+                torrent = dict
+            } else if let array = data as? [[String: Any]],
+                      let first = array.first {
+                torrent = first
+            }
+            let present = (torrent["download_present"] as? Bool) ?? false
+            let finished = (torrent["download_finished"] as? Bool) ?? false
+            if present || finished { ready = true; break }
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+        guard ready else {
+            throw DebridError.timedOut("التورنت لسا يتحمّل عند TorBox")
+        }
+        let files = (torrent["files"] as? [[String: Any]]) ?? []
+        guard !files.isEmpty else {
+            throw DebridError.notCached("لا توجد ملفات جاهزة")
+        }
+        var chosen = files[0]
+        if let fileIdx {
+            if let match = files.first(where: {
+                DebridService.intValue($0["id"]) == fileIdx
+            }) {
+                chosen = match
+            } else if files.indices.contains(fileIdx) {
+                chosen = files[fileIdx]
+            }
+        } else {
+            chosen = files.max {
+                (DebridService.doubleValue($0["size"]) ?? 0)
+                    < (DebridService.doubleValue($1["size"]) ?? 0)
+            } ?? files[0]
+        }
+        guard let fileID = DebridService.intValue(chosen["id"]) else {
+            throw DebridError.server("ملف بدون معرّف")
+        }
+        let token = DebridService.escape(key)
+        let dl = try await DebridService.request(
+            "\(base)/torrents/requestdl?token=\(token)"
+                + "&torrent_id=\(torrentID)&file_id=\(fileID)",
+            bearer: key, provider: .torBox)
+        guard let link = try unwrap(dl) as? String,
+              let url = URL(string: link) else {
+            throw DebridError.server("تعذر جلب رابط التحميل من TorBox")
+        }
+        return url
+    }
+}

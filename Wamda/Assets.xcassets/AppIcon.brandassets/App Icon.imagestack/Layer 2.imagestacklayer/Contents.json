@@ -4,6 +4,11 @@
       "filename": "layer.png",
       "idiom": "tv",
       "scale": "1x"
+    },
+    {
+      "filename": "layer.png",
+      "idiom": "tv",
+      "scale": "2x"
     }
   ],
   "info": {

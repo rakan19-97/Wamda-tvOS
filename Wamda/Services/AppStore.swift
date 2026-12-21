@@ -1,5 +1,17 @@
 import Foundation
 
+/// قائمتي add/remove animation payload: the poster thumbnail,
+/// where it starts (global frame of the source poster, if known),
+/// and whether this was an add (fly to the nav item) or a
+/// removal (subtle fade in place).
+struct MyListFlightEvent: Identifiable {
+    let id = UUID()
+    let poster: String?
+    let title: String
+    let from: CGRect?
+    let adding: Bool
+}
+
 /// Central app state: profiles (each with own settings/library/collections),
 /// installed add-ons, and persistence. Settings mirror the active profile so
 /// views can bind directly to `store.settings`.
@@ -46,6 +58,86 @@ final class AppStore: ObservableObject {
     /// RootView/SettingsView consume and clear these.
     @Published var requestedAppSection: String?
     @Published var requestedSettingsSection: String?
+    /// Catalog items already loaded by Home/Discover (deduped,
+    /// capped). The screensaver draws its posters from here so it
+    /// shows the user's add-on catalogs, not just My List.
+    @Published private(set) var homeCatalogItems: [MetaPreview] = []
+    /// One-shot قائمتي add/remove animation event, consumed by
+    /// `MyListFlightOverlay` (Components.swift) which RootView
+    /// mounts above everything, including pushed detail pages.
+    @Published var myListFlight: MyListFlightEvent?
+    /// Bumped when a flown poster lands, so the قائمتي nav item
+    /// can pulse its highlight (visible when chrome is on screen;
+    /// the overlay also draws its own arrival ring, which shows
+    /// even over a pushed detail page where chrome is covered).
+    @Published var myListPulseCount = 0
+    /// Last known global frame of the قائمتي nav item (sidebar /
+    /// top bar / minimal bar). Plain storage, not @Published:
+    /// it is written from layout and only read at toggle time,
+    /// so publishing it would churn views for nothing. Persists
+    /// while a detail page covers the chrome, so the flight
+    /// still targets where قائمتي lives.
+    private(set) var myListNavFrame: CGRect?
+    /// Last known global frames of on-screen posters, keyed by
+    /// meta ID, reported by PosterCard / the detail header.
+    /// Same non-published rationale as above.
+    private var posterFrames: [String: CGRect] = [:]
+
+    func noteMyListNavFrame(_ frame: CGRect) {
+        guard frame.width > 0, frame.height > 0 else { return }
+        myListNavFrame = frame
+    }
+
+    func notePosterFrame(metaID: String, frame: CGRect) {
+        guard frame.width > 0, frame.height > 0 else { return }
+        if posterFrames.count > 400 { posterFrames.removeAll() }
+        posterFrames[metaID] = frame
+    }
+
+    /// Publish loaded catalog items for the screensaver. No-op when
+    /// unchanged, so Home reloads don't churn observers.
+    func publishHomeCatalogItems(_ items: [MetaPreview]) {
+        var seen = Set<String>()
+        let capped = Array(items.filter {
+            seen.insert($0.id).inserted
+        }.prefix(80))
+        guard capped.map(\.id) != homeCatalogItems.map(\.id) else {
+            return
+        }
+        homeCatalogItems = capped
+    }
+
+    /// Home rows for enabled add-on catalogs that have NO row config
+    /// yet (e.g. add-ons that arrived via account sync, which never
+    /// ran `ensureCatalogRows`, or rows lost from an old settings
+    /// export). Without these, Home showed only Continue/My List —
+    /// adding one movie to My List made it look like the whole Home
+    /// was that single movie (bug 33). A row the user hid keeps its
+    /// config, so hidden rows are never resurrected here.
+    func synthesizedCatalogRows() -> [HomeRowConfig] {
+        let configured = Set(settings.homeRows.map(\.id))
+        var rows: [HomeRowConfig] = []
+        for addon in enabledAddons {
+            for catalog in addon.manifest.catalogs ?? [] {
+                // Catalogs that require an extra (search/genre…)
+                // cannot load bare; they belong to Discover/Search.
+                let requiresExtra = catalog.extra?.contains {
+                    $0.isRequired == true
+                } ?? false
+                if requiresExtra { continue }
+                let rowID = "catalog|\(addon.manifestURL)"
+                    + "|\(catalog.type)|\(catalog.id)"
+                guard !configured.contains(rowID) else { continue }
+                rows.append(HomeRowConfig(
+                    id: rowID, kind: .catalog,
+                    title: catalog.name ?? addon.manifest.name,
+                    addonManifestURL: addon.manifestURL,
+                    catalogType: catalog.type,
+                    catalogID: catalog.id))
+            }
+        }
+        return rows
+    }
 
     /// Trakt engine bridging Wamda <-> Trakt <-> Infuse progress.
     let trakt = TraktService.shared
@@ -156,12 +248,12 @@ final class AppStore: ObservableObject {
             externalPlaybackMessage = trakt.isConnected
                 ? tr("رجعت من Infuse — جارٍ تحديث تقدّم المشاهدة من Trakt…",
                      "Back from Infuse — refreshing progress from Trakt…")
-                : tr("رجعت من Infuse. اربط Trakt في قسم المزامنة عشان تقدّم Infuse ينعكس على ومضة.",
+                : tr("رجعت من Infuse. اربط Trakt في قسم المزامنة عشان تقدّم Infuse ينعكس على Wamda.",
                      "Back from Infuse. Connect Trakt in the Sync section so Infuse progress reflects in Wamda.")
             Task { await trakt.pullSync(force: true) }
         case "error":
             externalPlaybackMessage = tr(
-                "Infuse ما قدر يشغّل هذا الرابط. جرّب مشغّل ومضة الداخلي.",
+                "Infuse ما قدر يشغّل هذا الرابط. جرّب مشغّل Wamda الداخلي.",
                 "Infuse could not play this stream. Try Wamda's built-in player.")
         default:
             break
@@ -399,6 +491,13 @@ final class AppStore: ObservableObject {
         }
         trakt.pushWatchlistChange(
             metaID: item.metaID, type: item.type, added: adding)
+        // Poster flies to قائمتي on add; subtle fade on remove.
+        // Source frame is whatever poster last reported for this
+        // title (card long-press, detail header, home hero row
+        // card); nil falls back to screen centre in the overlay.
+        myListFlight = MyListFlightEvent(
+            poster: item.poster, title: item.name,
+            from: posterFrames[item.metaID], adding: adding)
     }
 
     /// Union of library + watchlist, deduped (قائمتي grid source).
@@ -487,13 +586,42 @@ final class AppStore: ObservableObject {
         trakt.pushPersonalRating(metaID: metaID, type: type, stars: stars)
     }
 
+    /// Set/clear the like/dislike verdict. Persists to
+    /// `Profile.verdicts` (and mirrors the legacy star value so
+    /// older builds/pulls stay consistent), then pushes to Trakt
+    /// through the existing rating path: like = 5 stars = Trakt
+    /// 10, dislike = 1 star = Trakt 2, clear deletes the rating.
+    func setVerdict(metaID: String, type: String,
+                    verdict: PersonalVerdict?) {
+        guard !isGuestMode else { return }
+        updateActiveProfile { profile in
+            if let verdict {
+                profile.verdicts[metaID] = verdict
+                profile.personalRatings[metaID] =
+                    verdict.starsEquivalent
+            } else {
+                profile.verdicts.removeValue(forKey: metaID)
+                profile.personalRatings.removeValue(forKey: metaID)
+            }
+        }
+        trakt.pushPersonalRating(metaID: metaID, type: type,
+                                 stars: verdict?.starsEquivalent)
+    }
+
     /// Merge ratings pulled from Trakt (remote wins for titles it
     /// knows; local-only ratings are pushed up by the caller).
+    /// Verdicts mirror the remote stars (4-5 like, 1-2 dislike,
+    /// 3 = no verdict) so a verdict set in Infuse/Trakt shows here.
     func applyTraktRatings(remote: [String: Int]) -> [String: Int] {
         var localOnly: [String: Int] = [:]
         updateActiveProfile { profile in
             for (metaID, stars) in remote {
                 profile.personalRatings[metaID] = stars
+                if let verdict = PersonalVerdict(stars: stars) {
+                    profile.verdicts[metaID] = verdict
+                } else {
+                    profile.verdicts.removeValue(forKey: metaID)
+                }
             }
             localOnly = profile.personalRatings.filter {
                 remote[$0.key] == nil
@@ -714,6 +842,12 @@ final class AppStore: ObservableObject {
     /// New add-ons get home rows for their catalogs (user can reorder/hide).
     private func ensureCatalogRows(for addon: InstalledAddon) {
         for catalog in addon.manifest.catalogs ?? [] {
+            // Skip catalogs that require an extra: they cannot load
+            // bare on Home and would sit there as empty rows.
+            let requiresExtra = catalog.extra?.contains {
+                $0.isRequired == true
+            } ?? false
+            if requiresExtra { continue }
             let rowID = "catalog|\(addon.manifestURL)|\(catalog.type)|\(catalog.id)"
             guard !settings.homeRows.contains(where: { $0.id == rowID }) else { continue }
             settings.homeRows.append(HomeRowConfig(

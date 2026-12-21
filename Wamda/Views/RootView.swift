@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 enum AppSection: String, CaseIterable, Identifiable {
     case home, discover, myList, library, search, calendar, stats, settings
@@ -38,14 +39,22 @@ struct RootView: View {
     @EnvironmentObject private var store: AppStore
     @State private var section: AppSection = .home
     @State private var showProfileSwitcher = false
-    @State private var deepLinkDetail: MetaPreview?
+    /// Explicit navigation path: pushed detail/person pages live
+    /// here so the tvOS Menu button pops exactly one level instead
+    /// of exiting the app.
+    @State private var navPath = NavigationPath()
     // Screensaver idle tracking + auto-theme minute tick
     @State private var lastInteraction = Date()
     @State private var screensaverActive = false
     @State private var minuteTick = 0
+    /// قائمتي nav highlight pulse, fired when a flown poster
+    /// lands (store.myListPulseCount). The flight overlay draws
+    /// its own arrival ring too, for when this chrome is covered
+    /// by a pushed detail page.
+    @State private var myListNavPulsing = false
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             Group {
                 switch store.settings.navigationStyle {
                 case .sidebar:
@@ -88,6 +97,9 @@ struct RootView: View {
                         Text(message)
                             .font(.system(size: 26))
                             .foregroundColor(.white)
+                            .lineLimit(3)
+                            .minimumScaleFactor(0.8)
+                            .frame(maxWidth: 1200, alignment: .leading)
                         Button(store.tr("حسنًا", "OK")) {
                             store.externalPlaybackMessage = nil
                         }
@@ -105,9 +117,6 @@ struct RootView: View {
             .navigationDestination(for: PersonRef.self) { person in
                 PersonWorksView(person: person)
             }
-            .navigationDestination(item: $deepLinkDetail) { meta in
-                DetailView(preview: meta)
-            }
             .onChange(of: store.requestedAppSection) { _, requested in
                 if let requested,
                    let target = AppSection(rawValue: requested) {
@@ -117,10 +126,18 @@ struct RootView: View {
             }
             .onChange(of: store.pendingDetail) { _, pending in
                 if let pending {
-                    deepLinkDetail = pending
+                    navPath.append(pending)
                     store.pendingDetail = nil
                 }
             }
+            // Menu/back at section level (settings/search/etc. are
+            // sections, not pushed pages): return Home instead of
+            // exiting. At Home root there is no handler, so Menu
+            // keeps its system behaviour (exit). Pushed pages are
+            // popped by the navigation stack / their own handler,
+            // since this root content is not on screen then.
+            .onExitCommand(perform: section == .home
+                           ? nil : handleSectionExit)
             .sheet(isPresented: $showProfileSwitcher) {
                 ProfileSwitcherView()
                     .environmentObject(store)
@@ -155,6 +172,8 @@ struct RootView: View {
                         systemImage: "person.crop.circle.badge.questionmark")
                         .font(.system(size: 25, weight: .semibold))
                         .foregroundColor(.white)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.8)
                     Button(store.tr("إنهاء وضع الضيف", "Exit Guest Mode")) {
                         store.exitGuestMode()
                     }
@@ -168,6 +187,19 @@ struct RootView: View {
                 .padding(.bottom, 36)
             }
         }
+        // قائمتي fly animation: above the NavigationStack so it
+        // plays over pushed detail pages too; non-blocking.
+        .overlay {
+            MyListFlightOverlay()
+        }
+        .onChange(of: store.myListPulseCount) { _, _ in
+            withAnimation(.easeOut(duration: 0.18)) {
+                myListNavPulsing = true
+            }
+            withAnimation(.easeInOut(duration: 0.4).delay(0.18)) {
+                myListNavPulsing = false
+            }
+        }
         .fullScreenCover(isPresented: $screensaverActive) {
             ScreensaverView {
                 screensaverActive = false
@@ -176,13 +208,29 @@ struct RootView: View {
             .environmentObject(store)
         }
         .task {
-            // Minute tick: auto-theme boundary + screensaver idle.
+            // Idle tick: auto-theme boundary + screensaver. Any
+            // focus movement counts as activity — poll the focus
+            // system's focused item; if it changed, the user is
+            // navigating, so reset the idle timer. (Previously
+            // only section/playback changes reset it, so the
+            // screensaver fired during active browsing.)
+            var lastFocusedID: ObjectIdentifier?
+            var ticks = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 10_000_000_000)
-                minuteTick += 1
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                ticks += 1
+                if ticks % 5 == 0 { minuteTick += 1 }
+                if let focused = Self.currentFocusedItem() {
+                    let id = ObjectIdentifier(focused)
+                    if id != lastFocusedID {
+                        lastFocusedID = id
+                        lastInteraction = Date()
+                    }
+                }
                 let minutes = store.settings.screensaverMinutes
                 if minutes > 0, !screensaverActive,
                    !store.isPlaybackActive,
+                   navPath.isEmpty,
                    Date().timeIntervalSince(lastInteraction)
                        >= Double(minutes) * 60 {
                     screensaverActive = true
@@ -190,6 +238,9 @@ struct RootView: View {
             }
         }
         .onChange(of: section) { _, _ in lastInteraction = Date() }
+        .onChange(of: navPath.count) { _, _ in
+            lastInteraction = Date()
+        }
         .onChange(of: store.isPlaybackActive) { _, active in
             if active {
                 screensaverActive = false
@@ -198,6 +249,25 @@ struct RootView: View {
         }
         .environment(\.layoutDirection, store.settings.language.layoutDirection)
         .preferredColorScheme(.dark)
+    }
+
+    private func handleSectionExit() {
+        section = .home
+    }
+
+    /// The view currently holding tvOS focus, if any. Used only
+    /// to detect remote navigation activity for the screensaver
+    /// idle timer; identity comparison, never retained strongly
+    /// beyond the poll.
+    @MainActor
+    private static func currentFocusedItem() -> UIView? {
+        let window = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow }
+        guard let window else { return nil }
+        return UIFocusSystem.focusSystem(for: window)?
+            .focusedItem as? UIView
     }
 
     /// Physical corner for the clock: يمين/يسار are explicit sides,
@@ -209,21 +279,12 @@ struct RootView: View {
         return wantsRight != isRTL ? .topTrailing : .topLeading
     }
 
+    /// Glassy capsule clock (Components.swift). It floats over
+    /// hero/banner artwork on Home/Discover and never intercepts
+    /// focus or presses (allowsHitTesting off in the capsule);
+    /// Discover no longer has a filter row for it to overlap.
     private var clockView: some View {
-        TimelineView(.everyMinute) { context in
-            Text(context.date, format: .dateTime
-                .hour().minute())
-                .font(.system(size: 30, weight: .semibold,
-                              design: .rounded))
-                .foregroundColor(.white)
-                .padding(.horizontal, 22)
-                .padding(.vertical, 10)
-                .background(Color.black.opacity(0.45))
-                .cornerRadius(14)
-        }
-        .environment(\.locale, Locale(
-            identifier: store.settings.language == .arabic
-                ? "ar" : "en"))
+        ClockCapsuleView()
     }
 
     @ViewBuilder
@@ -242,8 +303,9 @@ struct RootView: View {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 12) {
-            brand
-                .padding(.bottom, 32)
+            // Profile at the top, app logo at the bottom.
+            profileChip
+                .padding(.bottom, 28)
             ForEach(AppSection.allCases) { item in
                 navButton(item, showTitle: true)
             }
@@ -257,13 +319,13 @@ struct RootView: View {
                     symbol: "puzzlepiece.extension.fill",
                     title: store.tr("الإضافات", "Add-ons"),
                     isSelected: false,
-                    accent: store.palette.accent,
-                    textColor: store.palette.primaryText,
+                    palette: store.palette,
                     fontSize: 28 * store.settings.textSize.scale,
                     design: store.settings.fontChoice.design)
             }
             .buttonStyle(.plain)
-            profileChip
+            brand
+                .padding(.top, 28)
         }
         .padding(.horizontal, 36)
         .padding(.vertical, 48)
@@ -278,16 +340,18 @@ struct RootView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 24) {
-            brand
-            Spacer()
-            ForEach(AppSection.allCases) { item in
-                navButton(item, showTitle: true)
-            }
+        HStack(spacing: 14) {
             profileChip
+            Spacer(minLength: 12)
+            ForEach(AppSection.allCases) { item in
+                navButton(item, showTitle: true, compact: true)
+            }
+            Spacer(minLength: 12)
+            brand
         }
-        .padding(.horizontal, 60)
-        .padding(.vertical, 24)
+        .padding(.horizontal, 48)
+        .padding(.vertical, 20)
+        .focusSection()
     }
 
     private var minimalBar: some View {
@@ -297,43 +361,40 @@ struct RootView: View {
             }
             Spacer()
             profileChip
+            brand
         }
         .padding(.horizontal, 60)
         .padding(.vertical, 16)
     }
 
+    /// App logo: English wordmark only, no sparkle icon.
     private var brand: some View {
-        HStack(spacing: 14) {
-            Image(systemName: "sparkles")
-                .foregroundColor(store.palette.accent)
-            Text(store.tr("ومضة", "Wamda"))
-                .font(.system(size: 40, weight: .bold,
-                              design: store.settings.fontChoice.design))
-                .foregroundColor(store.palette.primaryText)
-        }
+        Text("Wamda")
+            .font(.system(size: 38, weight: .bold,
+                          design: store.settings.fontChoice.design))
+            .tracking(1)
+            .foregroundColor(store.palette.primaryText)
+            .lineLimit(1)
+            .fixedSize()
+            .accessibilityLabel("Wamda")
     }
 
     private var profileChip: some View {
         Button {
             showProfileSwitcher = true
         } label: {
-            HStack(spacing: 12) {
-                ProfileAvatarView(avatar: store.activeProfile.avatar,
-                                  size: 44)
-                Text(store.isGuestMode
-                     ? store.tr("ضيف", "Guest")
-                     : store.activeProfile.name)
-                    .lineLimit(1)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 18))
-            }
-            .foregroundColor(store.palette.secondaryText)
-            .font(.system(size: 24))
+            ProfileChipLabel(
+                avatar: store.activeProfile.avatar,
+                name: store.isGuestMode
+                    ? store.tr("ضيف", "Guest")
+                    : store.activeProfile.name,
+                palette: store.palette)
         }
         .buttonStyle(.plain)
     }
 
-    private func navButton(_ item: AppSection, showTitle: Bool) -> some View {
+    private func navButton(_ item: AppSection, showTitle: Bool,
+                           compact: Bool = false) -> some View {
         Button {
             section = item
         } label: {
@@ -341,12 +402,32 @@ struct RootView: View {
                 symbol: item.symbol,
                 title: showTitle ? item.title(store) : nil,
                 isSelected: section == item,
-                accent: store.palette.accent,
-                textColor: store.palette.primaryText,
-                fontSize: 28 * store.settings.textSize.scale,
-                design: store.settings.fontChoice.design)
+                palette: store.palette,
+                fontSize: (compact ? 23 : 28)
+                    * store.settings.textSize.scale,
+                design: store.settings.fontChoice.design,
+                compact: compact)
         }
         .buttonStyle(.plain)
+        // قائمتي only: report its frame as the fly-animation
+        // target, and pulse (accent ring + slight scale) when a
+        // flown poster lands on it.
+        .background {
+            if item == .myList {
+                MyListNavFrameReporter()
+            }
+        }
+        .overlay {
+            if item == .myList {
+                RoundedRectangle(cornerRadius: 16,
+                                 style: .continuous)
+                    .stroke(store.palette.accent, lineWidth: 3)
+                    .opacity(myListNavPulsing ? 0.95 : 0)
+                    .allowsHitTesting(false)
+            }
+        }
+        .scaleEffect(item == .myList && myListNavPulsing
+                     ? 1.07 : 1.0)
     }
 }
 
@@ -372,14 +453,10 @@ struct ScreensaverView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             if items.isEmpty {
-                VStack(spacing: 24) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 90))
-                        .foregroundColor(store.palette.accent)
-                    Text(store.tr("ومضة", "Wamda"))
-                        .font(.system(size: 64, weight: .bold))
-                        .foregroundColor(.white)
-                }
+                Text("Wamda")
+                    .font(.system(size: 64, weight: .bold))
+                    .tracking(1)
+                    .foregroundColor(.white)
             } else {
                 let item = items[index % items.count]
                 PosterImage(
@@ -399,6 +476,8 @@ struct ScreensaverView: View {
                             Text(item.name)
                                 .font(.system(size: 48, weight: .bold))
                                 .foregroundColor(.white)
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.7)
                             if let year = item.year {
                                 Text(String(year))
                                     .font(.system(size: 28))
@@ -440,43 +519,120 @@ struct ScreensaverView: View {
 }
 
 
-/// Sidebar/top-bar item with tvOS focus scale + accent glow.
+/// Sidebar/top-bar item. One focus treatment everywhere: the
+/// palette's single focus ring colour over its focus fill, subtle
+/// scale (capped at 1.05), no glow or second ring, so focus never
+/// looks like two cursors and text never flips colour.
 struct NavButtonLabel: View {
     @Environment(\.isFocused) private var isFocused
     let symbol: String
     let title: String?
     let isSelected: Bool
-    let accent: Color
-    let textColor: Color
+    let palette: ThemePalette
     let fontSize: CGFloat
     let design: Font.Design
+    var compact: Bool = false
 
     var body: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: compact ? 8 : 14) {
             Image(systemName: symbol)
-                .frame(width: 40)
+                .frame(width: compact ? 30 : 40)
             if let title {
                 Text(title)
-                Spacer(minLength: 0)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                if !compact {
+                    Spacer(minLength: 0)
+                }
             }
         }
         .font(.system(size: fontSize,
                       weight: isSelected || isFocused ? .bold : .regular,
                       design: design))
-        .foregroundColor(isFocused ? .black
-                         : (isSelected ? accent : textColor))
-        .padding(.horizontal, 22)
-        .padding(.vertical, 14)
-        .frame(maxWidth: title == nil ? nil : .infinity,
+        .foregroundColor(isFocused ? palette.focusTextColor
+                         : (isSelected ? palette.accent
+                            : palette.primaryText))
+        .padding(.horizontal, compact ? 16 : 22)
+        .padding(.vertical, compact ? 10 : 14)
+        .frame(maxWidth: title == nil || compact ? nil : .infinity,
                alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(isFocused ? accent
-                      : (isSelected ? accent.opacity(0.16)
+                .fill(isFocused ? palette.focusFillColor
+                      : (isSelected ? palette.accent.opacity(0.16)
                          : Color.clear)))
-        .shadow(color: isFocused ? accent.opacity(0.55) : .clear,
-                radius: 18, y: 4)
-        .scaleEffect(isFocused ? 1.04 : 1.0)
-        .animation(.easeOut(duration: 0.18), value: isFocused)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(isFocused ? palette.focusRingColor
+                        : Color.clear,
+                        lineWidth: palette.focusBorderWidth))
+        .scaleEffect(isFocused
+                     ? min(palette.focusScale, 1.05) : 1.0)
+        .animation(.easeOut(
+            duration: palette.focusAnimationDuration),
+            value: isFocused)
+    }
+}
+
+/// Profile chip label with the same single accent focus ring.
+struct ProfileChipLabel: View {
+    @Environment(\.isFocused) private var isFocused
+    let avatar: ProfileAvatar
+    let name: String
+    let palette: ThemePalette
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ProfileAvatarView(avatar: avatar, size: 44)
+            Text(name)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 18))
+        }
+        .foregroundColor(isFocused ? palette.focusTextColor
+                         : palette.secondaryText)
+        .font(.system(size: 24, weight: isFocused ? .bold : .regular))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(isFocused ? palette.focusFillColor
+                      : Color.clear))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(isFocused ? palette.focusRingColor
+                        : Color.clear,
+                        lineWidth: palette.focusBorderWidth))
+        .scaleEffect(isFocused
+                     ? min(palette.focusScale, 1.05) : 1.0)
+        .animation(.easeOut(
+            duration: palette.focusAnimationDuration),
+            value: isFocused)
+    }
+}
+
+/// Shared focus treatment for plain-style buttons/cards in Detail
+/// and Browse: one accent ring + subtle scale (<=1.05), nothing
+/// else, so focus never looks like two cursors.
+struct AccentFocusRing<Content: View>: View {
+    @Environment(\.isFocused) private var isFocused
+    let palette: ThemePalette
+    var cornerRadius: CGFloat = 18
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        content()
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius,
+                                 style: .continuous)
+                    .stroke(isFocused ? palette.focusRingColor
+                            : Color.clear,
+                            lineWidth: palette.focusBorderWidth))
+            .scaleEffect(isFocused
+                         ? min(palette.focusScale, 1.05) : 1.0)
+            .animation(.easeOut(
+                duration: palette.focusAnimationDuration),
+                value: isFocused)
     }
 }

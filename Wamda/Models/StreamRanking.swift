@@ -194,12 +194,31 @@ struct RankedStream: Identifiable {
 }
 
 enum StreamRanker {
+    /// Playable now, or resolvable via the configured Debrid
+    /// provider (auto picks additionally require debridAutoResolve;
+    /// a manual tap may always resolve — see DetailView).
+    static func isAutoCandidate(stream: AddonStream,
+                                settings: CustomizationSettings)
+        -> Bool {
+        stream.isPlayable
+            || (stream.isDebridResolvable
+                && settings.debridProvider != .none
+                && settings.debridAutoResolve)
+    }
+
     /// Scores a stream against the user's ranking preferences.
-    /// Higher is better. Unplayable streams score -infinity.
+    /// Higher is better. Streams that can neither play nor be
+    /// Debrid-resolved score -infinity.
     static func score(info: StreamInfo, stream: AddonStream,
                       settings: CustomizationSettings) -> Double {
-        guard stream.isPlayable else { return -.infinity }
+        guard stream.isPlayable
+                || (stream.isDebridResolvable
+                    && settings.debridProvider != .none)
+        else { return -.infinity }
         var score = 0.0
+        // Debrid resolution adds latency/uncertainty vs a direct
+        // link of the same quality.
+        if !stream.isPlayable { score -= 5 }
 
         // Quality vs preference
         let wantedRank: Int?
@@ -379,7 +398,8 @@ enum StreamRanker {
     ) -> RankedStream? {
         rank(groups: groups, settings: settings)
             .filter {
-                $0.stream.isPlayable
+                isAutoCandidate(stream: $0.stream,
+                                settings: settings)
                     && passesAutoFilters(info: $0.info,
                                          settings: settings)
             }
@@ -393,7 +413,10 @@ enum StreamRanker {
         settings: CustomizationSettings
     ) -> RankedStream? {
         rank(groups: groups, settings: settings)
-            .filter { $0.stream.isPlayable }
+            .filter {
+                isAutoCandidate(stream: $0.stream,
+                                settings: settings)
+            }
             .max { $0.score < $1.score }
     }
 

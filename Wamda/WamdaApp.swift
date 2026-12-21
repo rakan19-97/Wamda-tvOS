@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// ومضة | Wamda — personal tvOS tracking & discovery app.
+/// Wamda | Wamda — personal tvOS tracking & discovery app.
 /// Ships empty: no bundled add-ons or content sources. The user connects
 /// his own Stremio/Nuvio accounts and add-ons. See SPEC.md.
 @main

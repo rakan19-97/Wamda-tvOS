@@ -49,6 +49,12 @@ enum KeychainStore {
         static func accountToken(_ provider: AccountProvider) -> String {
             "account.\(provider.rawValue).token"
         }
+        /// Stremio authKey (Keychain only; the password is never stored).
+        static let stremioAuthKey = "account.stremio.token"
+        /// Display label (email) for the connected Stremio account.
+        static let stremioAccountLabel = "account.stremio.label"
+        static let realDebridAPIKey = "debrid.realDebrid.apiKey"
+        static let torBoxAPIKey = "debrid.torBox.apiKey"
         static let traktToken = "sync.trakt.token"
         // Trakt OAuth (user's own API app; see TraktService). All of
         // these live in the Keychain only — never code or UserDefaults.
@@ -67,80 +73,186 @@ enum KeychainStore {
 enum AccountConnectionState: Equatable {
     case disconnected
     case connected(accountLabel: String)
-    /// Auth flow not yet verified against official documentation.
+    /// Kept for compatibility; no provider uses it any more.
     case pendingVerification
 }
 
 enum AccountError: LocalizedError {
-    case pendingVerification(AccountProvider)
+    case needsCredentials(AccountProvider)
+    case invalidCredentials
+    case notConnected(AccountProvider)
+    case server(String)
+    case network(String)
+    /// Nuvio has no verifiable public account API; the UI explains
+    /// the working alternatives instead of inventing endpoints.
+    case nuvioNoPublicAPI
 
     var errorDescription: String? {
         switch self {
-        case .pendingVerification(let provider):
-            return "ربط حساب \(provider.label) لم يُفعَّل بعد — بانتظار التحقق من طريقة تسجيل الدخول الرسمية."
+        case .needsCredentials(let provider):
+            return "أدخل بريد وكلمة مرور حساب \(provider.label) ثم اضغط ربط الحساب."
+        case .invalidCredentials:
+            return "البريد أو كلمة المرور غير صحيحة. تأكد منها وحاول مرة ثانية."
+        case .notConnected(let provider):
+            return "حساب \(provider.label) غير مرتبط بعد."
+        case .server(let message):
+            return "رد الخادم بخطأ: \(message)"
+        case .network(let message):
+            return "تعذر الاتصال بالخادم. تأكد من الإنترنت وحاول مرة ثانية. (\(message))"
+        case .nuvioNoPublicAPI:
+            return "Nuvio ما يوفر واجهة حسابات عامة موثقة نقدر نربطها بأمان، فما اخترعنا طريقة دخول غير رسمية. البديل اللي يشتغل الآن: أضف إضافاتك برابط manifest من قسم الإضافات، أو اربط حساب Stremio — نفس مجموعة الإضافات تتزامن منه مباشرة."
         }
     }
 }
 
-/// Abstraction over a provider account that can supply the user's add-ons
-/// and library. Implementations must only use officially documented flows.
+/// A provider account that can supply the user's add-on collection.
+/// Only officially documented / verified flows are implemented.
 protocol AccountService {
     var provider: AccountProvider { get }
     var state: AccountConnectionState { get }
-    /// Begin sign-in. Throws `AccountError.pendingVerification` until the
-    /// provider's flow is verified and implemented.
-    func connect() async throws
     func disconnect()
-    /// Add-ons attached to the account, once connected.
-    func fetchAccountAddons() async throws -> [InstalledAddon]
+    /// Manifest URLs of the account's add-on collection.
+    func fetchAddonManifestURLs() async throws -> [String]
 }
 
-/// Stremio account — STUB. The add-on protocol is public (see AddonClient),
-/// but account login/add-on sync is not documented in a stable public spec
-/// we could verify while scaffolding, so no endpoints are invented here.
-/// Working path today: import add-on manifest URLs manually.
+// MARK: Stremio (official account API, api.strem.io)
+
+/// Stremio account via the official API:
+/// POST /api/login {email, password} -> result.authKey + user
+/// POST /api/addonCollectionGet {authKey, update:true}
+///      -> result.addons[].transportUrl
+/// POST /api/logout {authKey}
+/// The password is used for the login call only and never stored;
+/// the authKey lives in the Keychain only.
 struct StremioAccountService: AccountService {
     let provider: AccountProvider = .stremio
+    private static let baseURL = "https://api.strem.io"
 
     var state: AccountConnectionState {
-        KeychainStore.load(KeychainStore.Keys.accountToken(.stremio)) == nil
-            ? .pendingVerification
-            : .connected(accountLabel: "Stremio")
+        guard KeychainStore.load(KeychainStore.Keys.stremioAuthKey) != nil
+        else { return .disconnected }
+        let label = KeychainStore.load(KeychainStore.Keys.stremioAccountLabel)
+            ?? "Stremio"
+        return .connected(accountLabel: label)
     }
 
-    func connect() async throws {
-        throw AccountError.pendingVerification(.stremio)
+    /// Log in and store only the authKey (+ email label) in Keychain.
+    /// Returns the account label on success.
+    @discardableResult
+    func login(email: String, password: String) async throws -> String {
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEmail.isEmpty, !password.isEmpty else {
+            throw AccountError.needsCredentials(.stremio)
+        }
+        let json = try await Self.post(
+            path: "/api/login",
+            body: ["email": trimmedEmail, "password": password])
+        guard let result = json["result"] as? [String: Any],
+              let authKey = result["authKey"] as? String, !authKey.isEmpty
+        else {
+            throw AccountError.invalidCredentials
+        }
+        var label = trimmedEmail
+        if let user = result["user"] as? [String: Any],
+           let userEmail = user["email"] as? String, !userEmail.isEmpty {
+            label = userEmail
+        }
+        KeychainStore.save(authKey, for: KeychainStore.Keys.stremioAuthKey)
+        KeychainStore.save(label, for: KeychainStore.Keys.stremioAccountLabel)
+        return label
+    }
+
+    func fetchAddonManifestURLs() async throws -> [String] {
+        guard let authKey = KeychainStore.load(
+            KeychainStore.Keys.stremioAuthKey) else {
+            throw AccountError.notConnected(.stremio)
+        }
+        let json = try await Self.post(
+            path: "/api/addonCollectionGet",
+            body: ["authKey": authKey, "update": true])
+        guard let result = json["result"] as? [String: Any],
+              let addons = result["addons"] as? [[String: Any]] else {
+            throw AccountError.server("استجابة مجموعة الإضافات غير مفهومة")
+        }
+        var urls: [String] = []
+        for addon in addons {
+            if let url = addon["transportUrl"] as? String,
+               !url.isEmpty, !urls.contains(url) {
+                urls.append(url)
+            }
+        }
+        return urls
+    }
+
+    /// Best-effort server logout, then always clear the Keychain.
+    func logout() async {
+        if let authKey = KeychainStore.load(KeychainStore.Keys.stremioAuthKey) {
+            _ = try? await Self.post(
+                path: "/api/logout", body: ["authKey": authKey])
+        }
+        disconnect()
     }
 
     func disconnect() {
-        KeychainStore.delete(KeychainStore.Keys.accountToken(.stremio))
+        KeychainStore.delete(KeychainStore.Keys.stremioAuthKey)
+        KeychainStore.delete(KeychainStore.Keys.stremioAccountLabel)
     }
 
-    func fetchAccountAddons() async throws -> [InstalledAddon] {
-        throw AccountError.pendingVerification(.stremio)
+    private static func post(path: String,
+                             body: [String: Any]) async throws -> [String: Any] {
+        guard let url = URL(string: baseURL + path) else {
+            throw AccountError.server("رابط الخادم غير صالح")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        request.timeoutInterval = 30
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            throw AccountError.network(error.localizedDescription)
+        }
+        let json = (try? JSONSerialization.jsonObject(with: data))
+            as? [String: Any] ?? [:]
+        if let error = json["error"] as? [String: Any] {
+            let message = (error["message"] as? String) ?? "خطأ غير معروف"
+            if path == "/api/login" {
+                throw AccountError.invalidCredentials
+            }
+            throw AccountError.server(message)
+        }
+        if let http = response as? HTTPURLResponse,
+           !(200...299).contains(http.statusCode) {
+            if path == "/api/login" {
+                throw AccountError.invalidCredentials
+            }
+            throw AccountError.server("HTTP \(http.statusCode)")
+        }
+        return json
     }
 }
 
-/// Nuvio account — STUB, same rationale as Stremio above.
+// MARK: Nuvio (no verifiable public account API)
+
+/// Nuvio exposes no verifiable public account API, so Wamda does not
+/// invent endpoints or ask for Nuvio credentials. The connect button
+/// opens a clear explanation plus the working alternatives
+/// (manifest-link import, or Stremio account sync of the same
+/// collection). See AccountError.nuvioNoPublicAPI.
 struct NuvioAccountService: AccountService {
     let provider: AccountProvider = .nuvio
 
-    var state: AccountConnectionState {
-        KeychainStore.load(KeychainStore.Keys.accountToken(.nuvio)) == nil
-            ? .pendingVerification
-            : .connected(accountLabel: "Nuvio")
-    }
-
-    func connect() async throws {
-        throw AccountError.pendingVerification(.nuvio)
-    }
+    var state: AccountConnectionState { .disconnected }
 
     func disconnect() {
         KeychainStore.delete(KeychainStore.Keys.accountToken(.nuvio))
     }
 
-    func fetchAccountAddons() async throws -> [InstalledAddon] {
-        throw AccountError.pendingVerification(.nuvio)
+    func fetchAddonManifestURLs() async throws -> [String] {
+        throw AccountError.nuvioNoPublicAPI
     }
 }
 
