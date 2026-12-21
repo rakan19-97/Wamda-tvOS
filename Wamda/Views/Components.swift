@@ -217,6 +217,15 @@ struct PosterRow: View {
                                   weight: .bold,
                                   design: store.settings.fontChoice.design))
                     .foregroundColor(store.palette.primaryText)
+                if !items.isEmpty {
+                    Text("\(items.count)")
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundColor(store.palette.secondaryText)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 4)
+                        .background(store.palette.surface)
+                        .cornerRadius(12)
+                }
             }
             .padding(.horizontal, 60)
 

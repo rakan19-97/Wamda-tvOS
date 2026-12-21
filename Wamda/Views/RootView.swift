@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum AppSection: String, CaseIterable, Identifiable {
-    case home, discover, myList, library, calendar, stats, search, settings
+    case home, discover, myList, library, search, calendar, stats, settings
     var id: String { rawValue }
 
     var symbol: String {
@@ -248,11 +248,26 @@ struct RootView: View {
                 navButton(item, showTitle: true)
             }
             Spacer()
+            // Origin-style quick route to add-on management.
+            Button {
+                store.requestedSettingsSection = "addons"
+                section = .settings
+            } label: {
+                NavButtonLabel(
+                    symbol: "puzzlepiece.extension.fill",
+                    title: store.tr("الإضافات", "Add-ons"),
+                    isSelected: false,
+                    accent: store.palette.accent,
+                    textColor: store.palette.primaryText,
+                    fontSize: 28 * store.settings.textSize.scale,
+                    design: store.settings.fontChoice.design)
+            }
+            .buttonStyle(.plain)
             profileChip
         }
         .padding(.horizontal, 36)
         .padding(.vertical, 48)
-        .frame(width: 350)
+        .frame(width: 330)
         .background(.ultraThinMaterial.opacity(0.55))
         .overlay(alignment: .trailing) {
             Rectangle()

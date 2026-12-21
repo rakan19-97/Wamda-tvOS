@@ -1461,8 +1461,10 @@ struct SettingsView: View {
 
 /// Settings sections for the two-pane layout.
 enum SettingsSection: String, CaseIterable, Identifiable {
-    case profiles, appearance, layout, home, detail, playback,
-         extras, sync, accounts, addons, importExport, about
+    // Origin-like order: profiles, sync, accounts, add-ons first,
+    // then appearance/layout/home/detail/playback customization.
+    case profiles, sync, accounts, addons, appearance, layout,
+         home, detail, playback, extras, importExport, about
     var id: String { rawValue }
 
     var symbol: String {

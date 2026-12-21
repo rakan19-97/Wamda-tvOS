@@ -840,23 +840,37 @@ struct DetailView: View {
                         "ما في روابط تطابق الفلترة الحالية.",
                         "No streams match the current filters."))
                         .foregroundColor(store.palette.secondaryText)
-                } else if sortOrder == .addonOrder {
+                } else {
+                    // Origin-style: streams grouped under their add-on,
+                    // ranked inside each group by the chosen sort.
                     ForEach(streamGroups.indices, id: \.self) { groupIndex in
                         let group = streamGroups[groupIndex]
+                        let groupStreams = displayedStreams.filter {
+                            $0.addonName == group.addon.manifest.name
+                        }
+                        if !groupStreams.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
-                            Text(group.addon.manifest.name)
-                                .font(.system(size: 28, weight: .semibold))
-                                .foregroundColor(store.palette.secondaryText)
-                            ForEach(displayedStreams.filter {
-                                $0.addonName == group.addon.manifest.name
-                            }) { ranked in
+                            HStack(spacing: 14) {
+                                Image(systemName:
+                                    "puzzlepiece.extension.fill")
+                                    .foregroundColor(
+                                        store.palette.accent)
+                                Text(group.addon.manifest.name)
+                                    .font(.system(size: 30,
+                                                  weight: .bold))
+                                    .foregroundColor(
+                                        store.palette.primaryText)
+                                Text("\(groupStreams.count)")
+                                    .font(.system(size: 24,
+                                                  weight: .semibold))
+                                    .foregroundColor(
+                                        store.palette.secondaryText)
+                            }
+                            ForEach(groupStreams) { ranked in
                                 streamRow(ranked)
                             }
                         }
-                    }
-                } else {
-                    ForEach(displayedStreams) { ranked in
-                        streamRow(ranked)
+                        }
                     }
                 }
             }
@@ -1066,11 +1080,6 @@ struct DetailView: View {
                             .font(.system(size: 22))
                             .foregroundColor(store.palette.secondaryText)
                             .lineLimit(2)
-                    }
-                    if sortOrder != .addonOrder {
-                        Text(ranked.addonName)
-                            .font(.system(size: 21))
-                            .foregroundColor(store.palette.secondaryText)
                     }
                     if !ranked.info.badges.isEmpty {
                         badgeRow(ranked.info.badges)

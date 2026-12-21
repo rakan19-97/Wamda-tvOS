@@ -11,6 +11,8 @@ struct HomeView: View {
     @State private var recommendations: [MetaPreview] = []
     // Poster-focus trailer preview (hero area)
     @State private var previewItem: MetaPreview?
+    /// Origin-style hero follows the focused poster.
+    @State private var focusedItem: MetaPreview?
     @State private var previewTrailer: AddonStream?
     @State private var previewTask: Task<Void, Never>?
     @State private var showTonight = false
@@ -25,7 +27,7 @@ struct HomeView: View {
             && !existing.contains(builtIn.id) {
             rows.append(builtIn)
         }
-        return rows.filter { row in
+        let filtered = rows.filter { row in
             switch row.kind {
             case .smartTopRated:
                 return store.settings.showSmartTopRatedRow
@@ -36,6 +38,11 @@ struct HomeView: View {
             default:
                 return true
             }
+        }
+        // Continue Watching stays prominent, like Origin's board.
+        return filtered.sorted {
+            ($0.kind == .continueWatching ? 0 : 1)
+                < ($1.kind == .continueWatching ? 0 : 1)
         }
     }
 
@@ -56,7 +63,7 @@ struct HomeView: View {
                         if let previewItem, previewTrailer != nil {
                             heroBanner(previewItem)
                         } else if store.settings.showHeroBanner,
-                                  let hero = heroItem {
+                                  let hero = focusedItem ?? heroItem {
                             heroBanner(hero)
                         }
                         HStack(spacing: 24) {
@@ -146,6 +153,29 @@ struct HomeView: View {
                         .font(.system(size: 64, weight: .bold,
                                       design: store.settings.fontChoice.design))
                         .foregroundColor(.white)
+                        .lineLimit(2)
+                    HStack(spacing: 14) {
+                        Text(meta.type == "series"
+                             ? store.tr("مسلسل", "Series")
+                             : store.tr("فيلم", "Movie"))
+                        if let year = meta.displayYear {
+                            Text("• " + year)
+                        }
+                        if let runtime = meta.runtime {
+                            Text("• " + runtime)
+                        }
+                        if let genres = meta.genres, !genres.isEmpty {
+                            Text("• " + genres.prefix(3)
+                                .joined(separator: "، "))
+                        }
+                        if let rating = meta.imdbRating {
+                            Label(String(format: "%.1f", rating.value),
+                                  systemImage: "star.fill")
+                                .foregroundColor(store.palette.accent)
+                        }
+                    }
+                    .font(.system(size: 27, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.92))
                     if let description = meta.description {
                         Text(description)
                             .lineLimit(2)
@@ -267,6 +297,11 @@ struct HomeView: View {
     /// simply don't preview). No history/Trakt pollution.
     private func handlePosterFocus(_ item: MetaPreview?) {
         previewTask?.cancel()
+        if let item {
+            withAnimation(.easeInOut(duration: 0.25)) {
+                focusedItem = item
+            }
+        }
         guard store.settings.posterFocusPreviewEnabled,
               let item else {
             stopPreview()
