@@ -50,6 +50,18 @@ jobs:
             --out /tmp/topshelf-wide.png
           sips -c 720 2320 /tmp/topshelf-wide.png \
             --out "$BRAND/Top Shelf Image Wide.imageset/image.png"
+                      sips -s format png -z 480 800 /tmp/icon-wide.jpg \
+              --out "$BRAND/App Icon.imagestack/Layer 1.imagestacklayer/layer@2x.png"
+            cp "$BRAND/App Icon.imagestack/Layer 1.imagestacklayer/layer@2x.png" \
+              "$BRAND/App Icon.imagestack/Layer 2.imagestacklayer/layer@2x.png"
+            sips -s format png --resampleWidth 3840 /tmp/icon-wide.jpg \
+              --out /tmp/topshelf@2x.png
+            sips -c 1440 3840 /tmp/topshelf@2x.png \
+              --out "$BRAND/Top Shelf Image.imageset/image@2x.png"
+            sips -s format png --resampleWidth 4640 /tmp/icon-wide.jpg \
+              --out /tmp/topshelf-wide@2x.png
+            sips -c 1440 4640 /tmp/topshelf-wide@2x.png \
+              --out "$BRAND/Top Shelf Image Wide.imageset/image@2x.png"
           sips -g pixelWidth -g pixelHeight /tmp/icon-square.jpg
           find "$BRAND" -name '*.png' -exec ls -lh {} \;
 
