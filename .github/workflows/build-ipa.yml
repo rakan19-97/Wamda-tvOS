@@ -1,4 +1,6 @@
 name: Build unsigned IPA
+    permissions:
+      contents: write
 
 on:
   workflow_dispatch:
@@ -109,3 +111,21 @@ jobs:
           name: Wamda-unsigned
           path: Wamda-unsigned.ipa
           if-no-files-found: error
+                - name: Publish backup release (direct IPA link)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="$(grep -m1 'MARKETING_VERSION' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
+          BUILD="$(grep -m1 'CURRENT_PROJECT_VERSION' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
+          TAG="wamda-${VERSION}-${BUILD}-${GITHUB_SHA::7}"
+          FILE="Wamda-${VERSION}-${BUILD}.ipa"
+          cp Wamda-unsigned.ipa "$FILE"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$FILE" --clobber
+          else
+            gh release create "$TAG" "$FILE" \
+              --title "Wamda ${VERSION} (${BUILD})" \
+              --notes "Unsigned IPA backup, version ${VERSION} build ${BUILD}, commit ${GITHUB_SHA}." \
+              --prerelease --target "$GITHUB_SHA"
+          fi
+          echo "Direct link: https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${FILE}"
