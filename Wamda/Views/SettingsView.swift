@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// tvOS proportions for Settings (one geometry everywhere):
@@ -42,8 +43,10 @@ struct SettingsView: View {
     @State private var customAccentHex = ""
     @State private var traktClientIDInput = ""
     @State private var traktClientSecretInput = ""
-    @ObservedObject private var trakt =
-        MainActor.assumeIsolated { TraktService.shared }
+    /// Bumped (deferred) when Trakt publishes, so Sync/Extras
+    /// rows re-read `store.trakt` without this view owning or
+    /// observing the service from its initializer.
+    @State private var traktTick = 0
     @State private var tmdbTokenInput = ""
     @State private var statusMessage: String?
     @State private var stremioEmailInput = ""
@@ -82,6 +85,48 @@ struct SettingsView: View {
     @FocusState private var contentFocus: String?
     /// Two-step import guard: first press arms, second confirms.
     @State private var importArmed = false
+
+    /// Trakt engine, owned by AppStore (which created the shared
+    /// instance on the main actor at launch). Read lazily here --
+    /// never in this view's initializer, where reaching for the
+    /// @MainActor singleton needed a trapping assumeIsolated.
+    /// `traktTick` is read so a deferred bump (see onReceive in
+    /// settingsScroll) re-renders the rows that show Trakt state.
+    @MainActor
+    private var trakt: TraktService {
+        _ = traktTick
+        return store.trakt
+    }
+
+    // MARK: Main-actor binding guards
+    //
+    // Binding get/set closures are nonisolated. SwiftUI calls
+    // them on the main thread in practice, but a bare
+    // MainActor.assumeIsolated TRAPS (crashes the app) if one is
+    // ever invoked off the main actor. These guards never trap:
+    // on-main runs inline, off-main hops to the main queue
+    // (sync for reads, which must return a value; async for
+    // writes, which must not block or deadlock the caller).
+    private static func onMain<T>(
+        _ body: @MainActor () -> T) -> T {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated(body)
+        }
+        return DispatchQueue.main.sync {
+            MainActor.assumeIsolated(body)
+        }
+    }
+
+    private static func onMainWrite(
+        _ body: @escaping @MainActor () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated(body)
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated(body)
+            }
+        }
+    }
 
     var body: some View {
         if store.activeProfile.isKidsProfile
@@ -163,6 +208,14 @@ struct SettingsView: View {
                        rawValue: requested) {
                     selectedSection = target
                     store.requestedSettingsSection = nil
+                    // Single focus owner on entry: the sidebar
+                    // claims focus, the content pane explicitly
+                    // does not, and RootView does not re-aim the
+                    // nav chrome at Settings/Add-ons (see its
+                    // requestedAppSection handler). Three owners
+                    // claiming in the same update is the focus
+                    // contention that exited the app on entry.
+                    contentFocus = nil
                     sideFocus = target
                 } else if !didInitialSection {
                     if store.addons.isEmpty {
@@ -171,6 +224,7 @@ struct SettingsView: View {
                         // content. Otherwise Profiles.
                         selectedSection = .addons
                     }
+                    contentFocus = nil
                     sideFocus = selectedSection
                 }
                 // Later appearances (screensaver dismissed,
@@ -190,8 +244,20 @@ struct SettingsView: View {
                 else { return }
                 selectedSection = target
                 store.requestedSettingsSection = nil
+                // Same single-owner rule when Add-ons is pressed
+                // while Settings is already on screen.
+                contentFocus = nil
                 sideFocus = target
             }
+        }
+        // Trakt state (connected / syncing / user code / errors)
+        // lives on store.trakt, not on an object this view
+        // observes from init. Republish as a deferred tick:
+        // objectWillChange fires BEFORE the change and during
+        // whatever update caused it, so bump one runloop later
+        // and let the rows re-read the settled values.
+        .onReceive(store.trakt.objectWillChange) { _ in
+            DispatchQueue.main.async { traktTick += 1 }
         }
         // Remember the focused row of the current section for
         // restoration. IDs are section-prefixed, so a stale ID
@@ -223,12 +289,20 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(SettingsSection.allCases) { section in
                         Button {
-                            selectedSection = section
-                            // Select moves focus into the content:
-                            // the remembered row, else the first
-                            // control. The arrows then scroll the
-                            // content from the first press.
-                            enterContent(section)
+                            // Deferred: switching the section
+                            // rebuilds the whole content pane and
+                            // moving focus in the same press/focus
+                            // update that is still handling this
+                            // button is the entry-crash pattern.
+                            // One runloop later it is a plain
+                            // update: section first, then the
+                            // single focus transfer into content
+                            // (remembered row, else first control;
+                            // arrows scroll from the first press).
+                            DispatchQueue.main.async {
+                                selectedSection = section
+                                enterContent(section)
+                            }
                         } label: {
                             SettingsSectionLabel(
                                 symbol: section.symbol,
@@ -243,7 +317,7 @@ struct SettingsView: View {
                                     SettingsMetrics.labelSize,
                                     weight: .bold))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
                         .focused($sideFocus, equals: section)
                     }
                     if let statusMessage {
@@ -355,7 +429,14 @@ struct SettingsView: View {
 
     @MainActor
     private func enterContent(_ section: SettingsSection) {
-        if let target = entryFocusID(section) {
+        guard let target = entryFocusID(section) else { return }
+        // Deferred one runloop: callers run inside button-press
+        // or section-switch updates, and assigning focus while
+        // the focus engine is mid-update fights the sidebar's
+        // own focus state. The guard drops the transfer if the
+        // user already moved to another section meanwhile.
+        DispatchQueue.main.async {
+            guard selectedSection == section else { return }
             contentFocus = target
         }
     }
@@ -397,13 +478,13 @@ struct SettingsView: View {
 
     @MainActor
     private func bind<T>(_ keyPath: WritableKeyPath<CustomizationSettings, T>) -> Binding<T> {
-        // Binding get/set are nonisolated closures, but SwiftUI only
-        // ever calls them on the main thread; assumeIsolated keeps
-        // this valid under Swift 6 concurrency checking.
+        // Nonisolated Binding closures over @MainActor store
+        // state: guarded hops (onMain/onMainWrite), never a bare
+        // assumeIsolated that would trap off the main actor.
         Binding(
-            get: { MainActor.assumeIsolated { store.settings[keyPath: keyPath] } },
+            get: { Self.onMain { store.settings[keyPath: keyPath] } },
             set: { newValue in
-                MainActor.assumeIsolated {
+                Self.onMainWrite {
                     store.settings[keyPath: keyPath] = newValue
                 }
             }
@@ -416,9 +497,9 @@ struct SettingsView: View {
     @MainActor
     private var trailerPreviewDelayBinding: Binding<TrailerPreviewDelay> {
         Binding(
-            get: { MainActor.assumeIsolated { store.settings.trailerPreviewDelay } },
+            get: { Self.onMain { store.settings.trailerPreviewDelay } },
             set: { delay in
-                MainActor.assumeIsolated {
+                Self.onMainWrite {
                     store.settings.trailerPreviewDelay = delay
                     store.settings.trailerAutoplayOnFocus = delay != .off
                     store.settings.posterFocusPreviewEnabled = delay != .off
@@ -835,8 +916,8 @@ struct SettingsView: View {
                 Toggle("", isOn: bind(\.showClock)).labelsHidden()
             }
             row("شاشة الافتتاحية", "Launch Splash",
-                description: ("حروف Wamda تظهر متتالية مع لمعة زجاجية عند تشغيل التطبيق، وأي ضغطة ريموت تتخطاها.",
-                              "Wamda letters appear sequentially with a glass shimmer on launch; any remote press skips it.")) {
+                description: ("حروف Wamda تظهر متتالية بهدوء عند تشغيل التطبيق، وأي ضغطة ريموت تتخطاها.",
+                              "Wamda letters fade in sequentially on launch; any remote press skips it.")) {
                 Toggle("", isOn: bind(\.splashEnabled)).labelsHidden()
             }
             if store.settings.splashEnabled {
@@ -1014,14 +1095,14 @@ struct SettingsView: View {
                                  equals: "home.homeRow.\(rowConfig.id).down")
                     Toggle(store.tr("إخفاء", "Hide"), isOn: Binding(
                         get: {
-                            MainActor.assumeIsolated {
+                            Self.onMain {
                                 store.settings.homeRows.indices.contains(index)
                                     ? store.settings.homeRows[index].isHidden
                                     : false
                             }
                         },
                         set: { newValue in
-                            MainActor.assumeIsolated {
+                            Self.onMainWrite {
                                 guard store.settings.homeRows.indices
                                     .contains(index) else { return }
                                 store.settings.homeRows[index].isHidden
@@ -1551,7 +1632,7 @@ struct SettingsView: View {
                         Toggle(store.tr("مفعّلة", "Enabled"), isOn: Binding(
                             get: { addon.isEnabled },
                             set: { newValue in
-                                MainActor.assumeIsolated {
+                                Self.onMainWrite {
                                     store.setAddonEnabled(
                                         manifestURL: addon.manifestURL,
                                         enabled: newValue)
@@ -2103,8 +2184,12 @@ struct SettingsView: View {
                 if !trakt.isConnected {
                     Button(store.tr("فتح قسم المزامنة",
                                     "Open Sync Section")) {
-                        selectedSection = .sync
-                        enterContent(.sync)
+                        // Deferred section switch + focus
+                        // transfer, same as the sidebar Select.
+                        DispatchQueue.main.async {
+                            selectedSection = .sync
+                            enterContent(.sync)
+                        }
                     }
                 }
                 HStack(spacing: 24) {
@@ -2124,12 +2209,12 @@ struct SettingsView: View {
                 "New Episode Notifications") {
                 Toggle("", isOn: Binding(
                     get: {
-                        MainActor.assumeIsolated {
+                        Self.onMain {
                             store.settings.episodeNotificationsEnabled
                         }
                     },
                     set: { enabled in
-                        MainActor.assumeIsolated {
+                        Self.onMainWrite {
                             store.settings
                                 .episodeNotificationsEnabled = enabled
                         }
@@ -2197,12 +2282,12 @@ struct SettingsView: View {
             row("ملف أطفال", "Kids Profile") {
                 Toggle("", isOn: Binding(
                     get: {
-                        MainActor.assumeIsolated {
+                        Self.onMain {
                             store.activeProfile.isKidsProfile
                         }
                     },
                     set: { newValue in
-                        MainActor.assumeIsolated {
+                        Self.onMainWrite {
                             store.setKidsProfile(
                                 profileID: store.activeProfileID,
                                 isKids: newValue)
@@ -2231,10 +2316,10 @@ struct SettingsView: View {
         _ keyPath: WritableKeyPath<CustomizationSettings, Bool>)
         -> Binding<Bool> {
         Binding(
-            get: { MainActor.assumeIsolated {
+            get: { Self.onMain {
                 store.settings[keyPath: keyPath] } },
             set: { newValue in
-                MainActor.assumeIsolated {
+                Self.onMainWrite {
                     store.settings[keyPath: keyPath] = newValue
                     RatingsService.clearCache()
                     ratingStatusTick += 1
@@ -3884,6 +3969,7 @@ private struct SettingsChipButtonStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
+                .focusEffectDisabled()
                 .font(store.settings.fontChoice.font(
                     size: SettingsMetrics.valueSize
                         * min(max(store.settings.textScale, 0.65), 1.5),

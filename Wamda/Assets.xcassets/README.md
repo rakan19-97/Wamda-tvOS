@@ -5,15 +5,34 @@ warm orange light and a dark play triangle, cropped from concept
 tile #5 of the original concepts sheet (Rakan's choice; the refined
 marble version was discarded).
 
-The repo is pushed as text only, so the icon masters live as base64
-text in `Assets/icon-square.jpg.b64` (1024×1024) and
-`Assets/icon-wide.jpg.b64` (1280×768). CI decodes them and uses
-`sips` to generate the PNGs inside `AppIcon.brandassets`:
-400×240 (@1x + 800×480 @2x) and 1280×768 imagestacks (the scene
-cannot be cleanly separated into back/front layers), plus
-1920×720 / 3840×1440 and 2320×720 / 4640×1440 Top Shelf images.
-The brandassets top-level Contents.json MUST declare the 2x
-entries (size in points, scale 2x) and CI MUST generate the
-@2x PNGs -- a 4K Apple TV loads the 2x icon variant, and
-without it the home screen shows a white placeholder. `ASSETCATALOG_COMPILER_APPICON_NAME =
-AppIcon` is set in the project. The generated PNGs are not committed.
+The repo is pushed as text only, so the icon master lives as base64
+text in `Assets/icon-wide.jpg.b64` (1280×768; `icon-square.jpg.b64`
+1024×1024 is kept as a spare master). The PNGs inside
+`AppIcon.brandassets` are **generated on every build** by the
+"Generate App Icon" build phase (`Scripts/generate-icon.sh`, first
+phase of the Wamda target, before actool) and are not committed.
+The icon therefore does not depend on any CI workflow step.
+
+Catalog layout is the standard Xcode tvOS template — do not
+"simplify" it back:
+
+- `AppIcon.brandassets/Contents.json`: exactly 4 entries
+  (App Icon - Large 1280x768, App Icon 400x240, Top Shelf Image Wide
+  2320x720, Top Shelf Image 1920x720), **no `scale` keys at this
+  level** and no duplicate entries per scale.
+- Each `.imagestacklayer/Contents.json` contains only `info`; the
+  images live in `Layer N.imagestacklayer/Content.imageset/`:
+  home-screen layers declare `layer.png` 400×240 (@1x) and
+  `layer@2x.png` 800×480 (@2x — a 4K Apple TV loads the @2x icon;
+  without it the home screen shows a white placeholder), Large
+  layers declare a single `layer.png` 1280×768 (no scale).
+- Top Shelf imagesets declare `tv` + `tv-marketing` at @1x/@2x:
+  1920×720 / 3840×1440 and 2320×720 / 4640×1440.
+- The two layers of each stack duplicate the same opaque image (the
+  scene cannot be cleanly separated into back/front layers).
+- `ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon` (the .brandassets
+  name) is set in the project; Info.plist `CFBundleIconName` is
+  `App Icon` (the imagestack name) plus `TVTopShelfImage` keys.
+- CI additionally runs `assetutil --info` on the built Assets.car
+  and fails the build if any required rendition (incl. 800×480) is
+  missing.

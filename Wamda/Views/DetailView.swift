@@ -616,7 +616,7 @@ struct DetailView: View {
                                 .padding(10)
                             }
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
                     }
                 }
                 // Headroom inside the row so the focused cast
@@ -689,7 +689,7 @@ struct DetailView: View {
                         symbol: "play.fill", palette: store.palette,
                         isPrimary: true, isActive: false)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
                 .focused($focusedAction, equals: .play)
                 .accessibilityLabel(store.settings.playerPreference
                     == .externalInfuse
@@ -722,7 +722,7 @@ struct DetailView: View {
                         palette: store.palette,
                         isPrimary: false, isActive: false)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
                 .focused($focusedAction, equals: .source)
                 .accessibilityLabel(store.tr("المصدر", "Source"))
 
@@ -745,7 +745,7 @@ struct DetailView: View {
                         isPrimary: false,
                         isActive: store.isInMyList(metaID: preview.id))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
                 .focused($focusedAction, equals: .myList)
                 .accessibilityLabel(
                     store.isInMyList(metaID: preview.id)
@@ -768,7 +768,7 @@ struct DetailView: View {
                         isActive: store.isWatched(
                             videoID: activeVideoID))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
                 .focused($focusedAction, equals: .watched)
                 .accessibilityLabel(
                     store.isWatched(videoID: activeVideoID)
@@ -788,7 +788,7 @@ struct DetailView: View {
                         isPrimary: false,
                         isActive: verdict == .like)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
                 .focused($focusedAction, equals: .like)
                 .accessibilityLabel(store.tr("أعجبني", "Like"))
 
@@ -802,7 +802,7 @@ struct DetailView: View {
                         isPrimary: false,
                         isActive: verdict == .dislike)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
                 .focused($focusedAction, equals: .dislike)
                 .accessibilityLabel(store.tr("ما أعجبني", "Dislike"))
 
@@ -920,7 +920,7 @@ struct DetailView: View {
                 symbol: "video.fill", palette: store.palette,
                 isPrimary: false, isActive: hasTrailer)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
         .focused($focusedAction, equals: .trailer)
         .accessibilityLabel(store.tr("الإعلان", "Trailer"))
         .onChange(of: focusedAction) { _, focused in
@@ -1025,7 +1025,7 @@ struct DetailView: View {
                                 isSelected: season == activeSeason,
                                 palette: store.palette)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
                     }
                 }
                 // Focus-scale headroom inside the row (see the
@@ -1211,7 +1211,7 @@ struct DetailView: View {
                 .padding(8)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
         .contextMenu {
             Button {
                 // Manual source choice for this episode: select
@@ -1359,7 +1359,7 @@ struct DetailView: View {
                                 .padding(6)
                                 }
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
                         }
                     }
                     .padding(.horizontal, 24)
@@ -1462,7 +1462,7 @@ struct DetailView: View {
                             symbol: "tablecells",
                             palette: store.palette)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
                     subtitleFilePicker
                     Button {
                         runSpeedTest()
@@ -1476,7 +1476,7 @@ struct DetailView: View {
                             symbol: "speedometer",
                             palette: store.palette)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
                 }
                 .focusSection()
                 if let speedTestText {
@@ -1569,7 +1569,7 @@ struct DetailView: View {
                             symbol: "captions.bubble.fill",
                             palette: store.palette)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
     }
 
     private var chosenSubtitleLabel: String {
@@ -1643,7 +1643,7 @@ struct DetailView: View {
                 .cornerRadius(20)
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
             .focused($focusedStreamID, equals: "smart-play")
         }
     }
@@ -1759,7 +1759,7 @@ struct DetailView: View {
             SeasonChipLabel(title: title, isSelected: selected,
                             palette: store.palette)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -1955,7 +1955,7 @@ struct DetailView: View {
             .frostedGlass(cornerRadius: 16)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
         .focused($focusedStreamID, equals: ranked.id)
         // Debrid rows stay focusable even without a provider so a
         // tap explains how to enable it instead of dead-ending.
@@ -1986,7 +1986,7 @@ struct DetailView: View {
             .frostedGlass(cornerRadius: 16)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
         .disabled(!stream.isPlayable && !stream.isDebridResolvable)
         }
     }

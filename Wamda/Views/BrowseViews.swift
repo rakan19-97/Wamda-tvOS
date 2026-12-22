@@ -697,7 +697,7 @@ struct SearchView: View {
                         symbol: "mic.fill",
                         palette: store.palette)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
                 // Never disabled: a disabled button is unfocusable
                 // on tvOS and breaks the focus path.
                 Button {
@@ -713,7 +713,7 @@ struct SearchView: View {
                         symbol: "magnifyingglass",
                         palette: store.palette)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
             }
             .padding(.horizontal, WamdaMetrics.sideMargin)
             .padding(.top, WamdaMetrics.verticalMargin)
@@ -1162,7 +1162,7 @@ struct ServerComparisonView: View {
                         ], isHeader: false)
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
                     .focused($focusedStreamID, equals: ranked.id)
                 }
             }

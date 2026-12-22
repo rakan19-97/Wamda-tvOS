@@ -11,6 +11,20 @@ struct WamdaApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
+                // App-wide focus treatment (2026-12-22): no
+                // system focus effect anywhere, and every
+                // Button/NavigationLink without a closer style
+                // uses the scale-only style. Both are
+                // environment values, so they propagate to the
+                // whole subtree (incl. sheets/covers); explicit
+                // styles closer to a button still win. This is
+                // what actually kills the tvOS white focus
+                // pill: .plain/default styles draw it
+                // themselves, focusEffectDisabled alone does
+                // not stop a style's own focused drawing.
+                .focusEffectDisabled()
+                .buttonStyle(WamdaScaleFocusButtonStyle(
+                    scale: 1.06))
                 .environmentObject(store)
                 .onOpenURL { url in
                     // wamda://success / wamda://error returns from Infuse.

@@ -995,6 +995,23 @@ struct HomeView: View {
             }
             .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.06))
             .focused($focus, equals: .onboarding)
+            // Empty-Home focus link, explicit both ways: up
+            // (or towards the sidebar) hands focus to the
+            // chrome's current item; down from the top pill
+            // lands back here via the Home focus claim. The
+            // card's only focusable is this button, so no
+            // direction can trap.
+            .onMoveCommand { direction in
+                let isRTL = store.settings.language
+                    .layoutDirection == .rightToLeft
+                let towardsSidebar =
+                    store.settings.navigationStyle == .sidebar
+                    && direction == (isRTL ? .right : .left)
+                if direction == .up || towardsSidebar {
+                    NotificationCenter.default.post(
+                        name: .wamdaFocusChrome, object: nil)
+                }
+            }
             Text("https://…/manifest.json")
                 .font(.system(size: 24, design: .monospaced))
                 .foregroundColor(store.palette.secondaryText)
@@ -1013,6 +1030,11 @@ struct HomeView: View {
                 radius: 40, y: 16)
         .padding(.horizontal, 90)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .focusSection()
+        // Empty Home's default focus is the welcome button,
+        // so launch/splash/section-return never parks focus
+        // nowhere (the old focus trap).
+        .defaultFocus($focus, .onboarding)
     }
 
     private func onboardingStep(_ number: Int,

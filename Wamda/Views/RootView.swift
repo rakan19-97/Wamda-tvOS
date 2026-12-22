@@ -62,7 +62,8 @@ struct WamdaScaleFocusButtonStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .scaleEffect(configuration.isPressed
+                .focusEffectDisabled()
+                .scaleEffect(configuration.isPressed && scale > 1
                              ? 0.98 : (isFocused ? scale : 1))
                 .animation(.easeOut(duration: 0.18),
                            value: isFocused)
@@ -177,30 +178,44 @@ struct RootView: View {
             }
             .onChange(of: store.requestedAppSection) { _, requested in
                 guard let requested else { return }
-                // Always clear, even for unknown values, so a
-                // stale request can never wedge future jumps.
-                // Removed sections (discover/library) land Home.
-                store.requestedAppSection = nil
-                let target: AppSection
-                switch requested {
-                case "discover", "library": target = .home
-                default:
-                    guard let parsed =
-                        AppSection(rawValue: requested)
+                // Deferred one runloop: clearing the @Published
+                // request, switching the section and assigning
+                // focus synchronously inside onChange publishes
+                // during the view/focus update that the press
+                // started (the Settings/Add-ons entry crash).
+                // The guard drops requests superseded meanwhile.
+                DispatchQueue.main.async {
+                    guard store.requestedAppSection == requested
                     else { return }
-                    target = parsed
-                }
-                section = target
-                // Programmatic jumps (onboarding -> add-ons,
-                // empty-state -> settings) remove the pressed
-                // button; move focus to the matching chrome
-                // item so it is never dropped. Every chrome
-                // style carries an add-ons item.
-                if target == .settings,
-                   store.requestedSettingsSection == "addons" {
-                    chromeFocus = "addons"
-                } else {
-                    chromeFocus = target.rawValue
+                    // Always clear, even for unknown values, so a
+                    // stale request can never wedge future jumps.
+                    // Removed sections (discover/library) land
+                    // Home.
+                    store.requestedAppSection = nil
+                    let target: AppSection
+                    switch requested {
+                    case "discover", "library": target = .home
+                    default:
+                        guard let parsed =
+                            AppSection(rawValue: requested)
+                        else { return }
+                        target = parsed
+                    }
+                    section = target
+                    // Single focus owner on Settings/Add-ons
+                    // entry: SettingsView's sidebar claims focus
+                    // (deferred, in its onAppear). The chrome
+                    // must NOT also claim it here -- re-aiming
+                    // chromeFocus at the settings/addons pill in
+                    // the same update fought that claim. Focus
+                    // stays wherever the press left it until the
+                    // sidebar takes it one runloop later.
+                    // Other programmatic jumps remove the pressed
+                    // button, so land focus on the matching
+                    // chrome item instead of dropping it.
+                    if target != .settings {
+                        chromeFocus = target.rawValue
+                    }
                 }
             }
             .onChange(of: store.pendingDetail) { _, pending in
@@ -459,7 +474,10 @@ struct RootView: View {
         // Sidebar on the same physical side as the clock: inset
         // past it so the capsule never sits on the profile chip.
         guard store.settings.navigationStyle == .sidebar else {
-            return 90
+            // Top bar sits at the 60 margin (widened pill);
+            // minimal bar keeps the 90 margin.
+            return store.settings.navigationStyle == .topBar
+                ? 60 : 90
         }
         let isRTL = store.settings.language.layoutDirection
             == .rightToLeft
@@ -658,30 +676,35 @@ struct RootView: View {
             brand
                 .shadow(color: .black.opacity(0.45),
                         radius: 10, y: 3)
-            Spacer(minLength: 16)
+            Spacer(minLength: 8)
             topPill
-            Spacer(minLength: 16)
+            Spacer(minLength: 8)
             // Reserve the clock capsule's corner.
             Color.clear.frame(
                 width: store.settings.showClock ? 150 : 0,
                 height: 1)
         }
-        .frame(height: 76)
-        .padding(.horizontal, 90)
+        .frame(minHeight: 76)
+        .padding(.horizontal, 60)
         .padding(.top, 60)
         .environment(\.layoutDirection, .leftToRight)
         .focusSection()
     }
 
     private var topPill: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 2) {
             ForEach(AppSection.allCases) { item in
                 pillButton(item)
             }
             addonsPillButton
         }
-        .padding(.horizontal, 8)
-        .frame(height: 76)
+        .padding(.horizontal, 10)
+        .frame(minHeight: 76)
+        // The pill takes its full intrinsic width before the
+        // spacers/wordmark/clock reserve give way, and is
+        // never squeezed: labels stay complete words.
+        .fixedSize(horizontal: true, vertical: false)
+        .layoutPriority(1)
         // Same glass as ClockCapsuleView (Components.swift):
         // ultraThinMaterial, white 0.55->0.18 stroke, soft
         // shadow — pill and clock read as one material.
@@ -735,8 +758,18 @@ struct RootView: View {
                 fontSize: pillFontSize,
                 design: store.settings.fontChoice)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
         .focused($chromeFocus, equals: item.rawValue)
+        // On Home the pill<->content link is explicit, not
+        // geometry: down hands focus to Home (banner, else
+        // welcome/first poster), left/right walk the pill.
+        // Other sections keep native focus-section geometry
+        // into their content (handler detached).
+        .onMoveCommand(perform: section == .home
+            ? { direction in
+                handlePillMove(direction, from: item.rawValue)
+              }
+            : nil)
         // Focused item scales above its neighbours (the label
         // owns the scale); keep it on top while it overlaps.
         .zIndex(chromeFocus == item.rawValue ? 1 : 0)
@@ -762,17 +795,56 @@ struct RootView: View {
                 fontSize: pillFontSize,
                 design: store.settings.fontChoice)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
         .focused($chromeFocus, equals: "addons")
+        .onMoveCommand(perform: section == .home
+            ? { direction in
+                handlePillMove(direction, from: "addons")
+              }
+            : nil)
         .zIndex(chromeFocus == "addons" ? 1 : 0)
     }
 
-    /// Pill labels are 28pt, text scale capped at 1.1 so all
-    /// seven complete words always fit the 76-tall bar in
+    /// Pill labels are 27pt, text scale capped at 1.05 so all
+    /// seven complete words always fit the widened bar in
     /// either language; the rest of the UI uses the full
     /// percent. Labels are fixed-size (never truncated).
     private var pillFontSize: CGFloat {
-        28 * min(max(store.settings.textScale, 0.9), 1.1)
+        27 * min(max(store.settings.textScale, 0.9), 1.05)
+    }
+
+    /// Explicit remote moves inside the top pill while Home
+    /// is the current section. Down leaves the chrome for
+    /// Home content via the same claim the splash uses
+    /// (banner, else welcome card / first poster / retry —
+    /// whichever exists, including once it loads).
+    /// Left/right move to the neighbouring pill item in
+    /// visual order (mirrored in RTL, where الرئيسية sits at
+    /// the pill's physical right); ends clamp, no wrap.
+    /// Up has nowhere to go and is swallowed.
+    private func handlePillMove(
+        _ direction: MoveCommandDirection, from id: String) {
+        let order = AppSection.allCases.map(\.rawValue)
+            + ["addons"]
+        guard let index = order.firstIndex(of: id) else {
+            return
+        }
+        let isRTL = store.settings.language.layoutDirection
+            == .rightToLeft
+        switch direction {
+        case .down:
+            NotificationCenter.default.post(
+                name: .wamdaFocusHomeBanner, object: nil)
+        case .left, .right:
+            // In RTL the next item is physically leftwards.
+            let forward = (direction == .left) == isRTL
+            let next = index + (forward ? 1 : -1)
+            if order.indices.contains(next) {
+                chromeFocus = order[next]
+            }
+        default:
+            break
+        }
     }
 
     private var minimalBar: some View {
@@ -817,7 +889,7 @@ struct RootView: View {
                 fontChoice: store.settings.fontChoice,
                 textScale: store.settings.textScale)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
         .focused($chromeFocus, equals: "profile")
     }
 
@@ -836,7 +908,7 @@ struct RootView: View {
                                        0.9), 1.3),
                 design: store.settings.fontChoice)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
         .focused($chromeFocus, equals: "addons")
     }
 
@@ -855,7 +927,7 @@ struct RootView: View {
                 design: store.settings.fontChoice,
                 compact: compact)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
         .focused($chromeFocus, equals: item.rawValue)
         // قائمتي only: report its frame as the fly-animation
         // target, and pulse (scale only, no ring) when a flown
@@ -902,16 +974,17 @@ struct NavPillLabel: View {
                 // truncation — the pill's spacers give way
                 // long before a label could be squeezed.
                 .fixedSize()
+                .layoutPriority(1)
         }
         .foregroundColor(.white)
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .background(
             Capsule(style: .continuous)
                 .fill(isSelected
                       ? Color.white.opacity(0.16)
                       : Color.clear))
-        .scaleEffect(isFocused ? 1.09 : 1.0)
+        .scaleEffect(isFocused ? 1.06 : 1.0)
         .animation(.easeOut(duration: 0.18), value: isFocused)
     }
 }

@@ -408,7 +408,7 @@ struct PlayerView: View {
                     Color.clear.frame(maxWidth: .infinity,
                                       maxHeight: .infinity)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
                 .focused($hiddenAnchorFocused)
                 .opacity(0.01)
             }

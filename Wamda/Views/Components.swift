@@ -240,6 +240,7 @@ struct WamdaFocusButtonStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
+                .focusEffectDisabled()
                 .overlay(
                     RoundedRectangle(
                         cornerRadius: max(cornerRadius - ringInset, 0),
@@ -1204,6 +1205,9 @@ struct ScreensaverPostersView: View {
             }
             // Invisible full-screen focus target: any press exits.
             Button("") { onExit() }
+                .buttonStyle(WamdaScaleFocusButtonStyle(
+                    scale: 1.0))
+                .focusEffectDisabled()
                 .opacity(0.01)
                 .focused($focused)
         }
