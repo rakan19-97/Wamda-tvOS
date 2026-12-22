@@ -125,6 +125,21 @@ struct MetaPreview: Codable, Identifiable, Hashable {
         return id.hasPrefix("tt") ? id : nil
     }
 
+    /// Best-effort anime detection from catalog metadata, used to
+    /// keep hero banners to live-action series/movies only.
+    var isAnimeLike: Bool {
+        let t = type.lowercased()
+        if t == "anime" { return true }
+        let loweredID = id.lowercased()
+        if loweredID.hasPrefix("kitsu:") || loweredID.hasPrefix("mal:")
+            || loweredID.hasPrefix("anilist:") { return true }
+        let markers = ["animation", "anime", "أنمي", "انمي", "رسوم متحركة"]
+        return (genres ?? []).contains { genre in
+            let g = genre.lowercased()
+            return markers.contains { g.contains($0) }
+        }
+    }
+
     var displayYear: String? {
         if let year { return String(year.value) }
         return releaseInfo

@@ -120,7 +120,8 @@ struct HomeView: View {
                 guard let items = rowItems[row.id],
                       depth < items.count else { continue }
                 let item = items[depth]
-                guard seen.insert(item.id).inserted else { continue }
+                guard !item.isAnimeLike,
+                      seen.insert(item.id).inserted else { continue }
                 if item.background != nil {
                     withBackdrop.append(item)
                 } else {
@@ -130,13 +131,13 @@ struct HomeView: View {
             if withBackdrop.count >= 10 { break }
         }
         for item in recommendations
-        where seen.insert(item.id).inserted {
+        where !item.isAnimeLike && seen.insert(item.id).inserted {
             rest.append(item)
         }
         let picked = Array((withBackdrop + rest).prefix(10))
         if !picked.isEmpty { return picked }
         for row in visibleRows {
-            if let first = rowItems[row.id]?.first { return [first] }
+            if let first = rowItems[row.id]?.first(where: { !$0.isAnimeLike }) { return [first] }
         }
         return []
     }

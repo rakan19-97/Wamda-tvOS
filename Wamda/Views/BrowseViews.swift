@@ -221,7 +221,7 @@ struct DiscoverView: View {
         var rest: [MetaPreview] = []
         for section in sections {
             for item in section.items
-            where seen.insert(item.id).inserted {
+            where !item.isAnimeLike && seen.insert(item.id).inserted {
                 if item.type == "series", item.background != nil {
                     series.append(item)
                 } else if item.background != nil {
