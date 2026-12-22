@@ -75,6 +75,65 @@ enum WamdaMetrics {
     }
 }
 
+// MARK: - Frosted glass (one transparent material app-wide)
+//
+// The top-bar pill recipe, shared by every card / popup / option
+// surface so they all read as the same transparent frosted glass
+// instead of opaque black/surface fills: ultraThinMaterial at
+// 0.72, a white gradient edge (0.45 -> 0.14), soft drop shadow.
+// `tint` layers a translucent colour wash (selected option);
+// `strokeColor` replaces the gradient edge (selected ring).
+struct FrostedGlassBackground: View {
+    var cornerRadius: CGFloat = 24
+    var opacity: Double = 0.72
+    var tint: Color? = nil
+    var strokeColor: Color? = nil
+    var strokeWidth: CGFloat = 1.5
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: cornerRadius,
+                         style: .continuous)
+            .fill(.ultraThinMaterial.opacity(opacity))
+            .overlay {
+                if let tint {
+                    RoundedRectangle(cornerRadius: cornerRadius,
+                                     style: .continuous)
+                        .fill(tint)
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius,
+                                 style: .continuous)
+                    .stroke(strokeStyle, lineWidth: strokeWidth))
+            .shadow(color: .black.opacity(0.35), radius: 18, y: 6)
+    }
+
+    private var strokeStyle: AnyShapeStyle {
+        if let strokeColor {
+            return AnyShapeStyle(strokeColor)
+        }
+        return AnyShapeStyle(LinearGradient(
+            colors: [Color.white.opacity(0.45),
+                     Color.white.opacity(0.14)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing))
+    }
+}
+
+extension View {
+    /// Transparent frosted-glass card background (top-bar style).
+    func frostedGlass(cornerRadius: CGFloat = 24,
+                      opacity: Double = 0.72,
+                      tint: Color? = nil,
+                      strokeColor: Color? = nil,
+                      strokeWidth: CGFloat = 1.5) -> some View {
+        background(FrostedGlassBackground(
+            cornerRadius: cornerRadius, opacity: opacity,
+            tint: tint, strokeColor: strokeColor,
+            strokeWidth: strokeWidth))
+    }
+}
+
 /// Width of the overlay sidebar when it floats over a full-bleed
 /// banner section (Home/Discover): banner artwork ignores it,
 /// row titles / poster rows / hero text inset by it so nothing
@@ -754,8 +813,7 @@ struct PosterRow: View {
                         .fixedSize()
                         .padding(.horizontal, 18)
                         .frame(minHeight: WamdaMetrics.chipMinHeight)
-                        .background(store.palette.surface)
-                        .cornerRadius(16)
+                        .frostedGlass(cornerRadius: 16)
                 }
                 Spacer(minLength: 0)
             }

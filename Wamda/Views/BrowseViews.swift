@@ -1112,8 +1112,7 @@ struct ServerComparisonView: View {
                             .padding(.horizontal, 32)
                             .frame(minHeight:
                                 WamdaMetrics.chipMinHeight)
-                            .background(store.palette.surface)
-                            .cornerRadius(14)
+                            .frostedGlass(cornerRadius: 14)
                     }
                     .buttonStyle(WamdaFocusButtonStyle(
                         cornerRadius: 14, scale: 1.06))
@@ -1363,8 +1362,7 @@ struct TonightView: View {
                         .padding(36)
                         .frame(maxWidth: .infinity,
                                alignment: .leading)
-                        .background(store.palette.surface)
-                        .cornerRadius(24)
+                        .frostedGlass(cornerRadius: 24)
                     }
                     .buttonStyle(WamdaFocusButtonStyle(
                         cornerRadius: 24, scale: 1.02))

@@ -1952,8 +1952,7 @@ struct DetailView: View {
                 }
             }
             .padding(22)
-            .background(store.palette.surface)
-            .cornerRadius(16)
+            .frostedGlass(cornerRadius: 16)
             }
         }
         .buttonStyle(.plain)
@@ -1984,8 +1983,7 @@ struct DetailView: View {
             .foregroundColor(store.palette.accent)
             .frame(width: 200)
             .padding(.vertical, 22)
-            .background(store.palette.surface)
-            .cornerRadius(16)
+            .frostedGlass(cornerRadius: 16)
             }
         }
         .buttonStyle(.plain)

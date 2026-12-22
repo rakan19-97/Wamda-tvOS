@@ -1,18 +1,30 @@
 import SwiftUI
 
-/// Home screen: full-screen rotating hero + configurable rows.
-/// Row order/visibility/custom rows come from settings; catalog rows
-/// are fetched from the user's installed add-ons. Continue Watching
-/// is always the first row.
+/// Home screen: full-screen banner + configurable poster rows.
 ///
-/// Bug 33 (adding to My List left Home showing only that movie):
-/// catalog rows only existed if `ensureCatalogRows` ran at import
-/// time, so add-ons arriving via account sync (or old settings) had
-/// no catalog rows at all — Home was just Continue/My List/smart
-/// rows. `visibleRows` now synthesizes any missing catalog rows from
-/// the enabled add-ons, local rows (My List etc.) refresh instantly
-/// when the list changes, and a failed catalog fetch keeps the
-/// previously loaded items instead of blanking the row.
+/// Layout (2026-12-22): the banner artwork fills the whole
+/// first screen (1920x1080) and extends BEHIND the first
+/// poster row — the row overlaps it in the bottom quarter
+/// (posters start ~y=824), the banner is never cut by the
+/// row starting below it. Scrolling down moves banner and
+/// rows together like one page.
+///
+/// Remote model — one focus state for the whole screen, no
+/// focus traps:
+///   * Launch/splash lands on the banner (default focus).
+///   * Banner: left/right switches title (mirrored in RTL),
+///     Select opens it, up goes to the nav pill, down goes
+///     to the first poster of the first row. All four moves
+///     are handled explicitly because the banner intercepts
+///     move commands for title switching.
+///   * Poster rows use the native tvOS focus engine
+///     (left/right within a row, up/down between rows, up
+///     from the first row back to the banner, up again to
+///     the nav). Nothing intercepts their moves.
+///   * Returning from a detail page restores focus (and
+///     therefore scroll position) to the exact poster/banner
+///     that was opened; rows never claim focus on appear.
+/// Focus only scales — no white/orange outline anywhere.
 struct HomeView: View {
     /// Launch-only initial-focus claim, owned by RootView so
     /// returning to Home from another section does not yank
@@ -27,12 +39,11 @@ struct HomeView: View {
     @State private var loadError: String?
     @State private var recommendations: [MetaPreview] = []
     @State private var recommendationsLoaded = false
-    // Poster-focus trailer preview (hero area)
+    // Banner trailer preview (resting on the banner only;
+    // poster focus no longer re-pins the banner — that made
+    // the banner change under the rows and confused
+    // left/right title switching).
     @State private var previewItem: MetaPreview?
-    /// Origin-style hero follows the focused poster.
-    @State private var focusedItem: MetaPreview?
-    /// Last focused poster (survives detail navigation).
-    @State private var lastPosterID: String?
     @State private var previewTrailer: AddonStream?
     @State private var previewTask: Task<Void, Never>?
     @State private var showTonight = false
@@ -47,13 +58,57 @@ struct HomeView: View {
     @State private var fallbackCatalogRows: [HomeRowConfig] = []
     @State private var reloadToken = 0
     @State private var lastCatalogAttempt = Date.distantPast
-    /// Focus on the hero banner pauses rotation so the title
-    /// never changes under the user's cursor (left/right moves
-    /// it manually instead), and resting there starts the muted
-    /// trailer preview (same delay as poster focus).
-    @FocusState private var heroFocused: Bool
-    /// Tonight button focus (pauses rotation, no preview).
-    @FocusState private var tonightFocused: Bool
+    /// The single Home focus state. `nil` means focus is in
+    /// the chrome (nav pill) or another screen.
+    @FocusState private var focus: HomeFocus?
+    /// Last non-nil Home focus, for detail-return restore.
+    @State private var lastHomeFocus: HomeFocus?
+    /// Set when Home disappears under a pushed page; the next
+    /// appear restores `lastHomeFocus` exactly once. Section
+    /// switches destroy HomeView, so they never restore —
+    /// focus stays in the chrome the user is navigating.
+    @State private var awaitingReturn = false
+    /// Splash finished before a banner/rows had loaded: claim
+    /// focus as soon as a target exists.
+    @State private var pendingForcedFocus = false
+    /// Cached banner candidates: the strict filter scans every
+    /// catalog item, so it runs when catalogs/recommendations/
+    /// language change — never per focus move or body pass.
+    @State private var cachedHeroCandidates: [MetaPreview] = []
+
+    /// Every focusable stop on Home.
+    enum HomeFocus: Hashable {
+        case banner
+        case tonight
+        case onboarding
+        case retry
+        case poster(rowID: String, itemID: String)
+    }
+
+    /// One rendered poster row (non-empty rows only).
+    private struct DisplayRow: Identifiable {
+        let id: String
+        let title: String
+        let items: [MetaPreview]
+    }
+
+    private var displayRows: [DisplayRow] {
+        var rows = visibleRows.compactMap { row -> DisplayRow? in
+            let items = store.kidsFiltered(rowItems[row.id] ?? [])
+            guard !items.isEmpty else { return nil }
+            return DisplayRow(id: row.id, title: rowTitle(row),
+                              items: items)
+        }
+        let recs = store.kidsFiltered(recommendations)
+        if !recs.isEmpty {
+            rows.append(DisplayRow(
+                id: "row.trakt.recommendations",
+                title: store.tr("مقترح لك من Trakt",
+                                "Recommended by Trakt"),
+                items: recs))
+        }
+        return rows
+    }
 
     private var visibleRows: [HomeRowConfig] {
         var rows = store.settings.homeRows.filter { !$0.isHidden }
@@ -105,13 +160,29 @@ struct HomeView: View {
         }
     }
 
-    /// 5-10 hero candidates, round-robin across the loaded
-    /// catalog rows (backdrop preferred) so rotation is not just
-    /// the first row's first ten titles.
+    /// Banner candidates: round-robin across the loaded
+    /// catalog rows (+ Trakt recommendations), STRICTLY
+    /// filtered — a banner title must be a real movie/series
+    /// with a real backdrop (not the poster reused) and a
+    /// real synopsis. Utility/junk catalog entries from
+    /// add-ons («Delete all files», clear-cache, configure…)
+    /// never reach the banner. Synopsis in the UI language
+    /// is preferred: Arabic descriptions first in Arabic UI
+    /// (English first otherwise), stable within each group.
     private var heroCandidates: [MetaPreview] {
+        cachedHeroCandidates
+    }
+
+    private func refreshHeroCandidates() {
+        let fresh = computeHeroCandidates()
+        if fresh.map(\.id) != cachedHeroCandidates.map(\.id) {
+            cachedHeroCandidates = fresh
+        }
+    }
+
+    private func computeHeroCandidates() -> [MetaPreview] {
         var seen = Set<String>()
-        var withBackdrop: [MetaPreview] = []
-        var rest: [MetaPreview] = []
+        var picked: [MetaPreview] = []
         let catalogRows = visibleRows.filter { $0.kind == .catalog }
         let maxDepth = catalogRows
             .map { rowItems[$0.id]?.count ?? 0 }.max() ?? 0
@@ -120,39 +191,88 @@ struct HomeView: View {
                 guard let items = rowItems[row.id],
                       depth < items.count else { continue }
                 let item = items[depth]
-                guard !item.isAnimeLike,
-                      seen.insert(item.id).inserted else { continue }
-                if item.background != nil {
-                    withBackdrop.append(item)
-                } else {
-                    rest.append(item)
-                }
+                guard Self.isBannerWorthy(item),
+                      seen.insert(item.id).inserted
+                else { continue }
+                picked.append(item)
+                if picked.count >= 16 { break }
             }
-            if withBackdrop.count >= 10 { break }
+            if picked.count >= 16 { break }
         }
         for item in recommendations
-        where !item.isAnimeLike && seen.insert(item.id).inserted {
-            rest.append(item)
+        where Self.isBannerWorthy(item)
+            && seen.insert(item.id).inserted {
+            picked.append(item)
         }
-        let picked = Array((withBackdrop + rest).prefix(10))
-        if !picked.isEmpty { return picked }
-        for row in visibleRows {
-            if let first = rowItems[row.id]?.first(where: { !$0.isAnimeLike }) { return [first] }
+        let wantsArabic =
+            store.settings.language == .arabic
+        let ordered = picked.enumerated().sorted { a, b in
+            let aPreferred = Self.hasArabic(a.element.description)
+                == wantsArabic
+            let bPreferred = Self.hasArabic(b.element.description)
+                == wantsArabic
+            if aPreferred != bPreferred { return aPreferred }
+            return a.offset < b.offset
+        }.map(\.element)
+        return Array(store.kidsFiltered(ordered).prefix(8))
+    }
+
+    /// Real title, real backdrop, real synopsis — and not a
+    /// utility entry an add-on injected into its catalog.
+    private static func isBannerWorthy(_ item: MetaPreview) -> Bool {
+        let type = item.type.lowercased()
+        guard type == "movie" || type == "series" else {
+            return false
         }
-        return []
+        guard !item.isAnimeLike else { return false }
+        // Real backdrop: present, web URL, and not simply the
+        // poster art reused as a background.
+        guard let background = item.background?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              background.hasPrefix("http"),
+              background != item.poster
+        else { return false }
+        // Real synopsis, not a stub or the title repeated.
+        guard let description = item.description?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              description.count >= 30,
+              description.lowercased() != item.name.lowercased()
+        else { return false }
+        // Utility/junk entries («Delete all files» and kin):
+        // matched against name + id, English and Arabic.
+        let haystack = (item.name + " " + item.id).lowercased()
+        let utilityMarkers = [
+            "delete", "remove all", "clear cache", "clear all",
+            "all files", "configure", "configuration",
+            "settings", "login", "log in", "sign in", "logout",
+            "install", "uninstall", "refresh", "reset",
+            "حذف", "مسح", "إعدادات", "اعدادات", "تسجيل الدخول",
+            "تحديث الإضافة", "كل الملفات",
+        ]
+        return !utilityMarkers.contains { haystack.contains($0) }
+    }
+
+    private static func hasArabic(_ text: String?) -> Bool {
+        guard let text else { return false }
+        return text.unicodeScalars.contains {
+            $0.value >= 0x0600 && $0.value <= 0x06FF
+        }
     }
 
     private var displayedHero: MetaPreview? {
-        if let previewItem, previewTrailer != nil { return previewItem }
-        if let focusedItem { return focusedItem }
+        guard store.settings.showHeroBanner else { return nil }
         let candidates = heroCandidates
         guard !candidates.isEmpty else { return nil }
         return candidates[heroIndex % candidates.count]
     }
 
+    /// Rotation runs only while focus is OUTSIDE Home content
+    /// (nav pill / just launched): the banner never changes
+    /// under the cursor, and resting on it previews its
+    /// trailer instead. Manual left/right always works.
     private var rotationPaused: Bool {
-        focusedItem != nil || heroFocused || tonightFocused
-            || previewTrailer != nil || heroCandidates.count < 2
+        focus != nil || previewTrailer != nil
+            || heroCandidates.count < 2
             || !store.settings.showHeroBanner
     }
 
@@ -190,13 +310,41 @@ struct HomeView: View {
                     .padding(.bottom, 60)
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 48) {
-                        if store.settings.showHeroBanner,
-                           let hero = displayedHero {
+                    LazyVStack(alignment: .leading, spacing: 36) {
+                        if let hero = displayedHero {
                             heroBanner(hero)
                         }
-                        tonightButton
-                        if let loadError {
+                        if displayRows.isEmpty {
+                            // No rows yet (loading) or none at
+                            // all: Tonight stays reachable at
+                            // the top instead of vanishing.
+                            tonightButton
+                        }
+                        ForEach(Array(displayRows.enumerated()),
+                                id: \.element.id) { index, row in
+                            HomePosterRow(
+                                rowID: row.id,
+                                title: row.title,
+                                items: row.items,
+                                focus: $focus)
+                            // First row overlaps the banner's
+                            // bottom quarter: banner is 1080
+                            // tall, row top lands at y=740 and
+                            // its posters at ~y=824, over the
+                            // artwork (which runs behind them
+                            // to the bottom edge, uncut).
+                            .padding(.top, index == 0
+                                     && displayedHero != nil
+                                     ? -376 : 0)
+                            if index == 0 {
+                                // Below the first row, never
+                                // between banner and posters:
+                                // banner-down goes straight to
+                                // the first poster.
+                                tonightButton
+                            }
+                        }
+                        if let loadError, displayRows.isEmpty {
                             Text(loadError)
                                 .font(WamdaTypography.font(
                                     store.settings, size: 27))
@@ -206,148 +354,42 @@ struct HomeView: View {
                                          90 + leadingChromeInset)
                                 .padding(.trailing, 90)
                         }
-                        ForEach(visibleRows) { row in
-                            let items = store.kidsFiltered(
-                                rowItems[row.id] ?? [])
-                            // Empty rows (smart, catalog, My List…)
-                            // hide instead of showing empty boxes;
-                            // catalog rows appear as they load.
-                            if !items.isEmpty {
-                                PosterRow(
-                                    title: rowTitle(row),
-                                    items: items,
-                                    onFocusItem: handlePosterFocus,
-                                    restoreFocusID: lastPosterID)
-                            }
-                        }
-                        if !recommendations.isEmpty {
-                            PosterRow(
-                                title: store.tr(
-                                    "مقترح لك من Trakt",
-                                    "Recommended by Trakt"),
-                                items: store.kidsFiltered(
-                                    recommendations),
-                                onFocusItem: handlePosterFocus,
-                                restoreFocusID: lastPosterID)
-                        }
                         if isLoadingCatalogs && rowItems.isEmpty {
                             ProgressView()
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 60)
                         } else if catalogsLoadedOnce
-                            && rowItems.values.allSatisfy({ $0.isEmpty })
+                            && displayRows.isEmpty
                             && recommendations.isEmpty {
-                            // Add-ons exist but no catalog content
-                            // arrived (item 18): say so AND offer
-                            // a focusable retry that rebuilds the
-                            // rows from the enabled add-ons, plus
-                            // a jump to add-on management.
-                            VStack(alignment: .leading, spacing: 28) {
-                                Text(store.tr(
-                                    "ما وصل محتوى من إضافاتك بعد. تأكد أن الإضافة مفعّلة، أو جرّب تحديثها من قسم الإضافات.",
-                                    "No content arrived from your add-ons yet. Check the add-on is enabled, or refresh it in the Add-ons section."))
-                                    .font(WamdaTypography.font(
-                                        store.settings, size: 28))
-                                    .foregroundColor(
-                                        store.palette.secondaryText)
-                                    .lineLimit(4)
-                                    .fixedSize(horizontal: false,
-                                               vertical: true)
-                                HStack(spacing: 24) {
-                                    Button {
-                                        reloadToken += 1
-                                    } label: {
-                                        Label(store.tr(
-                                            "إعادة المحاولة", "Retry"),
-                                            systemImage:
-                                                "arrow.clockwise")
-                                            .font(WamdaTypography.font(
-                                                store.settings,
-                                                size: 28,
-                                                weight: .bold))
-                                            .foregroundColor(
-                                                store.palette
-                                                    .primaryText)
-                                            .lineLimit(1)
-                                            .padding(.horizontal, 34)
-                                            .padding(.vertical, 16)
-                                            .background(
-                                                store.palette.surface)
-                                            .cornerRadius(16)
-                                    }
-                                    .buttonStyle(WamdaFocusButtonStyle(
-                                        cornerRadius: 16, scale: 1.06))
-                                    Button {
-                                        store.requestedSettingsSection
-                                            = "addons"
-                                        store.requestedAppSection
-                                            = "settings"
-                                    } label: {
-                                        Label(store.tr(
-                                            "قسم الإضافات", "Add-ons"),
-                                            systemImage:
-                                                "puzzlepiece.extension.fill")
-                                            .font(WamdaTypography.font(
-                                                store.settings,
-                                                size: 28,
-                                                weight: .bold))
-                                            .foregroundColor(
-                                                store.palette
-                                                    .primaryText)
-                                            .lineLimit(1)
-                                            .padding(.horizontal, 34)
-                                            .padding(.vertical, 16)
-                                            .background(
-                                                store.palette.surface)
-                                            .cornerRadius(16)
-                                    }
-                                    .buttonStyle(WamdaFocusButtonStyle(
-                                        cornerRadius: 16, scale: 1.06))
-                                    Spacer(minLength: 0)
-                                }
-                            }
-                            .padding(.leading, 90 + leadingChromeInset)
-                            .padding(.trailing, 90)
-                            .focusSection()
+                            emptyCatalogState
                         }
                     }
-                    // No hero (still loading / banner off): keep
-                    // the Tonight pill clear of the top chrome
-                    // (60 margin + 76 bar + 32 gap; beside the
-                    // sidebar only the 60 top margin applies).
-                    .padding(.top, noHeroTopPadding)
+                    // No banner (loading / banner off / no
+                    // worthy candidate): keep Tonight and the
+                    // rows clear of the top chrome (60 margin
+                    // + 76 bar + 32 gap; beside the sidebar
+                    // only the 60 top margin applies).
+                    .padding(.top, displayedHero == nil
+                             ? noHeroTopPadding : 0)
                     .padding(.bottom, 60)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 // Banner artwork runs edge-to-edge under the
                 // chrome; rows/text carry their own insets.
                 .ignoresSafeArea()
-                .focusSection()
             }
         }
         .task(id: catalogLoadSignature) {
             loadLocalRows()
             await loadCatalogRows()
         }
-        .onAppear {
-            // Returning to Home with add-ons installed but no
-            // catalog content (item 18): regenerate the rows
-            // instead of sitting on the empty message forever.
-            // Throttled so detail-page returns don't refetch.
-            if catalogsLoadedOnce, !store.enabledAddons.isEmpty,
-               rowItems.values.allSatisfy({ $0.isEmpty }),
-               Date().timeIntervalSince(lastCatalogAttempt) > 30 {
-                reloadToken += 1
-            }
-        }
         .task(id: localRowsSignature) {
             loadLocalRows()
         }
         .task(id: "\(rotationPaused)|\(heroManualToken)") {
-            // Rotate the hero every ~6 seconds; the task restarts
-            // (paused) whenever focus enters the hero/posters,
-            // and the timer resets after a manual left/right
-            // banner move.
+            // Rotate the hero every ~6 seconds while focus is
+            // outside Home content; the task restarts whenever
+            // focus enters/leaves or a manual move resets it.
             guard !rotationPaused else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 6_000_000_000)
@@ -357,37 +399,6 @@ struct HomeView: View {
                 }
             }
         }
-        .onChange(of: displayedHero?.id) { _, heroID in
-            claimInitialFocusIfNeeded(heroID: heroID)
-        }
-        .onAppear {
-            // Banner off at launch: the Tonight pill is the
-            // sensible landing spot (first row is one move
-            // down); claim it so a later banner enable does
-            // not yank focus out of the chrome.
-            if !initialFocusClaimed,
-               !store.settings.showHeroBanner,
-               !store.enabledAddons.isEmpty {
-                initialFocusClaimed = true
-                tonightFocused = true
-            }
-        }
-        .sheet(isPresented: $showTonight) {
-            TonightView().environmentObject(store)
-        }
-        .onDisappear { stopPreview() }
-        .onChange(of: heroFocused) { _, focused in
-            // Resting on the hero banner previews the displayed
-            // hero's trailer; leaving stops it. (Poster focus is
-            // handled by handlePosterFocus and wins while active.)
-            if focused {
-                if focusedItem == nil, let hero = displayedHero {
-                    schedulePreview(for: hero)
-                }
-            } else if focusedItem == nil {
-                stopPreview()
-            }
-        }
         .task {
             // Refresh Trakt progress (incl. Infuse) when entering Home;
             // throttled inside TraktService.
@@ -395,10 +406,144 @@ struct HomeView: View {
             loadLocalRows()
             await loadRecommendations()
         }
+        .onAppear {
+            // Detail-return restore: land back on the exact
+            // poster/banner that was opened (focus scrolls
+            // the page and the row back to it). Once only —
+            // ordinary appears never move focus.
+            if awaitingReturn {
+                awaitingReturn = false
+                if let target = validatedRestoreTarget() {
+                    focus = target
+                }
+            }
+            // Returning to Home with add-ons installed but no
+            // catalog content (item 18): regenerate the rows
+            // instead of sitting on the empty message forever.
+            // Throttled so detail-page returns don't refetch.
+            if catalogsLoadedOnce, !store.enabledAddons.isEmpty,
+               rowItems.values.allSatisfy({ $0.isEmpty }),
+               Date().timeIntervalSince(lastCatalogAttempt) > 30 {
+                reloadToken += 1
+            }
+            refreshHeroCandidates()
+            claimInitialFocusIfNeeded()
+        }
+        .onChange(of: rowItems) { _, _ in
+            refreshHeroCandidates()
+        }
+        .onChange(of: recommendations) { _, _ in
+            refreshHeroCandidates()
+        }
+        .onChange(of: store.settings.language) { _, _ in
+            refreshHeroCandidates()
+        }
+        .onDisappear {
+            // Pushed page (or section switch, which destroys
+            // this view anyway): remember where focus was.
+            awaitingReturn = lastHomeFocus != nil
+            stopPreview()
+        }
+        .onChange(of: focus) { _, newFocus in
+            if let newFocus {
+                lastHomeFocus = newFocus
+            }
+            if newFocus == .banner {
+                // Resting on the banner previews its trailer.
+                if let hero = displayedHero {
+                    schedulePreview(for: hero)
+                }
+            } else {
+                stopPreview()
+            }
+        }
+        .onChange(of: displayedHero?.id) { _, _ in
+            claimInitialFocusIfNeeded()
+        }
+        .onChange(of: catalogsLoadedOnce) { _, _ in
+            claimInitialFocusIfNeeded()
+        }
+        .onChange(of: displayRows.count) { _, _ in
+            claimInitialFocusIfNeeded()
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .wamdaFocusHomeBanner)) { _ in
+            // Splash finished on Home: banner focus now, or
+            // as soon as a banner/row target loads.
+            pendingForcedFocus = true
+            claimInitialFocusIfNeeded()
+        }
+        .sheet(isPresented: $showTonight) {
+            TonightView().environmentObject(store)
+        }
     }
 
-    /// «وش أشوف الليلة؟» — centered glass pill with a clearly
-    /// visible focus ring + scale (item 8).
+    /// Add-ons exist but no catalog content arrived (item 18):
+    /// say so AND offer a focusable retry that rebuilds the
+    /// rows from the enabled add-ons, plus a jump to add-on
+    /// management. Scale-only focus, like everywhere on Home.
+    private var emptyCatalogState: some View {
+        VStack(alignment: .leading, spacing: 28) {
+            Text(store.tr(
+                "ما وصل محتوى من إضافاتك بعد. تأكد أن الإضافة مفعّلة، أو جرّب تحديثها من قسم الإضافات.",
+                "No content arrived from your add-ons yet. Check the add-on is enabled, or refresh it in the Add-ons section."))
+                .font(WamdaTypography.font(
+                    store.settings, size: 28))
+                .foregroundColor(store.palette.secondaryText)
+                .lineLimit(4)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 24) {
+                Button {
+                    reloadToken += 1
+                } label: {
+                    Label(store.tr("إعادة المحاولة", "Retry"),
+                          systemImage: "arrow.clockwise")
+                        .font(WamdaTypography.font(
+                            store.settings, size: 28,
+                            weight: .bold))
+                        .foregroundColor(
+                            store.palette.primaryText)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 34)
+                        .padding(.vertical, 16)
+                        .background(store.palette.surface)
+                        .cornerRadius(16)
+                }
+                .buttonStyle(WamdaScaleFocusButtonStyle(
+                    scale: 1.06))
+                .focused($focus, equals: .retry)
+                Button {
+                    store.requestedSettingsSection = "addons"
+                    store.requestedAppSection = "settings"
+                } label: {
+                    Label(store.tr("قسم الإضافات", "Add-ons"),
+                          systemImage:
+                            "puzzlepiece.extension.fill")
+                        .font(WamdaTypography.font(
+                            store.settings, size: 28,
+                            weight: .bold))
+                        .foregroundColor(
+                            store.palette.primaryText)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 34)
+                        .padding(.vertical, 16)
+                        .background(store.palette.surface)
+                        .cornerRadius(16)
+                }
+                .buttonStyle(WamdaScaleFocusButtonStyle(
+                    scale: 1.06))
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.leading, 90 + leadingChromeInset)
+        .padding(.trailing, 90)
+    }
+
+    /// «وش أشوف الليلة؟» — centered frosted-glass pill, same
+    /// glass material as the nav pill/clock. Focus scales it;
+    /// no outline.
     private var tonightButton: some View {
         HStack(spacing: 0) {
             Spacer(minLength: 0)
@@ -409,39 +554,53 @@ struct HomeView: View {
                       systemImage: "moon.stars.fill")
                     .font(WamdaTypography.font(
                         store.settings, size: 30, weight: .bold))
-                    .foregroundColor(store.palette.primaryText)
+                    .foregroundColor(.white)
                     .lineLimit(1)
+                    .fixedSize()
                     .padding(.horizontal, 38)
                     .padding(.vertical, 18)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(.ultraThinMaterial.opacity(0.72)))
+                            .fill(.ultraThinMaterial))
                     .overlay(
                         Capsule(style: .continuous)
-                            .stroke(Color.white.opacity(0.28),
-                                    lineWidth: 1.5))
+                            .stroke(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(0.55),
+                                        Color.white.opacity(0.18)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing),
+                                lineWidth: 1.5))
+                    .shadow(color: .black.opacity(0.35),
+                            radius: 14, y: 4)
             }
-            .buttonStyle(WamdaFocusButtonStyle(
-                cornerRadius: 40, scale: 1.07))
-            .focused($tonightFocused)
+            .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.07))
+            .focused($focus, equals: .tonight)
             Spacer(minLength: 0)
         }
         .padding(.leading, leadingChromeInset)
         .padding(.horizontal, 90)
     }
 
-    /// Full-screen hero: backdrop edge-to-edge under the chrome
-    /// (full 1080pt first screen; rows below on scroll), title /
-    /// meta / synopsis overlaid on a bottom gradient. The whole
-    /// banner is ONE focusable link: Select opens the title,
-    /// left/right switches banner title manually (rotation
-    /// pauses while focused and its timer resets on a manual
-    /// move), up hands focus to the chrome, down to «وش أشوف
-    /// الليلة». Long-press toggles قائمتي.
+    /// Full-screen banner. Two layers, deliberately separate:
+    ///   * Artwork layer (non-focusable): backdrop + trailer +
+    ///     gradient filling the whole 1080-tall first screen,
+    ///     extending BEHIND the first poster row that overlaps
+    ///     its bottom quarter. Never cut, never a focus trap.
+    ///   * Link layer: title/meta/synopsis/details in the top
+    ///     720pt, ONE focusable link. Select opens the title,
+    ///     left/right switches banner title, up hands focus
+    ///     to the nav pill, down to the first poster. Its
+    ///     frame stops above the poster row, so native focus
+    ///     geometry (poster-up -> banner, nav-down -> banner)
+    ///     stays unambiguous. Long-press toggles قائمتي.
+    /// Focus scales the info block only — artwork stays put,
+    /// no outline anywhere.
     private func heroBanner(_ meta: MetaPreview) -> some View {
-        NavigationLink(value: meta) {
-            ZStack(alignment: .bottomLeading) {
-                PosterImage(urlString: meta.background ?? meta.poster,
+        ZStack(alignment: .topLeading) {
+            ZStack {
+                PosterImage(urlString: meta.background,
                             title: meta.name, kind: .backdrop,
                             fallbackURLString: meta.poster,
                             qualityOverride: .uhd4k,
@@ -459,190 +618,297 @@ struct HomeView: View {
                         .frame(height: 1080)
                         .transition(.opacity)
                 }
+                // Readability gradient: clear at the top (art
+                // shows under the glass nav), deepening toward
+                // the info block and the overlapping row, but
+                // the artwork itself runs to the bottom edge.
                 LinearGradient(
                     colors: [.clear,
-                             store.palette.background.opacity(0.55),
-                             store.palette.background],
-                    startPoint: .center, endPoint: .bottom)
+                             Color.black.opacity(0.18),
+                             store.palette.background
+                                .opacity(0.72),
+                             store.palette.background
+                                .opacity(0.92)],
+                    startPoint: .top, endPoint: .bottom)
                     .frame(height: 1080)
-                    .allowsHitTesting(false)
-                VStack(alignment: .leading, spacing: 16) {
-                    Text(meta.name)
-                        .font(WamdaTypography.displayFont(
-                            store.settings, size: 76, weight: .bold))
-                        .foregroundColor(.white)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.7)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: 1240, alignment: .leading)
-                    HStack(spacing: 14) {
-                        Text(meta.type == "series"
-                             ? store.tr("مسلسل", "Series")
-                             : store.tr("فيلم", "Movie"))
-                        if let year = meta.displayYear {
-                            Text("• " + year)
-                        }
-                        if let runtime = meta.runtime {
-                            Text("• " + runtime)
-                        }
-                        if let genres = meta.genres, !genres.isEmpty {
-                            Text("• " + genres.prefix(3)
-                                .joined(separator: "، "))
-                                .lineLimit(1)
-                        }
-                    }
-                    .font(WamdaTypography.font(
-                        store.settings, size: 28, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.92))
-                    .lineLimit(1)
-                    if let rating = meta.imdbRating {
-                        RatingsChipsRow(ratings: [TitleRating(
-                            source: .imdb,
-                            display: String(format: "%.1f/10",
-                                            rating.value))])
-                    }
-                    if let description = meta.description,
-                       !description.isEmpty {
-                        Text(description)
-                            .font(WamdaTypography.font(
-                                store.settings, size: 28))
-                            .lineLimit(3)
-                            .foregroundColor(
-                                Color.white.opacity(0.88))
-                            .frame(maxWidth: 1080,
-                                   alignment: .leading)
-                    }
-                    HStack(spacing: 24) {
-                        Label(store.tr("التفاصيل والتشغيل",
-                                       "Details & Play"),
-                              systemImage: "play.fill")
-                            .font(WamdaTypography.font(
-                                store.settings, size: 31,
-                                weight: .bold))
-                            .foregroundColor(.white)
-                            .lineLimit(1)
-                            .padding(.horizontal, 38)
-                            .padding(.vertical, 18)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(.ultraThinMaterial
-                                        .opacity(0.8)))
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .stroke(Color.white.opacity(0.35),
-                                            lineWidth: 1.5))
-                        if store.isInMyList(metaID: meta.id) {
-                            Label(store.tr("في قائمتي", "In My List"),
-                                  systemImage: "bookmark.fill")
-                                .font(WamdaTypography.font(
-                                    store.settings, size: 28,
-                                    weight: .semibold))
-                                .foregroundColor(
-                                    Color.white.opacity(0.9))
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                        // Manual-control hint + position dots.
-                        if heroCandidates.count > 1 {
-                            HStack(spacing: 10) {
-                                Image(systemName:
-                                    "chevron.left.chevron.right")
-                                    .font(.system(size: 23,
-                                                  weight: .semibold))
-                                ForEach(heroCandidates.indices,
-                                        id: \.self) { index in
-                                    Circle()
-                                        .fill(index == currentHeroIndex
-                                              ? Color.white
-                                              : Color.white
-                                                .opacity(0.35))
-                                        .frame(width: 10, height: 10)
-                                }
-                            }
-                            .foregroundColor(
-                                Color.white.opacity(0.85))
-                            .padding(.trailing, 8)
-                        }
-                    }
-                    .padding(.top, 8)
-                }
-                .padding(.leading, 90 + leadingChromeInset)
-                .padding(.trailing, 90)
-                .padding(.bottom, 60)
-                .id(meta.id)
-                .transition(.opacity)
             }
             .frame(maxWidth: .infinity)
+            .frame(height: 1080)
+            .allowsHitTesting(false)
             .animation(.easeInOut(duration: 0.8), value: meta.id)
-        }
-        .buttonStyle(WamdaFocusButtonStyle(cornerRadius: 0,
-                                           scale: 1.0,
-                                           ringInset: 8))
-        .focused($heroFocused)
-        .focusSection()
-        .onMoveCommand { direction in
-            handleHeroMove(direction)
-        }
-        .contextMenu {
-            Button {
-                store.toggleMyList(MediaCollection.Item(
-                    metaID: meta.id, type: meta.type,
-                    name: meta.name, poster: meta.poster,
-                    year: meta.year?.value,
-                    rating: meta.imdbRating?.value))
-                loadLocalRows()
-            } label: {
-                Label(
-                    store.isInMyList(metaID: meta.id)
-                        ? store.tr("إزالة من قائمتي",
-                                   "Remove from My List")
-                        : store.tr("أضف لقائمتي", "Add to My List"),
-                    systemImage: store.isInMyList(metaID: meta.id)
-                        ? "bookmark.slash" : "bookmark")
+
+            NavigationLink(value: meta) {
+                heroInfo(meta)
+                    .frame(maxWidth: .infinity,
+                           maxHeight: .infinity,
+                           alignment: .bottomLeading)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+            .frame(height: 720)
+            .focused($focus, equals: .banner)
+            .onMoveCommand { direction in
+                handleHeroMove(direction)
+            }
+            .contextMenu {
+                Button {
+                    store.toggleMyList(MediaCollection.Item(
+                        metaID: meta.id, type: meta.type,
+                        name: meta.name, poster: meta.poster,
+                        year: meta.year?.value,
+                        rating: meta.imdbRating?.value))
+                    loadLocalRows()
+                } label: {
+                    Label(
+                        store.isInMyList(metaID: meta.id)
+                            ? store.tr("إزالة من قائمتي",
+                                       "Remove from My List")
+                            : store.tr("أضف لقائمتي",
+                                       "Add to My List"),
+                        systemImage: store.isInMyList(metaID: meta.id)
+                            ? "bookmark.slash" : "bookmark")
+                }
+            }
+            .accessibilityLabel(meta.name)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 1080)
+    }
+
+    /// Banner title / meta / synopsis / actions, ending above
+    /// the overlapping first row (link frame is 720 tall, info
+    /// bottom-padded inside it). Scales slightly on focus.
+    private func heroInfo(_ meta: MetaPreview) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(meta.name)
+                .font(WamdaTypography.displayFont(
+                    store.settings, size: 76, weight: .bold))
+                .foregroundColor(.white)
+                .lineLimit(2)
+                .minimumScaleFactor(0.7)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: 1240, alignment: .leading)
+            HStack(spacing: 14) {
+                Text(meta.type == "series"
+                     ? store.tr("مسلسل", "Series")
+                     : store.tr("فيلم", "Movie"))
+                if let year = meta.displayYear {
+                    Text("• " + year)
+                }
+                if let runtime = meta.runtime {
+                    Text("• " + runtime)
+                }
+                if let genres = meta.genres, !genres.isEmpty {
+                    Text("• " + genres.prefix(3)
+                        .joined(separator: "، "))
+                        .lineLimit(1)
+                }
+            }
+            .font(WamdaTypography.font(
+                store.settings, size: 28, weight: .semibold))
+            .foregroundColor(.white.opacity(0.92))
+            .lineLimit(1)
+            if let rating = meta.imdbRating {
+                RatingsChipsRow(ratings: [TitleRating(
+                    source: .imdb,
+                    display: String(format: "%.1f/10",
+                                    rating.value))])
+            }
+            if let description = meta.description?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !description.isEmpty {
+                Text(description)
+                    .font(WamdaTypography.font(
+                        store.settings, size: 28))
+                    .lineLimit(3)
+                    .foregroundColor(Color.white.opacity(0.88))
+                    .frame(maxWidth: 1080, alignment: .leading)
+            }
+            HStack(spacing: 24) {
+                Label(store.tr("التفاصيل والتشغيل",
+                               "Details & Play"),
+                      systemImage: "play.fill")
+                    .font(WamdaTypography.font(
+                        store.settings, size: 31, weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, 38)
+                    .padding(.vertical, 18)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(.ultraThinMaterial))
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .stroke(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(0.55),
+                                        Color.white.opacity(0.18)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing),
+                                lineWidth: 1.5))
+                if store.isInMyList(metaID: meta.id) {
+                    Label(store.tr("في قائمتي", "In My List"),
+                          systemImage: "bookmark.fill")
+                        .font(WamdaTypography.font(
+                            store.settings, size: 28,
+                            weight: .semibold))
+                        .foregroundColor(
+                            Color.white.opacity(0.9))
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                Spacer(minLength: 0)
+                bannerIndicator
+            }
+            .padding(.top, 8)
+        }
+        .padding(.leading, 90 + leadingChromeInset)
+        .padding(.trailing, 90)
+        .padding(.bottom, 36)
+        .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
+        .id(meta.id)
+        .transition(.opacity)
+        .scaleEffect(focus == .banner ? 1.02 : 1.0,
+                     anchor: .bottomLeading)
+        .animation(.easeOut(duration: 0.2), value: focus)
+        .animation(.easeInOut(duration: 0.8), value: meta.id)
+    }
+
+    /// Banner position indicator (choice 2): a small frosted
+    /// glass capsule with tiny dots inside, the active dot
+    /// elongated. Same glass material as the nav pill/clock.
+    @ViewBuilder
+    private var bannerIndicator: some View {
+        let candidates = heroCandidates
+        if candidates.count > 1 {
+            HStack(spacing: 7) {
+                ForEach(candidates.indices, id: \.self) { index in
+                    Capsule(style: .continuous)
+                        .fill(index == currentHeroIndex
+                              ? Color.white
+                              : Color.white.opacity(0.35))
+                        .frame(width: index == currentHeroIndex
+                               ? 24 : 8,
+                               height: 8)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(.ultraThinMaterial))
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.55),
+                                     Color.white.opacity(0.18)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing),
+                        lineWidth: 1.5))
+            .shadow(color: .black.opacity(0.35),
+                    radius: 14, y: 4)
+            .animation(.easeInOut(duration: 0.35),
+                       value: currentHeroIndex)
+            .accessibilityHidden(true)
         }
     }
 
     private var currentHeroIndex: Int {
         let candidates = heroCandidates
         guard !candidates.isEmpty else { return 0 }
-        if let displayed = displayedHero,
-           let index = candidates.firstIndex(
-            where: { $0.id == displayed.id }) {
-            return index
-        }
         return heroIndex % candidates.count
     }
 
-    /// Top inset when no hero is on screen: clear of the
+    /// Top inset when no banner is on screen: clear of the
     /// 76-tall top/minimal bar at the 60 top margin (+32 gap),
     /// or just the 60 margin beside the sidebar.
     private var noHeroTopPadding: CGFloat {
-        if store.settings.showHeroBanner, displayedHero != nil {
-            return 0
+        store.settings.navigationStyle == .sidebar ? 60 : 168
+    }
+
+    /// Default focus: launch (or splash finish) lands on the
+    /// banner; with no banner, on the first poster; with no
+    /// content, on Tonight/retry/onboarding. Claimed once
+    /// per launch (RootView's flag) or once per splash, and
+    /// never over a restored detail-return position.
+    private func claimInitialFocusIfNeeded() {
+        guard pendingForcedFocus || !initialFocusClaimed,
+              !awaitingReturn else { return }
+        // The system may park focus on Tonight/a local-row
+        // poster before catalogs arrive; the launch landing
+        // still wins over that placeholder. But once catalogs
+        // have settled and focus is somewhere, the user put
+        // it there — never yank it to a late banner.
+        if focus != nil, catalogsLoadedOnce,
+           !pendingForcedFocus {
+            initialFocusClaimed = true
+            return
         }
-        return store.settings.navigationStyle == .sidebar
-            ? 60 : 168
-    }
-
-    /// Launch landing: the first hero to load takes focus
-    /// (instead of focus stranding on the Tonight pill that
-    /// renders before catalogs arrive). Claimed once per
-    /// launch via RootView's flag, and never over a restored
-    /// poster position.
-    private func claimInitialFocusIfNeeded(heroID: String?) {
-        guard !initialFocusClaimed, heroID != nil,
-              store.settings.showHeroBanner,
-              lastPosterID == nil else { return }
+        let target: HomeFocus?
+        if store.enabledAddons.isEmpty {
+            target = .onboarding
+        } else if displayedHero != nil {
+            target = .banner
+        } else if let firstRow = displayRows.first,
+                  let firstItem = firstRow.items.first {
+            // Only once catalogs settled, so a late banner
+            // still wins the launch landing.
+            target = catalogsLoadedOnce
+                ? HomeFocus.poster(rowID: firstRow.id,
+                                   itemID: firstItem.id)
+                : nil
+        } else if catalogsLoadedOnce {
+            target = .retry
+        } else {
+            target = nil
+        }
+        guard let target else { return }
         initialFocusClaimed = true
-        heroFocused = true
+        pendingForcedFocus = false
+        focus = target
     }
 
-    /// Remote control of the banner while it holds focus:
-    /// left/right = previous/next title (mirrored in RTL, where
-    /// "next" is leftwards), up = chrome, down = Tonight pill.
-    /// A manual move pauses auto-rotation (banner is focused)
-    /// and resets its timer for when focus leaves.
+    /// The restore target, validated against what is actually
+    /// on screen now (a title removed from قائمتي on its
+    /// detail page must not strand focus on a missing poster).
+    private func validatedRestoreTarget() -> HomeFocus? {
+        switch lastHomeFocus {
+        case .banner:
+            return displayedHero != nil
+                ? .banner : firstPosterFocus()
+        case .poster(let rowID, let itemID):
+            let exists = displayRows.contains { row in
+                row.id == rowID
+                    && row.items.contains { $0.id == itemID }
+            }
+            return exists
+                ? .poster(rowID: rowID, itemID: itemID)
+                : (displayedHero != nil
+                   ? .banner : firstPosterFocus())
+        case .tonight, .onboarding, .retry:
+            return lastHomeFocus
+        case nil:
+            return nil
+        }
+    }
+
+    private func firstPosterFocus() -> HomeFocus? {
+        guard let firstRow = displayRows.first,
+              let firstItem = firstRow.items.first
+        else { return nil }
+        return .poster(rowID: firstRow.id, itemID: firstItem.id)
+    }
+
+    /// Remote control of the banner while it holds focus —
+    /// every direction is handled, nothing traps:
+    /// left/right = previous/next title (mirrored in RTL,
+    /// where "next" is leftwards), up = nav pill, down =
+    /// first poster (Tonight only when there are no rows).
+    /// A manual move resets the rotation timer and restarts
+    /// the trailer dwell for the new title.
     private func handleHeroMove(_ direction: MoveCommandDirection) {
         switch direction {
         case .left, .right:
@@ -655,7 +921,6 @@ struct HomeView: View {
                 + (forward ? 1 : candidates.count - 1))
                 % candidates.count
             stopPreview()
-            focusedItem = nil
             withAnimation(.easeInOut(duration: 0.5)) {
                 heroIndex = next
             }
@@ -665,7 +930,7 @@ struct HomeView: View {
             NotificationCenter.default.post(
                 name: .wamdaFocusChrome, object: nil)
         case .down:
-            tonightFocused = true
+            focus = firstPosterFocus() ?? .tonight
         @unknown default:
             break
         }
@@ -728,8 +993,8 @@ struct HomeView: View {
                     .background(store.palette.surface)
                     .cornerRadius(18)
             }
-            .buttonStyle(WamdaFocusButtonStyle(cornerRadius: 18,
-                                               scale: 1.06))
+            .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.06))
+            .focused($focus, equals: .onboarding)
             Text("https://…/manifest.json")
                 .font(.system(size: 24, design: .monospaced))
                 .foregroundColor(store.palette.secondaryText)
@@ -748,7 +1013,6 @@ struct HomeView: View {
                 radius: 40, y: 16)
         .padding(.horizontal, 90)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .focusSection()
     }
 
     private func onboardingStep(_ number: Int,
@@ -783,27 +1047,11 @@ struct HomeView: View {
         }
     }
 
-    /// Poster-focus preview: focus resting on a poster for the
-    /// configured delay (off/1/3/5 s, default 3) plays the trailer
-    /// muted in the hero area (direct streams only; YouTube-only
-    /// trailers simply don't preview). No history/Trakt pollution.
-    /// Focusing a poster also pins the hero to it and pauses
-    /// rotation; focus leaving the rows stops the preview and
-    /// resumes rotation.
-    private func handlePosterFocus(_ item: MetaPreview?) {
-        if let item { lastPosterID = item.id }
-        previewTask?.cancel()
-        withAnimation(.easeInOut(duration: 0.35)) {
-            focusedItem = item
-        }
-        guard let item else {
-            stopPreview()
-            return
-        }
-        schedulePreview(for: item)
-    }
-
-    /// Shared dwell timer for poster and hero focus. The trailer
+    /// Banner trailer dwell: resting on the banner for the
+    /// configured delay (off/1/3/5 s, default 3) plays its
+    /// trailer muted over the artwork (direct streams only;
+    /// YouTube-only trailers simply don't preview). No
+    /// history/Trakt pollution. The trailer
     /// lookup runs during the wait so playback starts right at
     /// the delay; moving focus cancels both.
     private func schedulePreview(for item: MetaPreview) {
@@ -1072,8 +1320,7 @@ struct HomeView: View {
                             addon: job.addon, type: job.type,
                             catalogID: job.catalogID)
                         // Cap per-row items: huge catalogs cost
-                        // memory and focus time; Discover shows
-                        // the full catalog.
+                        // memory and focus time.
                         return (job.row.id,
                                 Array(items.prefix(60)), nil)
                     } catch {
@@ -1115,5 +1362,101 @@ struct HomeView: View {
             items.append(contentsOf: rowItems[row.id] ?? [])
         }
         store.publishHomeCatalogItems(items)
+    }
+}
+
+/// One Home poster row. Deliberately simpler than the shared
+/// PosterRow (Components.swift): focus is Home's single
+/// FocusState (so banner-down, detail-return restore and
+/// scroll position all speak the same language), focus only
+/// scales the poster (no outline), and the row NEVER claims
+/// focus on appear — the old restore-on-appear yanked focus
+/// whenever a lazy row scrolled into existence.
+///
+/// The horizontal ScrollView is LTR even in Arabic UI: with
+/// the app in .rightToLeft, SwiftUI mirrors the row's
+/// anchoring but tvOS focus geometry does not follow (first
+/// poster unreachable, right-move dead). First poster at the
+/// physical left, Right = next, Left = previous, like every
+/// tvOS row; the row title and poster text stay RTL.
+private struct HomePosterRow: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.wamdaLeadingChromeInset)
+    private var leadingChromeInset
+    let rowID: String
+    let title: String
+    let items: [MetaPreview]
+    @FocusState.Binding var focus: HomeView.HomeFocus?
+
+    init(rowID: String, title: String, items: [MetaPreview],
+         focus: FocusState<HomeView.HomeFocus?>.Binding) {
+        self.rowID = rowID
+        self.title = title
+        // Stable, unique IDs: add-on catalogs sometimes repeat
+        // a title; duplicate ForEach IDs cause disappearing
+        // cells and focus jumps, so de-duplicate once here.
+        var seen = Set<String>()
+        self.items = Array(items.filter {
+            seen.insert($0.id).inserted
+        }.prefix(60))
+        self._focus = focus
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Text(title)
+                .font(WamdaTypography.font(
+                    store.settings,
+                    size: WamdaMetrics.rowTitleSize,
+                    weight: .bold))
+                .foregroundColor(.white)
+                .shadow(color: .black.opacity(0.45),
+                        radius: 8, y: 2)
+                // Complete row titles: wrap, never clip.
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, 90 + leadingChromeInset)
+                .padding(.trailing, 90)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top,
+                           spacing: WamdaMetrics.itemSpacing) {
+                    ForEach(items) { meta in
+                        NavigationLink(value: meta) {
+                            PosterCard(meta: meta,
+                                       morphsOnFocus: true)
+                        }
+                        .buttonStyle(
+                            WamdaScaleFocusButtonStyle(
+                                scale: 1.06))
+                        .focused($focus, equals: .poster(
+                            rowID: rowID, itemID: meta.id))
+                    }
+                }
+                // Row scrolls LTR; the overlay sidebar sits on
+                // the UI-leading side (physical right in
+                // Arabic), so its clearance goes on the row's
+                // trailing end in RTL, leading end in LTR.
+                .padding(.leading, 90
+                         + (isRTL ? 0 : leadingChromeInset))
+                .padding(.trailing, 90
+                         + (isRTL ? leadingChromeInset : 0))
+                // Room for the focus scale so the focused
+                // poster is never clipped by the row.
+                .padding(.vertical, 18)
+            }
+            .environment(\.layoutDirection, .leftToRight)
+            .frame(maxWidth: .infinity)
+            // One focus section per row: up/down between rows
+            // lands on the nearest poster first, then remembers
+            // the column you left each row at.
+            .focusSection()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var isRTL: Bool {
+        store.settings.language.layoutDirection == .rightToLeft
     }
 }

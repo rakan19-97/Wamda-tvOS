@@ -62,8 +62,8 @@ final class AppStore: ObservableObject {
     @Published var kidsSettingsUnlocked = false
     /// True while internal playback is on screen (screensaver gate).
     @Published var isPlaybackActive = false
-    /// وضع الضيف: temporary session — no history/list/ratings/
-    /// Trakt writes while on. Exits cleanly back to the profile.
+    /// Guest mode removed (2026-12-22); flag kept permanently
+    /// false for RootView compatibility. Nothing sets it.
     @Published var isGuestMode = false
     /// Cinema mode session state (settings toggle seeds it).
     @Published var cinemaModeActive = false
@@ -190,9 +190,13 @@ final class AppStore: ObservableObject {
         let storedProfiles = Self.loadWithBackup(
             [Profile].self, key: Keys.profiles,
             backupName: Keys.profilesBackup) ?? []
-        var loadedProfiles = storedProfiles.isEmpty
+        var seenProfileIDs: Set<String> = []
+        let uniqueProfiles = storedProfiles.filter {
+            seenProfileIDs.insert($0.id).inserted
+        }
+        var loadedProfiles = uniqueProfiles.isEmpty
             ? [Profile(name: "راكان")]
-            : storedProfiles
+            : uniqueProfiles
         // Migration: profiles saved before built-in avatars all decode to
         // the same default avatar. Re-assign duplicates automatically so
         // every profile gets its own picture (first one keeps its avatar).
@@ -213,10 +217,14 @@ final class AppStore: ObservableObject {
         self.profiles = loadedProfiles
         self.activeProfileID = active.id
         self.settings = active.settings
+        var seenAddonURLs: Set<String> = []
         self.addons = (Self.loadWithBackup(
             [InstalledAddon].self, key: Keys.addons,
             backupName: Keys.addonsBackup) ?? [])
-            .filter { !$0.manifestURL.isEmpty }
+            .filter {
+                !$0.manifestURL.isEmpty
+                    && seenAddonURLs.insert($0.manifestURL).inserted
+            }
         trakt.store = self
         // Persistence arms only after a successful load; didSet
         // during init/migration can never write defaults over the
@@ -231,7 +239,12 @@ final class AppStore: ObservableObject {
     }
 
     var activeProfile: Profile {
-        profiles.first { $0.id == activeProfileID } ?? profiles[0]
+        // Never subscript: an empty/corrupt profiles array must
+        // degrade to a fresh profile, not trap (Settings entry
+        // reads activeProfile first thing).
+        profiles.first { $0.id == activeProfileID }
+            ?? profiles.first
+            ?? Profile(name: "راكان")
     }
 
     var palette: ThemePalette { ThemePalette(settings: settings) }
@@ -1184,20 +1197,16 @@ final class AppStore: ObservableObject {
         return nil
     }
 
-    // MARK: Guest mode / server memory / smart skip learning
+    // MARK: Server memory / smart skip learning
+    // (Guest mode was removed: the profile switcher now lists
+    // the other profiles instead. `isGuestMode`/`exitGuestMode`
+    // remain only so RootView's guest bar compiles and stays
+    // permanently hidden -- nothing sets the flag any more, so
+    // the write guards keyed on it are inert.)
 
-    func enterGuestMode() {
-        isGuestMode = true
-        noteUserActivity()
-    }
-    /// Clean exit back to the profile (guest writes were blocked
-    /// throughout, so nothing needs rolling back).
     func exitGuestMode() {
         isGuestMode = false
         noteUserActivity()
-    }
-    func toggleGuestMode() {
-        isGuestMode ? exitGuestMode() : enterGuestMode()
     }
 
     // MARK: Screensaver idle activity

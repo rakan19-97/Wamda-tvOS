@@ -1,16 +1,20 @@
 import SwiftUI
 import UIKit
 
+/// Navigation sections, in bar order (RTL: first item at the
+/// physical right of the pill): الرئيسية (house icon)، قائمتي،
+/// بحث، تقويم، إحصائيات، الإعدادات — plus الإضافات, which is a
+/// shortcut into Settings and therefore not a section itself.
+/// Discover (اكتشف) and Library (مكتبتي) were removed entirely
+/// (2026-12-22); legacy requests for them land on Home.
 enum AppSection: String, CaseIterable, Identifiable {
-    case home, discover, myList, library, search, calendar, stats, settings
+    case home, myList, search, calendar, stats, settings
     var id: String { rawValue }
 
     var symbol: String {
         switch self {
         case .home: return "house.fill"
-        case .discover: return "safari.fill"
         case .myList: return "bookmark.fill"
-        case .library: return "books.vertical.fill"
         case .calendar: return "calendar"
         case .stats: return "chart.bar.fill"
         case .search: return "magnifyingglass"
@@ -22,9 +26,7 @@ enum AppSection: String, CaseIterable, Identifiable {
     func title(_ store: AppStore) -> String {
         switch self {
         case .home: return store.tr("الرئيسية", "Home")
-        case .discover: return store.tr("اكتشف", "Discover")
         case .myList: return store.tr("قائمتي", "My List")
-        case .library: return store.tr("مكتبتي", "My Library")
         case .calendar: return store.tr("تقويم", "Calendar")
         case .stats: return store.tr("إحصائيات", "Statistics")
         case .search: return store.tr("بحث", "Search")
@@ -33,14 +35,50 @@ enum AppSection: String, CaseIterable, Identifiable {
     }
 }
 
+extension Notification.Name {
+    /// RootView asks Home to take focus on its banner (splash
+    /// finished on Home). Home claims it immediately when a
+    /// banner is loaded, otherwise as soon as one appears.
+    static let wamdaFocusHomeBanner =
+        Notification.Name("wamda.focusHomeBanner")
+}
+
+/// The ONE focus treatment in the chrome and on Home: the
+/// focused element scales up slightly and nothing else changes
+/// — no white/orange outline, no focus fill, no glow
+/// (2026-12-22). `scale == 1` opts out (full-screen banner,
+/// whose info block scales instead of the artwork).
+struct WamdaScaleFocusButtonStyle: ButtonStyle {
+    var scale: CGFloat = 1.06
+
+    func makeBody(configuration: Configuration) -> some View {
+        ScaleFocusBody(configuration: configuration, scale: scale)
+    }
+
+    private struct ScaleFocusBody: View {
+        @Environment(\.isFocused) private var isFocused
+        let configuration: ButtonStyleConfiguration
+        let scale: CGFloat
+
+        var body: some View {
+            configuration.label
+                .scaleEffect(configuration.isPressed
+                             ? 0.98 : (isFocused ? scale : 1))
+                .animation(.easeOut(duration: 0.18),
+                           value: isFocused)
+                .animation(.easeOut(duration: 0.12),
+                           value: configuration.isPressed)
+        }
+    }
+}
+
 /// Root shell: navigation chrome follows the user's customization
 /// (top bar / sidebar / none), language drives RTL, theme drives
 /// colors. Chrome OVERLAYS the content instead of sitting beside
-/// it, so the Home/Discover hero banner is truly full-screen
-/// edge-to-edge under a translucent sidebar or the glass top-bar
-/// pill (items 19/50). Non-banner sections are inset clear of
-/// the chrome; banner sections inset only their rows/text via
-/// `wamdaLeadingChromeInset`.
+/// it, so the Home hero banner is truly full-screen edge-to-edge
+/// under a translucent sidebar or the glass top-bar pill.
+/// Non-Home sections are inset clear of the chrome; Home insets
+/// only its rows/text via `wamdaLeadingChromeInset`.
 struct RootView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.scenePhase) private var scenePhase
@@ -55,9 +93,7 @@ struct RootView: View {
     @State private var screensaverActive = false
     @State private var minuteTick = 0
     /// قائمتي nav highlight pulse, fired when a flown poster
-    /// lands (store.myListPulseCount). The flight overlay draws
-    /// its own arrival ring too, for when this chrome is covered
-    /// by a pushed detail page.
+    /// lands (store.myListPulseCount) — scale only, no ring.
     @State private var myListNavPulsing = false
     /// Chrome focus by item id (section raw value / "profile" /
     /// "addons"), so banner move-up and screensaver dismissal can
@@ -73,8 +109,9 @@ struct RootView: View {
     /// Appearance settings; any remote press skips it.
     @State private var splashDone = false
 
+    /// Home is the only full-bleed banner section.
     private var isBannerSection: Bool {
-        section == .home || section == .discover
+        section == .home
     }
 
     /// Sidebar width, shared by the overlay and content insets.
@@ -121,8 +158,8 @@ struct RootView: View {
                                 .background(store.palette.surface)
                                 .cornerRadius(14)
                         }
-                        .buttonStyle(WamdaFocusButtonStyle(
-                            cornerRadius: 14, scale: 1.05))
+                        .buttonStyle(WamdaScaleFocusButtonStyle(
+                            scale: 1.05))
                     }
                     .padding(.horizontal, 32)
                     .padding(.vertical, 18)
@@ -139,23 +176,31 @@ struct RootView: View {
                 PersonWorksView(person: person)
             }
             .onChange(of: store.requestedAppSection) { _, requested in
-                if let requested,
-                   let target = AppSection(rawValue: requested) {
-                    section = target
-                    store.requestedAppSection = nil
-                    // Programmatic jumps (onboarding -> add-ons,
-                    // empty-state -> settings) remove the pressed
-                    // button; move focus to the matching chrome
-                    // item so it is never dropped. The minimal
-                    // bar has no add-ons item, so it lands on
-                    // Settings itself there.
-                    if target == .settings,
-                       store.requestedSettingsSection == "addons",
-                       store.settings.navigationStyle != .none {
-                        chromeFocus = "addons"
-                    } else {
-                        chromeFocus = target.rawValue
-                    }
+                guard let requested else { return }
+                // Always clear, even for unknown values, so a
+                // stale request can never wedge future jumps.
+                // Removed sections (discover/library) land Home.
+                store.requestedAppSection = nil
+                let target: AppSection
+                switch requested {
+                case "discover", "library": target = .home
+                default:
+                    guard let parsed =
+                        AppSection(rawValue: requested)
+                    else { return }
+                    target = parsed
+                }
+                section = target
+                // Programmatic jumps (onboarding -> add-ons,
+                // empty-state -> settings) remove the pressed
+                // button; move focus to the matching chrome
+                // item so it is never dropped. Every chrome
+                // style carries an add-ons item.
+                if target == .settings,
+                   store.requestedSettingsSection == "addons" {
+                    chromeFocus = "addons"
+                } else {
+                    chromeFocus = target.rawValue
                 }
             }
             .onChange(of: store.pendingDetail) { _, pending in
@@ -216,7 +261,21 @@ struct RootView: View {
                 ) {
                     splashDone = true
                     lastInteraction = Date()
-                    chromeFocus = section.rawValue
+                    // Launch lands on the Home banner, not in
+                    // the nav pill: Home claims banner focus
+                    // now, or as soon as a banner loads.
+                    if section == .home {
+                        // Next runloop turn, after the splash
+                        // button has unmounted, so its focus
+                        // teardown cannot override the claim.
+                        DispatchQueue.main.async {
+                            NotificationCenter.default.post(
+                                name: .wamdaFocusHomeBanner,
+                                object: nil)
+                        }
+                    } else {
+                        chromeFocus = section.rawValue
+                    }
                 }
                 .ignoresSafeArea()
             }
@@ -271,7 +330,15 @@ struct RootView: View {
         // Every interaction surface resets the idle timer:
         // section switches, push/pop, playback start/stop,
         // sheets, guest mode, returning to the app.
-        .onChange(of: section) { _, _ in lastInteraction = Date() }
+        .onChange(of: section) { _, newSection in
+            lastInteraction = Date()
+            // The user took control of navigation: Home must
+            // not claim its launch focus later and yank focus
+            // out of the chrome when they return.
+            if newSection != .home {
+                homeInitialFocusClaimed = true
+            }
+        }
         .onChange(of: navPath.count) { _, _ in
             lastInteraction = Date()
         }
@@ -287,7 +354,12 @@ struct RootView: View {
                 // Sheet dismissal returns focus to the profile
                 // button that opened it (guest-mode exit focus,
                 // set on its own delay, still wins after this).
-                chromeFocus = "profile"
+                // The top bar has no profile button (approved
+                // reference shape; profile opens by long-press
+                // on الرئيسية there), so it lands on the
+                // current section's pill item instead of
+                // dropping focus.
+                chromeFocus = profileFocusTarget
             }
         }
         .onChange(of: store.pinChallenge?.id) { _, _ in
@@ -315,9 +387,10 @@ struct RootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(
             for: .wamdaFocusChrome)) { _ in
+            // Banner move-up lands on the current section's
+            // chrome item (الرئيسية on Home, in every style).
             lastInteraction = Date()
-            chromeFocus = section == .home
-                ? "home" : section.rawValue
+            chromeFocus = section.rawValue
         }
         .environment(\.layoutDirection, store.settings.language.layoutDirection)
         .preferredColorScheme(.dark)
@@ -340,6 +413,14 @@ struct RootView: View {
         chromeFocus = "home"
     }
 
+    /// Where focus lands after profile/guest surfaces close:
+    /// the profile button where one exists (sidebar/minimal),
+    /// otherwise the current section's top-bar pill item.
+    private var profileFocusTarget: String {
+        store.settings.navigationStyle == .topBar
+            ? section.rawValue : "profile"
+    }
+
     /// The view currently holding tvOS focus, if any. Used only
     /// to detect remote navigation activity for the screensaver
     /// idle timer; identity comparison, never retained strongly
@@ -359,7 +440,7 @@ struct RootView: View {
 
     /// Physical corner for the clock. In the approved top-bar
     /// shape the capsule is always top-right, clear of the
-    /// wordmark/profile cluster on the left; other chrome styles
+    /// wordmark on the left; other chrome styles
     /// follow the user's clock-position setting (يمين/يسار are
     /// explicit physical sides, flipped under RTL).
     private var clockAlignment: Alignment {
@@ -424,8 +505,8 @@ struct RootView: View {
             Button {
                 store.exitGuestMode()
                 // This bar disappears on exit; return focus to
-                // the profile button instead of dropping it.
-                chromeFocus = "profile"
+                // the profile/chrome item instead of dropping it.
+                chromeFocus = profileFocusTarget
             } label: {
                 Text(store.tr("إنهاء وضع الضيف", "Exit Guest Mode"))
                     .font(WamdaTypography.font(
@@ -437,8 +518,7 @@ struct RootView: View {
                     .background(store.palette.surface)
                     .cornerRadius(14)
             }
-            .buttonStyle(WamdaFocusButtonStyle(
-                cornerRadius: 14, scale: 1.06))
+            .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.06))
             .focused($guestExitFocused)
         }
         .padding(.horizontal, 34)
@@ -481,9 +561,7 @@ struct RootView: View {
         case .home:
             HomeView(initialFocusClaimed:
                         $homeInitialFocusClaimed)
-        case .discover: DiscoverView()
         case .myList: MyListView()
-        case .library: LibraryView()
         case .calendar: CalendarView()
         case .stats: StatsView()
         case .search: SearchView()
@@ -553,30 +631,39 @@ struct RootView: View {
         .focusSection()
     }
 
-    // MARK: Top bar (approved shape, item 40)
+    // MARK: Top bar (approved reference shape, 2026-12-22)
     //
-    // «Wamda» wordmark top-left (press = Home), centered glass
-    // pill navigation (اكتشف، قائمتي، مكتبتي، بحث، تقويم،
-    // إحصائيات، الإعدادات، الإضافات — icons + labels, selected
-    // item in its own inner pill), clock capsule top-right
-    // (overlay above). Profile avatar sits beside the wordmark.
+    // Exactly the reference: «Wamda» wordmark top-left (plain
+    // text, not a focus stop), ONE centered frosted-glass pill
+    // — الرئيسية (house icon)، قائمتي، بحث، تقويم، إحصائيات،
+    // الإعدادات، الإضافات, icons + complete words, selected
+    // item in its own lighter inner pill — and the clock
+    // capsule top-right (overlay above), in the SAME glass
+    // material as the pill (ultraThinMaterial + the clock's
+    // exact stroke gradient/shadow). No avatar in this bar;
+    // profile switching is a long-press on الرئيسية here (the
+    // sidebar/minimal styles keep their profile chip). Focus
+    // ONLY scales the item: no outline, no fill change.
     // Physical left/right are fixed, so the bar itself is LTR;
-    // the pill follows the UI language direction inside.
+    // the pill follows the UI language direction inside (RTL:
+    // الرئيسية at the pill's physical right, الإضافات left).
 
     private var topBar: some View {
-        // Wordmark/profile left, glass pill centred in the free
-        // space, clock corner reserved right. Centring in the
-        // free space (not the full width) keeps the pill clear
-        // of both clusters at 28pt labels in either language.
+        // Wordmark left, glass pill centred in the free space,
+        // clock corner reserved right. The reserve matches the
+        // wordmark's width so the pill sits at screen centre,
+        // and the spacers absorb any extra label width before
+        // a word could ever be squeezed.
         HStack(spacing: 14) {
-            wordmarkButton
-            profileAvatarButton
-            Spacer(minLength: 24)
+            brand
+                .shadow(color: .black.opacity(0.45),
+                        radius: 10, y: 3)
+            Spacer(minLength: 16)
             topPill
-            Spacer(minLength: 24)
+            Spacer(minLength: 16)
             // Reserve the clock capsule's corner.
             Color.clear.frame(
-                width: store.settings.showClock ? 170 : 0,
+                width: store.settings.showClock ? 150 : 0,
                 height: 1)
         }
         .frame(height: 76)
@@ -588,32 +675,56 @@ struct RootView: View {
 
     private var topPill: some View {
         HStack(spacing: 4) {
-            ForEach(AppSection.allCases.filter { $0 != .home }) {
-                item in
+            ForEach(AppSection.allCases) { item in
                 pillButton(item)
             }
             addonsPillButton
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 8)
         .frame(height: 76)
+        // Same glass as ClockCapsuleView (Components.swift):
+        // ultraThinMaterial, white 0.55->0.18 stroke, soft
+        // shadow — pill and clock read as one material.
         .background(
             Capsule(style: .continuous)
-                .fill(.ultraThinMaterial.opacity(0.72)))
+                .fill(.ultraThinMaterial))
         .overlay(
             Capsule(style: .continuous)
                 .stroke(
                     LinearGradient(
-                        colors: [Color.white.opacity(0.45),
-                                 Color.white.opacity(0.14)],
+                        colors: [Color.white.opacity(0.55),
+                                 Color.white.opacity(0.18)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing),
                     lineWidth: 1.5))
-        .shadow(color: .black.opacity(0.35), radius: 18, y: 6)
+        .shadow(color: .black.opacity(0.35), radius: 14, y: 4)
         .environment(\.layoutDirection,
                      store.settings.language.layoutDirection)
     }
 
+    @ViewBuilder
     private func pillButton(_ item: AppSection) -> some View {
+        if item == .home {
+            // The reference bar has no avatar; long-press on
+            // الرئيسية is the profile-switcher route here.
+            pillButtonBase(item)
+                .contextMenu {
+                    Button {
+                        showProfileSwitcher = true
+                    } label: {
+                        Label(
+                            store.isGuestMode
+                                ? store.tr("ضيف", "Guest")
+                                : store.activeProfile.name,
+                            systemImage: "person.crop.circle")
+                    }
+                }
+        } else {
+            pillButtonBase(item)
+        }
+    }
+
+    private func pillButtonBase(_ item: AppSection) -> some View {
         Button {
             section = item
         } label: {
@@ -621,25 +732,20 @@ struct RootView: View {
                 symbol: item.symbol,
                 title: item.title(store),
                 isSelected: section == item,
-                palette: store.palette,
                 fontSize: pillFontSize,
                 design: store.settings.fontChoice)
         }
         .buttonStyle(.plain)
         .focused($chromeFocus, equals: item.rawValue)
+        // Focused item scales above its neighbours (the label
+        // owns the scale); keep it on top while it overlaps.
+        .zIndex(chromeFocus == item.rawValue ? 1 : 0)
         .background {
             if item == .myList {
                 MyListNavFrameReporter()
             }
         }
-        .overlay {
-            if item == .myList {
-                Capsule(style: .continuous)
-                    .stroke(store.palette.accent, lineWidth: 3)
-                    .opacity(myListNavPulsing ? 0.95 : 0)
-                    .allowsHitTesting(false)
-            }
-        }
+        // قائمتي arrival pulse: scale only, no ring.
         .scaleEffect(item == .myList && myListNavPulsing
                      ? 1.07 : 1.0)
     }
@@ -653,48 +759,20 @@ struct RootView: View {
                 symbol: "puzzlepiece.extension.fill",
                 title: store.tr("الإضافات", "Add-ons"),
                 isSelected: false,
-                palette: store.palette,
                 fontSize: pillFontSize,
                 design: store.settings.fontChoice)
         }
         .buttonStyle(.plain)
         .focused($chromeFocus, equals: "addons")
+        .zIndex(chromeFocus == "addons" ? 1 : 0)
     }
 
-    /// Pill labels are 28pt, with their text scale capped so
-    /// 8 items always fit the 76-tall bar; the rest of the UI
-    /// uses the full percent.
+    /// Pill labels are 28pt, text scale capped at 1.1 so all
+    /// seven complete words always fit the 76-tall bar in
+    /// either language; the rest of the UI uses the full
+    /// percent. Labels are fixed-size (never truncated).
     private var pillFontSize: CGFloat {
-        28 * min(max(store.settings.textScale, 0.9), 1.2)
-    }
-
-    /// Wordmark = Home button (الرئيسية is not in the pill).
-    private var wordmarkButton: some View {
-        Button {
-            section = .home
-        } label: {
-            WordmarkLabel(isSelected: section == .home,
-                          palette: store.palette,
-                          fontChoice: store.settings.fontChoice)
-        }
-        .buttonStyle(.plain)
-        .focused($chromeFocus, equals: "home")
-        .accessibilityLabel(store.tr("الرئيسية", "Home"))
-    }
-
-    private var profileAvatarButton: some View {
-        Button {
-            showProfileSwitcher = true
-        } label: {
-            ProfileAvatarLabel(
-                avatar: store.activeProfile.avatar,
-                palette: store.palette)
-        }
-        .buttonStyle(.plain)
-        .focused($chromeFocus, equals: "profile")
-        .accessibilityLabel(store.isGuestMode
-            ? store.tr("ضيف", "Guest")
-            : store.activeProfile.name)
+        28 * min(max(store.settings.textScale, 0.9), 1.1)
     }
 
     private var minimalBar: some View {
@@ -702,6 +780,7 @@ struct RootView: View {
             ForEach(AppSection.allCases) { item in
                 navButton(item, showTitle: false)
             }
+            addonsButton(showTitle: false)
             Spacer()
             profileChip
             brand
@@ -779,20 +858,11 @@ struct RootView: View {
         .buttonStyle(.plain)
         .focused($chromeFocus, equals: item.rawValue)
         // قائمتي only: report its frame as the fly-animation
-        // target, and pulse (accent ring + slight scale) when a
-        // flown poster lands on it.
+        // target, and pulse (scale only, no ring) when a flown
+        // poster lands on it.
         .background {
             if item == .myList {
                 MyListNavFrameReporter()
-            }
-        }
-        .overlay {
-            if item == .myList {
-                RoundedRectangle(cornerRadius: 16,
-                                 style: .continuous)
-                    .stroke(store.palette.accent, lineWidth: 3)
-                    .opacity(myListNavPulsing ? 0.95 : 0)
-                    .allowsHitTesting(false)
             }
         }
         .scaleEffect(item == .myList && myListNavPulsing
@@ -803,119 +873,46 @@ struct RootView: View {
 
 // MARK: - Chrome labels
 //
-// One focus treatment everywhere: the palette's single accent
-// ring over a subtle focus fill, focused item scales larger
-// than its neighbours, no big white highlight box, and text
-// never flips to the accent colour (accent = cursor only).
-// Selected (current section) reads as bold primary text on a
-// neutral pill/fill with a small accent indicator.
+// ONE focus treatment everywhere (2026-12-22): the focused
+// item scales up and NOTHING else changes — no white/orange
+// outline, no focus fill, no glow, text never recolours.
+// Selected (current section) reads as bold white text on a
+// lighter neutral pill/fill, exactly like the reference bar.
+// Nav words are fixed-size: complete, never truncated.
 
 struct NavPillLabel: View {
     @Environment(\.isFocused) private var isFocused
     let symbol: String
     let title: String
     let isSelected: Bool
-    let palette: ThemePalette
     let fontSize: CGFloat
     let design: FontChoice
 
     var body: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 8) {
             Image(systemName: symbol)
                 .font(.system(size: fontSize * 0.9,
                               weight: .semibold))
             Text(title)
                 .font(design.font(size: fontSize,
-                                  weight: isSelected || isFocused
+                                  weight: isSelected
                                       ? .bold : .semibold))
                 .lineLimit(1)
-                // No fixedSize: at large text scales the label
-                // compresses instead of pushing the pill into
-                // the wordmark/clock clusters.
-                .minimumScaleFactor(0.75)
-        }
-        .foregroundColor(palette.primaryText)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(
-            Capsule(style: .continuous)
-                .fill(isFocused ? palette.focusFillColor
-                      : (isSelected
-                         ? Color.white.opacity(0.14)
-                         : Color.clear)))
-        .overlay(
-            Capsule(style: .continuous)
-                .stroke(isFocused ? palette.focusRingColor
-                        : Color.clear,
-                        lineWidth: palette.focusBorderWidth))
-        .scaleEffect(isFocused
-                     ? max(palette.focusScale, 1.05) : 1.0)
-        .animation(.easeOut(
-            duration: palette.focusAnimationDuration),
-            value: isFocused)
-    }
-}
-
-/// «Wamda» wordmark button label (top-left, press = Home).
-struct WordmarkLabel: View {
-    @Environment(\.isFocused) private var isFocused
-    let isSelected: Bool
-    let palette: ThemePalette
-    let fontChoice: FontChoice
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Wamda")
-                .font(fontChoice.font(size: 38, weight: .bold))
-                .tracking(1)
-                .lineLimit(1)
+                // Complete word, always: no compression, no
+                // truncation — the pill's spacers give way
+                // long before a label could be squeezed.
                 .fixedSize()
-            Capsule()
-                .fill(isSelected ? palette.accent : Color.clear)
-                .frame(width: 44, height: 4)
         }
-        .foregroundColor(palette.primaryText)
-        .shadow(color: .black.opacity(0.45), radius: 10, y: 3)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .foregroundColor(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(isFocused ? palette.focusFillColor
+            Capsule(style: .continuous)
+                .fill(isSelected
+                      ? Color.white.opacity(0.16)
                       : Color.clear))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(isFocused ? palette.focusRingColor
-                        : Color.clear,
-                        lineWidth: palette.focusBorderWidth))
-        .scaleEffect(isFocused
-                     ? max(palette.focusScale, 1.05) : 1.0)
-        .animation(.easeOut(
-            duration: palette.focusAnimationDuration),
-            value: isFocused)
-    }
-}
-
-/// Avatar-only profile button for the top bar (name lives in the
-/// profile switcher; the approved shape has no name chip).
-struct ProfileAvatarLabel: View {
-    @Environment(\.isFocused) private var isFocused
-    let avatar: ProfileAvatar
-    let palette: ThemePalette
-
-    var body: some View {
-        ProfileAvatarView(avatar: avatar, size: 52)
-            .overlay(
-                RoundedRectangle(cornerRadius: 14,
-                                 style: .continuous)
-                    .stroke(isFocused ? palette.focusRingColor
-                            : Color.white.opacity(0.25),
-                            lineWidth: isFocused
-                                ? palette.focusBorderWidth : 1.5))
-            .scaleEffect(isFocused
-                         ? max(palette.focusScale, 1.05) : 1.0)
-            .animation(.easeOut(
-                duration: palette.focusAnimationDuration),
-                value: isFocused)
+        .scaleEffect(isFocused ? 1.09 : 1.0)
+        .animation(.easeOut(duration: 0.18), value: isFocused)
     }
 }
 
@@ -942,14 +939,14 @@ struct NavButtonLabel: View {
             if let title {
                 Text(title)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+                    .fixedSize()
                 if !compact {
                     Spacer(minLength: 0)
                 }
             }
         }
         .font(design.font(size: fontSize,
-                          weight: isSelected || isFocused
+                          weight: isSelected
                               ? .bold : .regular))
         .foregroundColor(palette.primaryText)
         .padding(.horizontal, compact ? 16 : 22)
@@ -958,23 +955,13 @@ struct NavButtonLabel: View {
                alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(isFocused ? palette.focusFillColor
-                      : (isSelected ? palette.surface
-                         : Color.clear)))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(isFocused ? palette.focusRingColor
-                        : Color.clear,
-                        lineWidth: palette.focusBorderWidth))
-        .scaleEffect(isFocused
-                     ? max(palette.focusScale, 1.05) : 1.0)
-        .animation(.easeOut(
-            duration: palette.focusAnimationDuration),
-            value: isFocused)
+                .fill(isSelected ? palette.surface : Color.clear))
+        .scaleEffect(isFocused ? 1.06 : 1.0)
+        .animation(.easeOut(duration: 0.18), value: isFocused)
     }
 }
 
-/// Profile chip label with the same single accent focus ring.
+/// Profile chip label (sidebar/minimal): scale-only focus.
 struct ProfileChipLabel: View {
     @Environment(\.isFocused) private var isFocused
     let avatar: ProfileAvatar
@@ -988,37 +975,25 @@ struct ProfileChipLabel: View {
             ProfileAvatarView(avatar: avatar, size: 48)
             Text(name)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .fixedSize()
             Image(systemName: "chevron.up.chevron.down")
                 .font(.system(size: 23))
         }
         .foregroundColor(palette.primaryText)
         .font(fontChoice.font(
             size: 27 * min(max(textScale, 0.9), 1.3),
-            weight: isFocused ? .bold : .semibold))
+            weight: .semibold))
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(isFocused ? palette.focusFillColor
-                      : Color.clear))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(isFocused ? palette.focusRingColor
-                        : Color.clear,
-                        lineWidth: palette.focusBorderWidth))
-        .scaleEffect(isFocused
-                     ? max(palette.focusScale, 1.05) : 1.0)
-        .animation(.easeOut(
-            duration: palette.focusAnimationDuration),
-            value: isFocused)
+        .scaleEffect(isFocused ? 1.06 : 1.0)
+        .animation(.easeOut(duration: 0.18), value: isFocused)
     }
 }
 
-/// Shared focus treatment for plain-style buttons/cards in Detail
-/// and Browse: one accent ring + focused scale larger than
-/// neighbours, nothing else, so focus never looks like two
-/// cursors or a white box.
+/// Shared focus treatment for plain-style buttons/cards in
+/// Detail and Browse: scale only — no outline anywhere.
+/// (Name kept for its existing call sites; `palette` and
+/// `cornerRadius` are now unused.)
 struct AccentFocusRing<Content: View>: View {
     @Environment(\.isFocused) private var isFocused
     let palette: ThemePalette
@@ -1027,16 +1002,7 @@ struct AccentFocusRing<Content: View>: View {
 
     var body: some View {
         content()
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius,
-                                 style: .continuous)
-                    .stroke(isFocused ? palette.focusRingColor
-                            : Color.clear,
-                            lineWidth: palette.focusBorderWidth))
-            .scaleEffect(isFocused
-                         ? max(palette.focusScale, 1.05) : 1.0)
-            .animation(.easeOut(
-                duration: palette.focusAnimationDuration),
-                value: isFocused)
+            .scaleEffect(isFocused ? 1.06 : 1.0)
+            .animation(.easeOut(duration: 0.18), value: isFocused)
     }
 }

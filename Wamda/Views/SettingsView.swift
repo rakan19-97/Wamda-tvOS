@@ -151,30 +151,43 @@ struct SettingsView: View {
             popupView(popup)
         }
         .onAppear {
-            if let requested = store.requestedSettingsSection,
-               let target = SettingsSection(rawValue: requested) {
-                selectedSection = target
-                store.requestedSettingsSection = nil
-                sideFocus = target
-            } else if !didInitialSection {
-                if store.addons.isEmpty {
-                    // First run: land on Add-ons, the one section
-                    // that makes the app show content. Otherwise
-                    // the first section (Profiles) is the default.
-                    selectedSection = .addons
+            // Deferred: mutating state (incl. the store's
+            // @Published request) synchronously inside onAppear
+            // publishes during the view/focus update that the
+            // Settings/Add-ons press started -- undefined, and
+            // the crash path on entry. One runloop later the
+            // focus move has settled and this is a plain update.
+            DispatchQueue.main.async {
+                if let requested = store.requestedSettingsSection,
+                   let target = SettingsSection(
+                       rawValue: requested) {
+                    selectedSection = target
+                    store.requestedSettingsSection = nil
+                    sideFocus = target
+                } else if !didInitialSection {
+                    if store.addons.isEmpty {
+                        // First run: land on Add-ons, the one
+                        // section that makes the app show
+                        // content. Otherwise Profiles.
+                        selectedSection = .addons
+                    }
+                    sideFocus = selectedSection
                 }
-                sideFocus = selectedSection
+                // Later appearances (screensaver dismissed,
+                // auto-theme tick, returning from a sheet)
+                // deliberately do NOT reset focus: wherever
+                // the cursor was in Settings is where it stays.
+                didInitialSection = true
             }
-            // Later appearances (screensaver dismissed, auto-theme
-            // tick, returning from a sheet) deliberately do NOT
-            // reset focus: wherever the cursor was in Settings is
-            // where it stays. Idle must never jump focus to Home
-            // or back to the section list from inside Settings.
-            didInitialSection = true
         }
         .onChange(of: store.requestedSettingsSection) { _, requested in
-            if let requested,
-               let target = SettingsSection(rawValue: requested) {
+            guard let requested,
+                  let target = SettingsSection(
+                      rawValue: requested) else { return }
+            DispatchQueue.main.async {
+                // Drop stale requests superseded meanwhile.
+                guard store.requestedSettingsSection == requested
+                else { return }
                 selectedSection = target
                 store.requestedSettingsSection = nil
                 sideFocus = target
@@ -187,7 +200,10 @@ struct SettingsView: View {
             guard let focused,
                   focused.hasPrefix(selectedSection.rawValue + ".")
             else { return }
-            lastContentFocus[selectedSection] = focused
+            let section = selectedSection
+            DispatchQueue.main.async {
+                lastContentFocus[section] = focused
+            }
         }
     }
 
@@ -230,27 +246,6 @@ struct SettingsView: View {
                         .buttonStyle(.plain)
                         .focused($sideFocus, equals: section)
                     }
-                    if store.isGuestMode {
-                        // Guest-mode end button, always reachable
-                        // from the section list (item 1).
-                        Button {
-                            store.exitGuestMode()
-                            statusMessage = store.tr(
-                                "انتهى وضع الضيف",
-                                "Guest mode ended")
-                        } label: {
-                            Label(store.tr("إنهاء وضع الضيف",
-                                           "Exit Guest Mode"),
-                                  systemImage: "person.crop.circle.badge.xmark")
-                                .font(scaledFont(
-                                    SettingsMetrics.labelSize,
-                                    weight: .bold))
-                                .frame(maxWidth: .infinity,
-                                       minHeight: 44,
-                                       alignment: .leading)
-                        }
-                        .padding(.top, 18)
-                    }
                     if let statusMessage {
                         Text(statusMessage)
                             .foregroundColor(store.palette.accent)
@@ -267,13 +262,7 @@ struct SettingsView: View {
         }
         .frame(width: SettingsMetrics.sidebarWidth)
         .frame(maxHeight: .infinity)
-        .background(
-            .ultraThinMaterial.opacity(0.45),
-            in: RoundedRectangle(cornerRadius: 24,
-                                 style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .stroke(Color.white.opacity(0.08), lineWidth: 1))
+        .frostedGlass(cornerRadius: 24, opacity: 0.45)
         .focusSection()
         // Arrow back from the content lands on the selected
         // section row, never on whichever row is geometrically
@@ -281,9 +270,17 @@ struct SettingsView: View {
         // section and lose the user's place).
         .defaultFocus($sideFocus, selectedSection)
         .onChange(of: sideFocus) { _, focused in
-            // Browsing the list previews the section,
-            // like Apple TV Settings.
-            if let focused { selectedSection = focused }
+            // Browsing the list previews the section, like
+            // Apple TV Settings. Deferred out of the focus
+            // update itself (see onAppear note); the guard
+            // drops previews the cursor already moved past.
+            guard let focused, focused != selectedSection
+            else { return }
+            DispatchQueue.main.async {
+                if sideFocus == focused {
+                    selectedSection = focused
+                }
+            }
         }
     }
 
@@ -325,8 +322,7 @@ struct SettingsView: View {
             // has no controls: the empty ID matches nothing and
             // focus simply stays in the section list.
             .defaultFocus($contentFocus,
-                          entryFocusID(selectedSection) ?? "",
-                          priority: .userInitiated)
+                          entryFocusID(selectedSection) ?? "")
             .onChange(of: selectedSection) { _, section in
                 // Restore the remembered row's scroll position,
                 // or start a first visit at the top. Async so
@@ -498,16 +494,9 @@ struct SettingsView: View {
         .padding(.horizontal, 26)
         .padding(.vertical, 18)
         .frame(minHeight: SettingsMetrics.rowMinHeight)
-        .background(
-            RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius,
-                             style: .continuous)
-                .fill(store.palette.surface)
-                .overlay(
-                    RoundedRectangle(
-                        cornerRadius: SettingsMetrics.cardRadius,
-                        style: .continuous)
-                        .stroke(Color.white.opacity(0.07),
-                                lineWidth: 1)))
+        .frostedGlass(
+            cornerRadius: SettingsMetrics.cardRadius,
+            opacity: 0.55)
         .id(resolvedFocusID)
     }
 
@@ -576,17 +565,9 @@ struct SettingsView: View {
             .frame(width: SettingsMetrics.valueChipWidth,
                    alignment: .leading)
             .frame(minHeight: SettingsMetrics.chipMinHeight)
-            .background(
-                RoundedRectangle(
-                    cornerRadius: SettingsMetrics.chipRadius,
-                    style: .continuous)
-                    .fill(Color.white.opacity(0.08))
-                    .overlay(
-                        RoundedRectangle(
-                            cornerRadius: SettingsMetrics.chipRadius,
-                            style: .continuous)
-                            .stroke(Color.white.opacity(0.14),
-                                    lineWidth: 1)))
+            .frostedGlass(
+                cornerRadius: SettingsMetrics.chipRadius,
+                opacity: 0.55)
         }
         .buttonStyle(WamdaFocusButtonStyle(
             cornerRadius: SettingsMetrics.chipRadius, scale: 1.03))
@@ -598,40 +579,6 @@ struct SettingsView: View {
     private var profilesSection: some View {
         VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             sectionTitle("الملفات الشخصية", "Profiles")
-            if store.isGuestMode {
-                // Guest-mode end button (item 1): also in the
-                // section list, so it is reachable from anywhere
-                // in Settings.
-                HStack(spacing: 24) {
-                    Label(store.tr(
-                        "وضع الضيف مفعّل — ما ينحفظ تاريخ ولا قائمة ولا تقييم",
-                        "Guest mode is on — no history, list, or ratings saved"),
-                          systemImage: "person.crop.circle.badge.questionmark")
-                        .font(scaledFont(SettingsMetrics.labelSize,
-                                         weight: .semibold))
-                        .foregroundColor(store.palette.primaryText)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity,
-                               alignment: .leading)
-                    Button(store.tr("إنهاء وضع الضيف",
-                                    "Exit Guest Mode")) {
-                        store.exitGuestMode()
-                        statusMessage = store.tr(
-                            "انتهى وضع الضيف", "Guest mode ended")
-                    }
-                    .focused($contentFocus,
-                             equals: "profiles.guestExit")
-                    .id("profiles.guestExit")
-                }
-                .padding(.horizontal, 26)
-                .padding(.vertical, 18)
-                .frame(minHeight: SettingsMetrics.rowMinHeight)
-                .background(
-                    RoundedRectangle(
-                        cornerRadius: SettingsMetrics.cardRadius,
-                        style: .continuous)
-                        .fill(store.palette.surface))
-            }
             HStack(spacing: 24) {
                 ForEach(store.profiles) { profile in
                     Button {
@@ -651,11 +598,9 @@ struct SettingsView: View {
                         .foregroundColor(store.palette.primaryText)
                         .padding(24)
                         .frame(minWidth: 168)
-                        .background(
-                            RoundedRectangle(
-                                cornerRadius: SettingsMetrics.cardRadius,
-                                style: .continuous)
-                                .fill(store.palette.surface))
+                        .frostedGlass(
+                            cornerRadius: SettingsMetrics.cardRadius,
+                            opacity: 0.55)
                     }
                     // Explicit style: profile cards are not chips.
                     .buttonStyle(WamdaFocusButtonStyle(
@@ -730,11 +675,9 @@ struct SettingsView: View {
                         }
                         .padding(14)
                         .frame(maxWidth: .infinity)
-                        .background(
-                            RoundedRectangle(
-                                cornerRadius: SettingsMetrics.cardRadius,
-                                style: .continuous)
-                                .fill(store.palette.surface))
+                        .frostedGlass(
+                            cornerRadius: SettingsMetrics.cardRadius,
+                            opacity: 0.55)
                     }
                     .buttonStyle(WamdaFocusButtonStyle(
                         cornerRadius: SettingsMetrics.cardRadius,
@@ -1093,17 +1036,9 @@ struct SettingsView: View {
                 .padding(.horizontal, 26)
                 .padding(.vertical, 18)
                 .frame(minHeight: SettingsMetrics.rowMinHeight)
-                .background(
-                    RoundedRectangle(
-                        cornerRadius: SettingsMetrics.cardRadius,
-                        style: .continuous)
-                        .fill(store.palette.surface)
-                        .overlay(
-                            RoundedRectangle(
-                                cornerRadius: SettingsMetrics.cardRadius,
-                                style: .continuous)
-                                .stroke(Color.white.opacity(0.07),
-                                        lineWidth: 1)))
+                .frostedGlass(
+                    cornerRadius: SettingsMetrics.cardRadius,
+                    opacity: 0.55)
                 .id("home.homeRow.\(rowConfig.id)")
             }
         }
@@ -1533,16 +1468,9 @@ struct SettingsView: View {
         .padding(.horizontal, 26)
         .padding(.vertical, 22)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius,
-                             style: .continuous)
-                .fill(store.palette.surface)
-                .overlay(
-                    RoundedRectangle(
-                        cornerRadius: SettingsMetrics.cardRadius,
-                        style: .continuous)
-                        .stroke(Color.white.opacity(0.07),
-                                lineWidth: 1)))
+        .frostedGlass(
+            cornerRadius: SettingsMetrics.cardRadius,
+            opacity: 0.55)
         .id("accounts.debrid.\(provider.rawValue)")
     }
 
@@ -1638,17 +1566,9 @@ struct SettingsView: View {
                     .padding(.horizontal, 26)
                     .padding(.vertical, 18)
                     .frame(minHeight: SettingsMetrics.rowMinHeight)
-                    .background(
-                        RoundedRectangle(
-                            cornerRadius: SettingsMetrics.cardRadius,
-                            style: .continuous)
-                            .fill(store.palette.surface)
-                            .overlay(
-                                RoundedRectangle(
-                                    cornerRadius: SettingsMetrics.cardRadius,
-                                    style: .continuous)
-                                    .stroke(Color.white.opacity(0.07),
-                                            lineWidth: 1)))
+                    .frostedGlass(
+                        cornerRadius: SettingsMetrics.cardRadius,
+                        opacity: 0.55)
                 }
             }
         }
@@ -1896,16 +1816,9 @@ struct SettingsView: View {
         .padding(.horizontal, 26)
         .padding(.vertical, 18)
         .frame(minHeight: SettingsMetrics.rowMinHeight)
-        .background(
-            RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius,
-                             style: .continuous)
-                .fill(store.palette.surface)
-                .overlay(
-                    RoundedRectangle(
-                        cornerRadius: SettingsMetrics.cardRadius,
-                        style: .continuous)
-                        .stroke(Color.white.opacity(0.07),
-                                lineWidth: 1)))
+        .frostedGlass(
+            cornerRadius: SettingsMetrics.cardRadius,
+            opacity: 0.55)
     }
 
     // MARK: About & open-source licenses
@@ -2672,7 +2585,7 @@ extension SettingsView {
             where: { $0.hex == store.settings.accentHex }) {
             return preset.name
         }
-        return store.settings.accentHex
+        return store.settings.accentHexOrDefault
     }
 
     var backgroundLabel: String {
@@ -2987,19 +2900,12 @@ extension SettingsView {
             }
             .padding(22)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(
-                    cornerRadius: SettingsMetrics.cardRadius,
-                    style: .continuous)
-                    .fill(store.palette.surface)
-                    .overlay(
-                        RoundedRectangle(
-                            cornerRadius: SettingsMetrics.cardRadius,
-                            style: .continuous)
-                            .stroke(isSelected
-                                    ? store.palette.accent
-                                    : Color.white.opacity(0.08),
-                                    lineWidth: isSelected ? 4 : 1)))
+            .frostedGlass(
+                cornerRadius: SettingsMetrics.cardRadius,
+                opacity: 0.55,
+                strokeColor: isSelected
+                    ? store.palette.accent : nil,
+                strokeWidth: isSelected ? 4 : 1.5)
         }
         .buttonStyle(WamdaFocusButtonStyle(
             cornerRadius: SettingsMetrics.cardRadius, scale: 1.02))
@@ -3029,11 +2935,9 @@ extension SettingsView {
                             .padding(.horizontal, 24)
                             .padding(.vertical, 14)
                             .frame(minHeight: SettingsMetrics.chipMinHeight)
-                            .background(
-                                RoundedRectangle(
-                                    cornerRadius: SettingsMetrics.chipRadius,
-                                    style: .continuous)
-                                    .fill(Color.white.opacity(0.08)))
+                            .frostedGlass(
+                                cornerRadius: SettingsMetrics.chipRadius,
+                                opacity: 0.55)
                     }
                     .buttonStyle(WamdaFocusButtonStyle(
                         cornerRadius: SettingsMetrics.chipRadius,
@@ -3051,7 +2955,8 @@ extension SettingsView {
         // on open; Close stays one up-press away in the header.
         .focusScope(popupFocusScope)
         .buttonStyle(SettingsChipButtonStyle())
-        .background(store.palette.background)
+        .frostedGlass(cornerRadius: 28, opacity: 0.72)
+        .presentationBackground(.clear)
         .foregroundColor(store.palette.primaryText)
     }
 
@@ -3730,21 +3635,14 @@ extension SettingsView {
             .padding(.vertical, 18)
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(minHeight: SettingsMetrics.rowMinHeight)
-            .background(
-                RoundedRectangle(
-                    cornerRadius: SettingsMetrics.chipRadius,
-                    style: .continuous)
-                    .fill(selected
-                          ? store.palette.accent.opacity(0.14)
-                          : store.palette.surface)
-                    .overlay(
-                        RoundedRectangle(
-                            cornerRadius: SettingsMetrics.chipRadius,
-                            style: .continuous)
-                            .stroke(selected
-                                    ? store.palette.accent
-                                    : Color.clear,
-                                    lineWidth: 3)))
+            .frostedGlass(
+                cornerRadius: SettingsMetrics.chipRadius,
+                opacity: 0.55,
+                tint: selected
+                    ? store.palette.accent.opacity(0.14) : nil,
+                strokeColor: selected
+                    ? store.palette.accent : nil,
+                strokeWidth: selected ? 3 : 1.5)
         }
         .buttonStyle(WamdaFocusButtonStyle(
             cornerRadius: SettingsMetrics.chipRadius, scale: 1.02))
@@ -3782,21 +3680,14 @@ extension SettingsView {
             .padding(.vertical, 18)
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(minHeight: SettingsMetrics.rowMinHeight)
-            .background(
-                RoundedRectangle(
-                    cornerRadius: SettingsMetrics.chipRadius,
-                    style: .continuous)
-                    .fill(selected
-                          ? store.palette.accent.opacity(0.14)
-                          : store.palette.surface)
-                    .overlay(
-                        RoundedRectangle(
-                            cornerRadius: SettingsMetrics.chipRadius,
-                            style: .continuous)
-                            .stroke(selected
-                                    ? store.palette.accent
-                                    : Color.clear,
-                                    lineWidth: 3)))
+            .frostedGlass(
+                cornerRadius: SettingsMetrics.chipRadius,
+                opacity: 0.55,
+                tint: selected
+                    ? store.palette.accent.opacity(0.14) : nil,
+                strokeColor: selected
+                    ? store.palette.accent : nil,
+                strokeWidth: selected ? 3 : 1.5)
         }
         .buttonStyle(WamdaFocusButtonStyle(
             cornerRadius: SettingsMetrics.chipRadius, scale: 1.02))
@@ -3861,21 +3752,14 @@ extension SettingsView {
                 .padding(.vertical, 18)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(minHeight: SettingsMetrics.rowMinHeight)
-                .background(
-                    RoundedRectangle(
-                        cornerRadius: SettingsMetrics.chipRadius,
-                        style: .continuous)
-                        .fill(selected
-                              ? store.palette.accent.opacity(0.14)
-                              : store.palette.surface)
-                        .overlay(
-                            RoundedRectangle(
-                                cornerRadius: SettingsMetrics.chipRadius,
-                                style: .continuous)
-                                .stroke(selected
-                                        ? store.palette.accent
-                                        : Color.clear,
-                                        lineWidth: 3)))
+                .frostedGlass(
+                    cornerRadius: SettingsMetrics.chipRadius,
+                    opacity: 0.55,
+                    tint: selected
+                        ? store.palette.accent.opacity(0.14) : nil,
+                    strokeColor: selected
+                        ? store.palette.accent : nil,
+                    strokeWidth: selected ? 3 : 1.5)
             }
             .buttonStyle(WamdaFocusButtonStyle(
                 cornerRadius: SettingsMetrics.chipRadius, scale: 1.02))
@@ -4010,17 +3894,9 @@ private struct SettingsChipButtonStyle: ButtonStyle {
                 .padding(.horizontal, 28)
                 .padding(.vertical, 14)
                 .frame(minHeight: SettingsMetrics.chipMinHeight)
-                .background(
-                    RoundedRectangle(
-                        cornerRadius: SettingsMetrics.chipRadius,
-                        style: .continuous)
-                        .fill(Color.white.opacity(0.08))
-                        .overlay(
-                            RoundedRectangle(
-                                cornerRadius: SettingsMetrics.chipRadius,
-                                style: .continuous)
-                                .stroke(Color.white.opacity(0.14),
-                                        lineWidth: 1)))
+                .frostedGlass(
+                    cornerRadius: SettingsMetrics.chipRadius,
+                    opacity: 0.55)
                 .overlay(
                     RoundedRectangle(
                         cornerRadius: SettingsMetrics.chipRadius,

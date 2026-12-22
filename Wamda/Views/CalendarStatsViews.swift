@@ -105,8 +105,7 @@ struct CalendarView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(28)
-        .background(store.palette.surface)
-        .cornerRadius(24)
+        .frostedGlass(cornerRadius: 24)
     }
 
     @MainActor
@@ -141,8 +140,7 @@ struct CalendarView: View {
                 Spacer()
             }
             .padding(28)
-            .background(store.palette.surface)
-            .cornerRadius(24)
+            .frostedGlass(cornerRadius: 24)
         }
         .buttonStyle(WamdaFocusButtonStyle(cornerRadius: 24,
                                            scale: 1.03))
@@ -301,8 +299,7 @@ struct StatsView: View {
                         .foregroundColor(store.palette.primaryText)
                         .padding(.horizontal, 28)
                         .padding(.vertical, 20)
-                        .background(store.palette.surface)
-                        .cornerRadius(24)
+                        .frostedGlass(cornerRadius: 24)
                         .cardFocusScale(
                             cornerRadius: 24,
                             ringColor: store.palette.accent)
@@ -404,8 +401,7 @@ struct StatsView: View {
         }
         .frame(maxWidth: .infinity, minHeight: 220)
         .padding(28)
-        .background(store.palette.surface)
-        .cornerRadius(24)
+        .frostedGlass(cornerRadius: 24)
         .cardFocusScale(cornerRadius: 24,
                         ringColor: store.palette.accent)
     }

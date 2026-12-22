@@ -2,6 +2,8 @@ import SwiftUI
 
 /// 4-digit PIN entry for profile switching / kids settings unlock.
 /// tvOS-friendly: big digit buttons driven by the remote.
+/// Presented as a transparent frosted-glass card (top-bar style)
+/// over the current screen, never an opaque black sheet.
 struct PINEntryView: View {
     @EnvironmentObject private var store: AppStore
     let challenge: AppStore.PINChallenge
@@ -56,8 +58,8 @@ struct PINEntryView: View {
                     } label: {
                         Text(store.tr("مسح", "Clear"))
                             .frame(width: 150, height: 96)
-                            .background(store.palette.surface)
-                            .cornerRadius(18)
+                            .frostedGlass(cornerRadius: 18,
+                                          opacity: 0.55)
                     }
                     digitButton("0")
                     Button {
@@ -66,8 +68,8 @@ struct PINEntryView: View {
                     } label: {
                         Text(store.tr("إلغاء", "Cancel"))
                             .frame(width: 150, height: 96)
-                            .background(store.palette.surface)
-                            .cornerRadius(18)
+                            .frostedGlass(cornerRadius: 18,
+                                          opacity: 0.55)
                     }
                 }
             }
@@ -76,11 +78,14 @@ struct PINEntryView: View {
             .buttonStyle(WamdaFocusButtonStyle(cornerRadius: 18,
                                                scale: 1.06))
         }
+        .padding(.horizontal, 72)
+        .padding(.vertical, 56)
+        .frostedGlass(cornerRadius: 32, opacity: 0.72)
         .padding(.horizontal, 90)
         .padding(.vertical, 60)
         .defaultFocus($focusedDigit, "5")
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(store.palette.background.ignoresSafeArea())
+        .presentationBackground(.clear)
     }
 
     private func digitButton(_ digit: String) -> some View {
@@ -99,78 +104,115 @@ struct PINEntryView: View {
         } label: {
             Text(digit)
                 .frame(width: 150, height: 96)
-                .background(store.palette.surface)
-                .cornerRadius(18)
+                .frostedGlass(cornerRadius: 18, opacity: 0.55)
         }
         .focused($focusedDigit, equals: digit)
     }
 }
 
-/// Profile switcher sheet (from the profile chip in navigation).
+/// Profile switcher sheet (from the profile chip in navigation):
+/// "choose another profile" -- lists every OTHER profile as a
+/// frosted-glass card on one transparent frosted-glass panel
+/// (top-bar style), with the current profile named in the
+/// header. No guest mode.
 struct ProfileSwitcherView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
+    /// Every profile except the active one.
+    private var otherProfiles: [Profile] {
+        store.profiles.filter { $0.id != store.activeProfileID }
+    }
+
     var body: some View {
         VStack(spacing: 36) {
-            Text(store.tr("بدّل الملف الشخصي", "Switch Profile"))
-                .font(.system(size: 52, weight: .bold))
-                .foregroundColor(store.palette.primaryText)
-            HStack(spacing: 32) {
-                ForEach(store.profiles) { profile in
-                    Button {
-                        dismiss()
-                        store.requestSwitchProfile(to: profile.id)
-                    } label: {
-                        VStack(spacing: 14) {
-                            ProfileAvatarView(avatar: profile.avatar,
-                                              size: 150)
-                            Text(profile.name)
-                                .font(.system(size: 30, weight: .semibold))
-                            HStack(spacing: 10) {
-                                if profile.isKidsProfile {
-                                    Label(store.tr("أطفال", "Kids"),
-                                          systemImage: "figure.child")
-                                }
-                                if ProfileSecurity.hasPIN(
-                                    profileID: profile.id) {
-                                    Image(systemName: "lock.fill")
-                                }
-                            }
-                            .font(.system(size: 23))
-                            .foregroundColor(store.palette.secondaryText)
-                        }
-                        .foregroundColor(
-                            profile.id == store.activeProfileID
-                                ? store.palette.accent
-                                : store.palette.primaryText)
-                        .padding(28)
-                        .background(store.palette.surface)
-                        .cornerRadius(24)
-                    }
-                    .buttonStyle(WamdaFocusButtonStyle(
-                        cornerRadius: 24, scale: 1.05))
+            VStack(spacing: 12) {
+                Text(store.tr("اختر ملفًا آخر",
+                              "Choose Another Profile"))
+                    .font(.system(size: 52, weight: .bold))
+                    .foregroundColor(store.palette.primaryText)
+                HStack(spacing: 14) {
+                    ProfileAvatarView(
+                        avatar: store.activeProfile.avatar, size: 44)
+                    Text(store.tr(
+                        "الملف الحالي: \(store.activeProfile.name)",
+                        "Current profile: \(store.activeProfile.name)"))
+                        .font(.system(size: 27, weight: .medium))
+                        .foregroundColor(store.palette.secondaryText)
                 }
             }
-            Button {
-                dismiss()
-                store.enterGuestMode()
-            } label: {
-                Label(store.tr(
-                    "وضع الضيف — بدون حفظ تاريخ أو قائمة",
-                    "Guest Mode — no history or list saved"),
-                    systemImage: "person.crop.circle.badge.questionmark")
-                    .font(.system(size: 28, weight: .semibold))
-                    .foregroundColor(store.palette.accent)
+
+            if otherProfiles.isEmpty {
+                Text(store.tr(
+                    "ما في ملفات ثانية بعد — أضف ملفًا جديدًا من الإعدادات ← الملفات الشخصية.",
+                    "No other profiles yet — add one in Settings > Profiles."))
+                    .font(.system(size: 28))
+                    .foregroundColor(store.palette.secondaryText)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 900)
+            } else {
+                // Scrolls horizontally when there are more
+                // profiles than fit, instead of overflowing.
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 32) {
+                        ForEach(otherProfiles) { profile in
+                            profileCard(profile)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 12)
+                }
+                .focusSection()
             }
+
             Button(store.tr("إلغاء", "Cancel")) { dismiss() }
-                .font(.system(size: 28))
+                .font(.system(size: 28, weight: .semibold))
+                .foregroundColor(store.palette.primaryText)
+                .padding(.horizontal, 36)
+                .padding(.vertical, 16)
+                .frostedGlass(cornerRadius: 16, opacity: 0.55)
         }
         .buttonStyle(WamdaFocusButtonStyle(cornerRadius: 16,
                                            scale: 1.06))
+        .padding(.horizontal, 72)
+        .padding(.vertical, 56)
+        .frostedGlass(cornerRadius: 32, opacity: 0.72)
         .padding(.horizontal, 90)
         .padding(.vertical, 60)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(store.palette.background.ignoresSafeArea())
+        .presentationBackground(.clear)
+    }
+
+    private func profileCard(_ profile: Profile) -> some View {
+        Button {
+            dismiss()
+            // Deferred so the sheet dismissal and a possible PIN
+            // sheet never fight over presentation in one update.
+            DispatchQueue.main.async {
+                store.requestSwitchProfile(to: profile.id)
+            }
+        } label: {
+            VStack(spacing: 14) {
+                ProfileAvatarView(avatar: profile.avatar, size: 150)
+                Text(profile.name)
+                    .font(.system(size: 30, weight: .semibold))
+                HStack(spacing: 10) {
+                    if profile.isKidsProfile {
+                        Label(store.tr("أطفال", "Kids"),
+                              systemImage: "figure.child")
+                    }
+                    if ProfileSecurity.hasPIN(profileID: profile.id) {
+                        Image(systemName: "lock.fill")
+                    }
+                }
+                .font(.system(size: 23))
+                .foregroundColor(store.palette.secondaryText)
+            }
+            .foregroundColor(store.palette.primaryText)
+            .padding(28)
+            .frostedGlass(cornerRadius: 24, opacity: 0.55)
+        }
+        .buttonStyle(WamdaFocusButtonStyle(
+            cornerRadius: 24, scale: 1.05))
     }
 }

@@ -556,7 +556,11 @@ struct CustomizationSettings: Codable, Hashable {
     // Language & appearance
     var language: AppLanguage = .arabic
     var theme: AppTheme = .dark
-    var accentHex: String = "#FFB43C"          // Wamda amber
+    /// Optional (nil = Wamda amber default) so presets/imports
+    /// that carry no accent decode cleanly; see `accentHexOrDefault`.
+    var accentHex: String? = "#FFB43C"         // Wamda amber
+    /// Non-optional accent for rendering/labels.
+    var accentHexOrDefault: String { accentHex ?? "#FFB43C" }
     var backgroundHex: String? = nil           // nil = theme default
     var navigationStyle: NavigationStyle = .topBar
     var posterShape: PosterShape = .portrait
@@ -788,7 +792,7 @@ struct CustomizationSettings: Codable, Hashable {
         let d = CustomizationSettings()
         language = c.tolerant(AppLanguage.self, forKey: .language, default: d.language)
         theme = c.tolerant(AppTheme.self, forKey: .theme, default: d.theme)
-        accentHex = c.tolerant(String.self, forKey: .accentHex, default: d.accentHex)
+        accentHex = c.tolerantOptional(String.self, forKey: .accentHex) ?? d.accentHex
         backgroundHex = c.tolerantOptional(String.self, forKey: .backgroundHex)
         navigationStyle = c.tolerant(NavigationStyle.self, forKey: .navigationStyle, default: d.navigationStyle)
         posterShape = c.tolerant(PosterShape.self, forKey: .posterShape, default: d.posterShape)
@@ -1506,7 +1510,7 @@ struct ThemePalette {
     init(settings: CustomizationSettings) {
         let theme = settings.effectiveTheme()
         self.theme = theme
-        accent = Color(hex: settings.accentHex) ?? .orange
+        accent = Color(hex: settings.accentHexOrDefault) ?? .orange
         primaryText = .white
         focusTextColor = .white
         focusRingColor = accent
