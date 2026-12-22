@@ -36,6 +36,13 @@ struct SettingsView: View {
     @State private var selectedSection: SettingsSection = .profiles
     @State private var didInitialSection = false
     @FocusState private var sideFocus: SettingsSection?
+    /// Focus inside the content pane, addressed by stable string IDs
+    /// (first control per section + text-size stepper neighbours).
+    /// Lets Select on a section move focus into its content, and
+    /// lets the text-size stepper hand focus back up/down.
+    @FocusState private var contentFocus: String?
+    /// Two-step import guard: first press arms, second confirms.
+    @State private var importArmed = false
 
     var body: some View {
         if store.activeProfile.isKidsProfile
@@ -66,6 +73,8 @@ struct SettingsView: View {
                 store.requestUnlockSettings()
             }
             .font(.system(size: 30, weight: .semibold))
+            .buttonStyle(WamdaFocusButtonStyle(
+                cornerRadius: 16, scale: 1.04))
         }
         .padding(60)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -84,6 +93,12 @@ struct SettingsView: View {
                 .background(Color.white.opacity(0.08))
             sectionContent
         }
+        // Every button without an explicit style inherits this:
+        // focus = gentle scale + accent ring only. The tvOS default
+        // big white highlight never appears in Settings, and the
+        // accent touches the cursor, never the text under it.
+        .buttonStyle(WamdaFocusButtonStyle(
+            cornerRadius: 18, scale: 1.03))
         .sheet(item: $activePopup) { popup in
             popupView(popup)
         }
@@ -92,19 +107,28 @@ struct SettingsView: View {
                let target = SettingsSection(rawValue: requested) {
                 selectedSection = target
                 store.requestedSettingsSection = nil
-            } else if !didInitialSection, store.addons.isEmpty {
-                // First run: land on Add-ons, the one section that
-                // makes the app show content.
-                selectedSection = .addons
+                sideFocus = target
+            } else if !didInitialSection {
+                if store.addons.isEmpty {
+                    // First run: land on Add-ons, the one section
+                    // that makes the app show content.
+                    selectedSection = .addons
+                }
+                sideFocus = selectedSection
             }
+            // Later appearances (screensaver dismissed, auto-theme
+            // tick, returning from a sheet) deliberately do NOT
+            // reset focus: wherever the cursor was in Settings is
+            // where it stays. Idle must never jump focus to Home
+            // or back to the section list from inside Settings.
             didInitialSection = true
-            sideFocus = selectedSection
         }
         .onChange(of: store.requestedSettingsSection) { _, requested in
             if let requested,
                let target = SettingsSection(rawValue: requested) {
                 selectedSection = target
                 store.requestedSettingsSection = nil
+                sideFocus = target
             }
         }
     }
@@ -122,6 +146,13 @@ struct SettingsView: View {
                 ForEach(SettingsSection.allCases) { section in
                     Button {
                         selectedSection = section
+                        // Pressing a section moves focus into its
+                        // content (first control), so the content
+                        // pane scrolls with the arrows immediately
+                        // instead of needing a lucky right-press.
+                        if let first = firstContentFocusID(section) {
+                            contentFocus = first
+                        }
                     } label: {
                         SettingsSectionLabel(
                             symbol: section.symbol,
@@ -137,6 +168,31 @@ struct SettingsView: View {
                         // like Apple TV Settings.
                         if let focused { selectedSection = focused }
                     }
+                }
+                if store.isGuestMode {
+                    // Guest-mode end button, always reachable from
+                    // the section list (item 1).
+                    Button {
+                        store.exitGuestMode()
+                        statusMessage = store.tr(
+                            "انتهى وضع الضيف",
+                            "Guest mode ended")
+                    } label: {
+                        Label(store.tr("إنهاء وضع الضيف",
+                                       "Exit Guest Mode"),
+                              systemImage: "person.crop.circle.badge.xmark")
+                            .font(.system(size: 27, weight: .bold))
+                            .foregroundColor(store.palette.primaryText)
+                            .padding(.horizontal, 22)
+                            .padding(.vertical, 16)
+                            .frame(maxWidth: .infinity,
+                                   alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 18,
+                                                 style: .continuous)
+                                    .fill(store.palette.surface))
+                    }
+                    .padding(.top, 18)
                 }
                 if let statusMessage {
                     Text(statusMessage)
@@ -156,8 +212,13 @@ struct SettingsView: View {
 
     @MainActor
     private var sectionContent: some View {
+        ScrollViewReader { proxy in
         ScrollView {
-            VStack(alignment: .leading, spacing: 36) {
+            VStack(alignment: .leading, spacing: 24) {
+                // Scroll anchor: every section starts at its top,
+                // even when focus enters mid-list on first visit.
+                Color.clear.frame(height: 1)
+                    .id("settingsContentTop")
                 switch selectedSection {
                 case .profiles: profilesSection
                 case .appearance: appearanceSection
@@ -174,11 +235,50 @@ struct SettingsView: View {
                 }
             }
             .padding(.horizontal, 56)
-            .padding(.vertical, 48)
+            .padding(.vertical, 40)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .id(selectedSection)
         .focusSection()
+        .onChange(of: selectedSection) { _, _ in
+            proxy.scrollTo("settingsContentTop", anchor: .top)
+        }
+        }
+    }
+
+    /// First focusable control of a section, for Select-to-enter.
+    /// Sections whose first control carries no tag return nil and
+    /// focus simply stays in the section list.
+    @MainActor
+    private func firstContentFocusID(
+        _ section: SettingsSection) -> String? {
+        switch section {
+        case .appearance: return "first.appearance"
+        case .layout: return "first.layout"
+        case .detail: return "first.detail"
+        case .playback: return "first.playback"
+        case .extras: return "first.extras"
+        case .accounts: return "first.accounts"
+        case .home: return "first.home"
+        case .sync: return "first.sync"
+        case .addons: return "first.addons"
+        case .importExport: return "first.importExport"
+        case .profiles, .about:
+            // Profiles' first controls are the profile buttons
+            // themselves (right-arrow entry); About has none.
+            return nil
+        }
+    }
+
+    /// Settings chrome font: chosen UI font + numeric text size.
+    /// Clamped so 30% / 200% cannot make Settings itself unusable;
+    /// the text-size preview line shows the exact scale.
+    @MainActor
+    private func scaledFont(_ base: CGFloat,
+                            weight: Font.Weight = .regular) -> Font {
+        let scale = min(max(store.settings.textScale, 0.65), 1.5)
+        return store.settings.fontChoice.font(
+            size: base * scale, weight: weight)
     }
 
     // MARK: Binding helper
@@ -215,15 +315,18 @@ struct SettingsView: View {
         )
     }
 
+    /// Trailer-delay choice as a popup row (choices appear only
+    /// after pressing the setting; current value on the row).
     @MainActor
-    private var trailerPreviewDelayPicker: some View {
-        Picker("", selection: trailerPreviewDelayBinding) {
-            ForEach(TrailerPreviewDelay.allCases) { delay in
-                Text(store.tr(delay.labelArabic,
-                              delay.labelEnglish)).tag(delay)
-            }
-        }
-        .labelsHidden()
+    private func trailerPreviewDelayRow(
+        description: (String, String)? = nil) -> some View {
+        popupRow("معاينة الإعلان عند التركيز",
+                 "Trailer Preview on Focus",
+                 value: store.tr(
+                    store.settings.trailerPreviewDelay.labelArabic,
+                    store.settings.trailerPreviewDelay.labelEnglish),
+                 description: description,
+                 popup: .trailerDelay)
     }
 
     @MainActor
@@ -233,9 +336,9 @@ struct SettingsView: View {
                 .fill(store.palette.accent)
                 .frame(width: 8, height: 44)
             Text(store.tr(arabic, english))
-                .font(.system(size: 42, weight: .bold,
-                              design: store.settings.fontChoice.design))
+                .font(scaledFont(40, weight: .bold))
                 .foregroundColor(store.palette.primaryText)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -246,22 +349,22 @@ struct SettingsView: View {
         HStack(alignment: .top, spacing: 32) {
             VStack(alignment: .leading, spacing: 6) {
                 Text(store.tr(arabic, english))
-                    .font(.system(size: 28, weight: .medium))
+                    .font(scaledFont(28, weight: .medium))
                     .foregroundColor(store.palette.primaryText)
                     .fixedSize(horizontal: false, vertical: true)
                 if let description {
                     Text(store.tr(description.0, description.1))
-                        .font(.system(size: 23))
+                        .font(scaledFont(23))
                         .foregroundColor(store.palette.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .frame(minWidth: 420, maxWidth: 620, alignment: .leading)
+            .frame(minWidth: 400, maxWidth: 600, alignment: .leading)
             content()
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 28)
-        .padding(.vertical, 18)
+        .padding(.horizontal, 26)
+        .padding(.vertical, 16)
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(store.palette.surface)
@@ -277,7 +380,7 @@ struct SettingsView: View {
     private func note(_ arabic: String, _ english: String) -> some View {
         Text(store.tr(arabic, english))
             .foregroundColor(store.palette.secondaryText)
-            .font(.system(size: 25))
+            .font(scaledFont(25))
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -285,7 +388,7 @@ struct SettingsView: View {
     @MainActor
     private func subheader(_ arabic: String, _ english: String) -> some View {
         Text(store.tr(arabic, english))
-            .font(.system(size: 32, weight: .bold))
+            .font(scaledFont(31, weight: .bold))
             .foregroundColor(store.palette.primaryText)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.top, 10)
@@ -297,31 +400,58 @@ struct SettingsView: View {
     private func popupRow(_ arabic: String, _ english: String,
                           value: String,
                           description: (String, String)? = nil,
-                          popup: SettingsPopup) -> some View {
+                          popup: SettingsPopup,
+                          focusID: String? = nil,
+                          isDisabled: Bool = false) -> some View {
         row(arabic, english, description: description) {
-            Button {
-                activePopup = popup
-            } label: {
-                HStack(spacing: 14) {
-                    Text(value)
-                        .font(.system(size: 27, weight: .semibold))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 20, weight: .bold))
-                }
-                .foregroundColor(store.palette.primaryText)
-                .padding(.horizontal, 26)
-                .padding(.vertical, 16)
-                .background(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color.white.opacity(0.10))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16,
-                                             style: .continuous)
-                                .stroke(store.palette.accent.opacity(0.5),
-                                        lineWidth: 2)))
+            popupRowButton(value: value, popup: popup,
+                           focusID: focusID)
+                .disabled(isDisabled)
+                .opacity(isDisabled ? 0.45 : 1)
+        }
+    }
+
+    /// The value button on a popup row. Same size on every row so
+    /// Appearance & Language (and every other section) reads as one
+    /// consistent list — no oversized options. Focus is scale +
+    /// accent ring (WamdaFocusButtonStyle); the resting border is
+    /// neutral so the accent stays on the cursor only.
+    @MainActor
+    @ViewBuilder
+    private func popupRowButton(value: String,
+                                popup: SettingsPopup,
+                                focusID: String?) -> some View {
+        let button = Button {
+            activePopup = popup
+        } label: {
+            HStack(spacing: 14) {
+                Text(value)
+                    .font(scaledFont(26, weight: .semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundColor(store.palette.secondaryText)
             }
-            .buttonStyle(.plain)
+            .foregroundColor(store.palette.primaryText)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 14)
+            .frame(minWidth: 360, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.white.opacity(0.08))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16,
+                                         style: .continuous)
+                            .stroke(Color.white.opacity(0.14),
+                                    lineWidth: 1)))
+        }
+        .buttonStyle(WamdaFocusButtonStyle(
+            cornerRadius: 16, scale: 1.03))
+        if let focusID {
+            button.focused($contentFocus, equals: focusID)
+        } else {
+            button
         }
     }
 
@@ -331,6 +461,29 @@ struct SettingsView: View {
     private var profilesSection: some View {
         VStack(alignment: .leading, spacing: 24) {
             sectionTitle("الملفات الشخصية", "Profiles")
+            if store.isGuestMode {
+                // Guest-mode end button (item 1): also in the
+                // section list, so it is reachable from anywhere
+                // in Settings.
+                HStack(spacing: 24) {
+                    Label(store.tr(
+                        "وضع الضيف مفعّل — ما ينحفظ تاريخ ولا قائمة ولا تقييم",
+                        "Guest mode is on — no history, list, or ratings saved"),
+                          systemImage: "person.crop.circle.badge.questionmark")
+                        .font(scaledFont(27, weight: .semibold))
+                        .foregroundColor(store.palette.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(store.tr("إنهاء وضع الضيف",
+                                    "Exit Guest Mode")) {
+                        store.exitGuestMode()
+                        statusMessage = store.tr(
+                            "انتهى وضع الضيف", "Guest mode ended")
+                    }
+                }
+                .padding(24)
+                .background(store.palette.surface)
+                .cornerRadius(18)
+            }
             HStack(spacing: 24) {
                 ForEach(store.profiles) { profile in
                     Button {
@@ -339,11 +492,15 @@ struct SettingsView: View {
                         VStack(spacing: 10) {
                             ProfileAvatarView(avatar: profile.avatar, size: 88)
                             Text(profile.name)
-                                .font(.system(size: 26))
+                                .font(scaledFont(
+                                    26,
+                                    weight: profile.id
+                                        == store.activeProfileID
+                                        ? .bold : .regular))
                         }
-                        .foregroundColor(profile.id == store.activeProfileID
-                                         ? store.palette.accent
-                                         : store.palette.primaryText)
+                        // Accent stays on the cursor/selection ring,
+                        // never on the name text.
+                        .foregroundColor(store.palette.primaryText)
                         .padding(24)
                         .background(store.palette.surface)
                         .cornerRadius(18)
@@ -354,10 +511,12 @@ struct SettingsView: View {
                 TextField(store.tr("اسم ملف جديد", "New profile name"),
                           text: $newProfileName)
                     .frame(width: 520)
-                Button(store.tr("إضافة ملف", "Add Profile")) {
+                Button(store.tr("OK — إضافة ملف", "OK — Add Profile")) {
                     store.addProfile(name: newProfileName)
                     newProfileName = ""
                 }
+                .disabled(newProfileName
+                    .trimmingCharacters(in: .whitespaces).isEmpty)
                 if store.profiles.count > 1 {
                     Button(store.tr("حذف الملف الحالي", "Delete Current Profile"),
                            role: .destructive) {
@@ -397,14 +556,15 @@ struct SettingsView: View {
                             Text(store.tr(avatar.nameArabic, avatar.nameEnglish))
                                 .font(.system(size: 22))
                                 .foregroundColor(isSelected
-                                                 ? store.palette.accent
+                                                 ? store.palette.primaryText
                                                  : store.palette.secondaryText)
                         }
                         .padding(14)
                         .background(store.palette.surface)
                         .cornerRadius(18)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WamdaFocusButtonStyle(
+                        cornerRadius: 18, scale: 1.05))
                 }
             }
         }
@@ -412,76 +572,43 @@ struct SettingsView: View {
 
     // MARK: Appearance
 
+    /// Appearance & Language: every choice is one consistent row
+    /// showing its current value; pressing it opens a popup with
+    /// the choices (item 14). No inline expanding pickers, no
+    /// oversized theme cards in the list (item 4) — theme previews
+    /// live inside the theme popup.
     @MainActor
     private var appearanceSection: some View {
         VStack(alignment: .leading, spacing: 24) {
-            // Group chunks: ViewBuilder buildBlock caps at 10
-            // children; grouping also bounds type-check time.
             Group {
             sectionTitle("المظهر واللغة", "Appearance & Language")
+            note("اضغط أي إعداد وتفتح نافذة صغيرة بالاختيارات — القيمة الحالية مكتوبة على الصف نفسه.",
+                 "Select any setting and a small popup opens with the choices — the current value is shown on the row.")
 
-            row("لغة الواجهة", "UI Language") {
-                Picker("", selection: bind(\.language)) {
-                    ForEach(AppLanguage.allCases) { language in
-                        Text(language.label).tag(language)
-                    }
-                }
-                .labelsHidden()
-            }
-
-            subheader("الثيم — لكل ثيم شخصيته", "Theme — each has its own character")
-            note("الثيمات تختلف في الخلفية وحواف البطاقات وحركة المؤشر، مو بس اللون. اضغط أي معاينة لتطبيقها فورًا.",
-                 "Themes differ in background, card corners and cursor motion — not just colour. Select a preview to apply it instantly.")
-            HStack(alignment: .top, spacing: 24) {
-                ForEach(AppTheme.allCases) { theme in
-                    themePreviewCard(theme)
-                }
-            }
-            row("أسود إضافي لشاشات OLED", "OLED Extra Black",
-                description: ("خلفية سوداء حقيقية تطفئ بكسلات OLED فوق أي ثيم. الكثافة الكاملة = أسود تام.",
-                              "True-black background that turns OLED pixels off, on top of any theme. Full intensity = pure black.")) {
-                Toggle("", isOn: bind(\.oledExtraBlack)).labelsHidden()
-            }
-            if store.settings.oledExtraBlack {
-                popupRow("كثافة الأسود", "Black Intensity",
-                         value: oledIntensityLabel,
-                         popup: .oledIntensity)
-            }
-            }
-            Group {
-            popupRow("شريط التنقل", "Navigation Bar",
-                     value: navigationLabel(store.settings.navigationStyle),
-                     description: ("جانبي على الطرف، أو شريط أفقي أعلى الشاشة، أو بدون شريط.",
-                                   "Sidebar at the edge, a horizontal top bar, or no bar."),
-                     popup: .navigation)
-
-            row("لون التمييز", "Accent Color") {
-                HStack(spacing: 16) {
-                    ForEach(ColorPresets.accents) { preset in
-                        Button {
-                            store.settings.accentHex = preset.hex ?? store.settings.accentHex
-                        } label: {
-                            Circle()
-                                .fill(Color(hex: preset.hex ?? "") ?? .gray)
-                                .frame(width: 52, height: 52)
-                                .overlay(
-                                    Circle().stroke(
-                                        store.settings.accentHex == preset.hex
-                                            ? Color.white : Color.clear,
-                                        lineWidth: 4))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-            note("لون التمييز يغيّر لون المؤشر وحلقته فقط — لون النص تحت المؤشر يبقى مثل ما هو.",
-                 "The accent colour changes only the cursor and its ring — text under the cursor keeps its colour.")
+            popupRow("لغة الواجهة", "UI Language",
+                     value: store.settings.language.label,
+                     popup: .language,
+                     focusID: "first.appearance")
+            popupRow("الثيم", "Theme",
+                     value: store.settings.autoThemeEnabled
+                         ? store.tr("تلقائي حسب الوقت",
+                                    "Auto by time")
+                         : store.tr(store.settings.theme.labelArabic,
+                                    store.settings.theme.labelEnglish),
+                     description: ("لكل ثيم شخصيته: الخلفية وحواف البطاقات وحركة المؤشر، مو بس اللون. المعاينات داخل النافذة.",
+                                   "Each theme has its own character: background, card corners and cursor motion — not just colour. Previews are inside the popup."),
+                     popup: .theme)
+            popupRow("لون التمييز", "Accent Color",
+                     value: accentLabel,
+                     description: ("يغيّر لون المؤشر وحلقته فقط — لون النص تحت المؤشر يبقى مثل ما هو.",
+                                   "Changes only the cursor and its ring — text under the cursor keeps its colour."),
+                     popup: .accent)
             row("لون مخصص (Hex)", "Custom Color (Hex)") {
                 HStack(spacing: 20) {
                     TextField("#FFB43C", text: $customAccentHex)
                         .frame(width: 320)
-                    Button(store.tr("تطبيق", "Apply")) {
+                    Button(store.tr("OK — تطبيق اللون",
+                                    "OK — Apply Color")) {
                         if Color(hex: customAccentHex) != nil {
                             store.settings.accentHex = customAccentHex
                             statusMessage = store.tr("تم تطبيق اللون", "Color applied")
@@ -491,129 +618,141 @@ struct SettingsView: View {
                                 "Invalid hex color, e.g. #FFB43C")
                         }
                     }
+                    .disabled(customAccentHex
+                        .trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
-
-            row("لون الخلفية", "Background Color") {
-                Picker("", selection: bind(\.backgroundHex)) {
-                    ForEach(ColorPresets.backgrounds) { preset in
-                        Text(preset.name).tag(preset.hex)
-                    }
-                }
-                .labelsHidden()
-            }
-
+            popupRow("لون الخلفية", "Background Color",
+                     value: backgroundLabel,
+                     popup: .background)
             popupRow("خط الواجهة", "UI Font",
                      value: store.settings.fontChoice.label,
                      description: ("خطوط حقيقية من نظام tvOS، العربية أولًا. تظهر معاينة قبل التأكيد.",
                                    "Real tvOS fonts, Arabic-capable first. A preview shows before you confirm."),
-                     popup: .uiFont)
-
-            row("إظهار الساعة", "Show Clock") {
-                Toggle("", isOn: bind(\.showClock)).labelsHidden()
-            }
+                     popup: .uiFont,
+                     focusID: "aboveTextSize")
             }
             Group {
-            row("مكان الساعة", "Clock Position") {
-                Picker("", selection: bind(\.clockPosition)) {
-                    Text(store.tr("يمين", "Right"))
-                        .tag(ClockPosition.right)
-                    Text(store.tr("يسار", "Left"))
-                        .tag(ClockPosition.left)
-                }
-                .labelsHidden()
-            }
-            row("الثيم التلقائي حسب الوقت", "Auto Theme by Time") {
-                Toggle("", isOn: bind(\.autoThemeEnabled)).labelsHidden()
-            }
-            row("ثيم النهار", "Day Theme") {
-                Picker("", selection: bind(\.dayTheme)) {
-                    Text(store.tr("داكن", "Dark")).tag(AppTheme.dark)
-                    Text(store.tr("أسود OLED", "OLED Black")).tag(AppTheme.oledBlack)
-                    Text(store.tr("زجاجي", "Glass")).tag(AppTheme.glass)
-                    Text(store.tr("سينمائي", "Cinematic")).tag(AppTheme.cinematic)
-                }
-                .labelsHidden()
-            }
-            row("يبدأ ثيم النهار الساعة", "Day Theme Starts") {
-                Picker("", selection: bind(\.dayThemeStartHour)) {
-                    ForEach(0..<24, id: \.self) { hour in
-                        Text(String(format: "%02d:00", hour)).tag(hour)
-                    }
-                }
-                .labelsHidden()
-            }
-            row("ثيم المساء", "Evening Theme") {
-                Picker("", selection: bind(\.eveningTheme)) {
-                    Text(store.tr("داكن", "Dark")).tag(AppTheme.dark)
-                    Text(store.tr("أسود OLED", "OLED Black")).tag(AppTheme.oledBlack)
-                    Text(store.tr("زجاجي", "Glass")).tag(AppTheme.glass)
-                    Text(store.tr("سينمائي", "Cinematic")).tag(AppTheme.cinematic)
-                }
-                .labelsHidden()
-            }
-            row("يبدأ ثيم المساء الساعة", "Evening Theme Starts") {
-                Picker("", selection: bind(\.eveningThemeStartHour)) {
-                    ForEach(0..<24, id: \.self) { hour in
-                        Text(String(format: "%02d:00", hour)).tag(hour)
-                    }
-                }
-                .labelsHidden()
-            }
-            Text(store.tr(
-                "الثيم التلقائي يتجاوز اختيار الثيم اليدوي وقت تفعيله ويتبدل وحده حسب الساعة.",
-                "Auto theme overrides the manual theme while enabled and switches by the clock."))
-                .foregroundColor(store.palette.secondaryText)
-            }
-            Group {
-            row("شاشة التوقف", "Screensaver") {
-                Picker("", selection: bind(\.screensaverMinutes)) {
-                    Text(store.tr("إيقاف", "Off")).tag(0)
-                    Text(store.tr("دقيقتان", "2 minutes")).tag(2)
-                    Text(store.tr("٥ دقائق", "5 minutes")).tag(5)
-                    Text(store.tr("١٠ دقائق", "10 minutes")).tag(10)
-                }
-                .labelsHidden()
-            }
-            Text(store.tr(
-                "بعد الخمول تعرض بوسترات قائمتك ببطء مع الساعة؛ أي ضغطة بالريموت تطلع منها، وما تظهر أثناء التشغيل أبدًا.",
-                "After idle time it slowly crossfades your list posters with a clock; any remote press exits, and it never appears during playback."))
-                .foregroundColor(store.palette.secondaryText)
+            // Numeric text size 30-200% (item 11): focus the pill
+            // and step with the remote's left/right arrows.
             row("حجم النص", "Text Size",
-                description: ("من ٣٠٪ إلى ٢٠٠٪. حرّك المؤشر على + أو − واضغط لتكبير النص أو تصغيره، والمعاينة تحت تتغير مباشرة.",
-                              "30% to 200%. Focus + or − and press to resize; the preview below updates live.")) {
-                HStack(spacing: 20) {
-                    Button {
-                        setTextSizePercent(store.settings.textSizePercent - 10)
-                    } label: {
+                description: ("من ٣٠٪ إلى ٢٠٠٪. وقّف المؤشر على الرقم وحرّك يمين/يسار بالريموت (±٥٪)، والضغط يعيد ١٠٠٪. المعاينة تحت تتغير مباشرة.",
+                              "30% to 200%. Focus the number and press left/right on the remote (±5%); select resets to 100%. The preview below updates live.")) {
+                Button {
+                    setTextSizePercent(100)
+                } label: {
+                    HStack(spacing: 22) {
+                        Image(systemName: "chevron.left")
                         Image(systemName: "minus")
-                            .font(.system(size: 30, weight: .bold))
-                            .frame(width: 76, height: 64)
-                    }
-                    .disabled(store.settings.textSizePercent <= 30)
-                    Text("\(store.settings.textSizePercent)٪")
-                        .font(.system(size: 34, weight: .bold))
-                        .foregroundColor(store.palette.primaryText)
-                        .frame(width: 130)
-                    Button {
-                        setTextSizePercent(store.settings.textSizePercent + 10)
-                    } label: {
+                        Text("\(store.settings.textSizePercent)٪")
+                            .font(scaledFont(34, weight: .bold))
+                            .frame(width: 130)
                         Image(systemName: "plus")
-                            .font(.system(size: 30, weight: .bold))
-                            .frame(width: 76, height: 64)
+                        Image(systemName: "chevron.right")
                     }
-                    .disabled(store.settings.textSizePercent >= 200)
-                    Button(store.tr("إعادة ١٠٠٪", "Reset 100%")) {
-                        setTextSizePercent(100)
+                    .font(.system(size: 26, weight: .bold))
+                    .foregroundColor(store.palette.primaryText)
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 14)
+                    .background(
+                        RoundedRectangle(cornerRadius: 16,
+                                         style: .continuous)
+                            .fill(Color.white.opacity(0.08))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16,
+                                                 style: .continuous)
+                                    .stroke(Color.white.opacity(0.14),
+                                            lineWidth: 1)))
+                    // Physical left = smaller, right = bigger,
+                    // regardless of RTL layout.
+                    .environment(\.layoutDirection, .leftToRight)
+                }
+                .buttonStyle(WamdaFocusButtonStyle(
+                    cornerRadius: 16, scale: 1.03))
+                .focused($contentFocus, equals: "textSize")
+                .onMoveCommand { direction in
+                    switch direction {
+                    case .left:
+                        setTextSizePercent(
+                            store.settings.textSizePercent - 5)
+                    case .right:
+                        setTextSizePercent(
+                            store.settings.textSizePercent + 5)
+                    case .up:
+                        contentFocus = "aboveTextSize"
+                    case .down:
+                        contentFocus = "belowTextSize"
+                    @unknown default:
+                        break
                     }
                 }
             }
             Text(store.tr("معاينة: Wamda — أفلام ومسلسلات من إضافاتك",
                           "Preview: Wamda — movies & shows from your add-ons"))
                 .font(store.settings.fontChoice.font(
-                    size: 34 * store.settings.textScale, weight: .semibold))
+                    size: 34 * store.settings.textScale,
+                    weight: .semibold))
                 .foregroundColor(store.palette.primaryText)
                 .fixedSize(horizontal: false, vertical: true)
+
+            row("أسود إضافي لشاشات OLED", "OLED Extra Black",
+                description: ("خلفية سوداء حقيقية تطفئ بكسلات OLED فوق أي ثيم. الكثافة الكاملة = أسود تام.",
+                              "True-black background that turns OLED pixels off, on top of any theme. Full intensity = pure black.")) {
+                Toggle("", isOn: bind(\.oledExtraBlack)).labelsHidden()
+                    .focused($contentFocus, equals: "belowTextSize")
+            }
+            if store.settings.oledExtraBlack {
+                popupRow("كثافة الأسود", "Black Intensity",
+                         value: oledIntensityLabel,
+                         popup: .oledIntensity)
+            }
+            popupRow("شريط التنقل", "Navigation Bar",
+                     value: navigationLabel(store.settings.navigationStyle),
+                     description: ("جانبي على الطرف، أو شريط أفقي أعلى الشاشة، أو بدون شريط.",
+                                   "Sidebar at the edge, a horizontal top bar, or no bar."),
+                     popup: .navigation)
+            }
+            Group {
+            row("إظهار الساعة", "Show Clock") {
+                Toggle("", isOn: bind(\.showClock)).labelsHidden()
+            }
+            if store.settings.showClock {
+                popupRow("مكان الساعة", "Clock Position",
+                         value: clockPositionLabel(
+                            store.settings.clockPosition),
+                         popup: .clockPosition)
+            }
+            row("الثيم التلقائي حسب الوقت", "Auto Theme by Time",
+                description: ("يتجاوز اختيار الثيم اليدوي وقت تفعيله ويتبدل وحده حسب الساعة.",
+                              "Overrides the manual theme while enabled and switches by the clock.")) {
+                Toggle("", isOn: bind(\.autoThemeEnabled)).labelsHidden()
+            }
+            if store.settings.autoThemeEnabled {
+                popupRow("ثيم النهار", "Day Theme",
+                         value: store.tr(
+                            store.settings.dayTheme.labelArabic,
+                            store.settings.dayTheme.labelEnglish),
+                         popup: .dayTheme)
+                popupRow("يبدأ ثيم النهار الساعة", "Day Theme Starts",
+                         value: hourLabel(store.settings.dayThemeStartHour),
+                         popup: .dayHour)
+                popupRow("ثيم المساء", "Evening Theme",
+                         value: store.tr(
+                            store.settings.eveningTheme.labelArabic,
+                            store.settings.eveningTheme.labelEnglish),
+                         popup: .eveningTheme)
+                popupRow("يبدأ ثيم المساء الساعة",
+                         "Evening Theme Starts",
+                         value: hourLabel(
+                            store.settings.eveningThemeStartHour),
+                         popup: .eveningHour)
+            }
+            popupRow("شاشة التوقف", "Screensaver",
+                     value: screensaverLabel(
+                        store.settings.screensaverMinutes),
+                     description: ("بعد الخمول تعرض بوسترات قائمتك ببطء مع الساعة؛ أي ضغطة بالريموت تطلع منها، وما تظهر أثناء التشغيل أبدًا. الخروج منها يرجعك لنفس مكانك في الإعدادات.",
+                                   "After idle time it slowly crossfades your list posters with a clock; any remote press exits, it never appears during playback, and exiting returns you to the same place in Settings."),
+                     popup: .screensaver)
             }
         }
     }
@@ -634,7 +773,8 @@ struct SettingsView: View {
                      value: navigationLabel(store.settings.navigationStyle),
                      description: ("جانبي، أو أفقي أعلى الشاشة، أو بدون شريط.",
                                    "Sidebar, horizontal top bar, or none."),
-                     popup: .navigation)
+                     popup: .navigation,
+                     focusID: "first.layout")
             popupRow("شكل الملصق", "Poster Shape",
                      value: store.settings.posterShape == .portrait
                          ? store.tr("عمودي", "Portrait")
@@ -686,13 +826,11 @@ struct SettingsView: View {
 
             row("البانر الرئيسي", "Hero Banner") {
                 Toggle("", isOn: bind(\.showHeroBanner)).labelsHidden()
+                    .focused($contentFocus, equals: "first.home")
             }
-            row("معاينة الإعلان عند التركيز على البوستر",
-                "Poster Focus Trailer Preview",
+            trailerPreviewDelayRow(
                 description: ("إذا وقف المؤشر على بوستر أو البانر الرئيسي هذي المدة، يشتغل إعلان العمل صامتًا في البانر (روابط مباشرة فقط؛ إعلانات يوتيوب ما تشتغل داخل Wamda). يوقف أول ما يتحرك المؤشر.",
-                              "When focus rests on a poster or the hero for this long, the trailer plays muted in the hero (direct streams only; YouTube trailers can't play in Wamda). It stops as soon as focus moves.")) {
-                trailerPreviewDelayPicker
-            }
+                              "When focus rests on a poster or the hero for this long, the trailer plays muted in the hero (direct streams only; YouTube trailers can't play in Wamda). It stops as soon as focus moves."))
             row("صف أعلى تقييم في قائمتي",
                 "Highest Rated Row") {
                 Toggle("", isOn: bind(\.showSmartTopRatedRow))
@@ -771,65 +909,37 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 24) {
             sectionTitle("صفحة التفاصيل والترجمة", "Detail Page & Subtitles")
 
-            row("تخطيط التفاصيل", "Detail Layout") {
-                Picker("", selection: bind(\.detailLayout)) {
-                    Text(store.tr("خلفية كبيرة أولًا", "Backdrop First"))
-                        .tag(DetailLayout.backdropFirst)
-                    Text(store.tr("ملصق أولًا", "Poster First"))
-                        .tag(DetailLayout.posterFirst)
-                }
-                .labelsHidden()
-            }
+            popupRow("تخطيط التفاصيل", "Detail Layout",
+                     value: detailLayoutLabel(store.settings.detailLayout),
+                     popup: .detailLayout,
+                     focusID: "first.detail")
 
             row("إخفاء الحرق", "Hide Spoilers") {
                 Toggle("", isOn: bind(\.hideSpoilers)).labelsHidden()
             }
 
-            row("حجم الترجمة", "Subtitle Size") {
-                Picker("", selection: bind(\.subtitleSize)) {
-                    Text(store.tr("صغير", "Small")).tag(TextSizeChoice.small)
-                    Text(store.tr("قياسي", "Standard")).tag(TextSizeChoice.standard)
-                    Text(store.tr("كبير", "Large")).tag(TextSizeChoice.large)
-                }
-                .labelsHidden()
-            }
+            popupRow("حجم الترجمة", "Subtitle Size",
+                     value: subtitleSizeLabel(store.settings.subtitleSize),
+                     popup: .subtitleSize)
 
             popupRow("خط الترجمة", "Subtitle Font",
                      value: store.settings.subtitleFontChoice.label,
                      description: ("نفس قائمة خطوط tvOS، مع معاينة سطر ترجمة عربي وإنجليزي قبل التأكيد.",
                                    "Same tvOS font list, with an Arabic + English subtitle preview before confirming."),
                      popup: .subtitleFont)
-            row("لون الترجمة", "Subtitle Color") {
-                HStack(spacing: 16) {
-                    ForEach(["#FFFFFF", "#FFE45C", "#7CFC9A", "#7CD4FC"], id: \.self) { hex in
-                        Button {
-                            store.settings.subtitleColorHex = hex
-                        } label: {
-                            Circle()
-                                .fill(Color(hex: hex) ?? .white)
-                                .frame(width: 48, height: 48)
-                                .overlay(Circle().stroke(
-                                    store.settings.subtitleColorHex == hex
-                                        ? store.palette.accent : Color.clear,
-                                    lineWidth: 4))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
+            popupRow("لون الترجمة", "Subtitle Color",
+                     value: subtitleColorLabel(
+                        store.settings.subtitleColorHex),
+                     popup: .subtitleColor)
 
             row("خلفية الترجمة", "Subtitle Background") {
                 Toggle("", isOn: bind(\.subtitleBackground)).labelsHidden()
             }
 
-            row("مكان الترجمة", "Subtitle Position") {
-                Picker("", selection: bind(\.subtitlePosition)) {
-                    Text(store.tr("أسفل الشاشة", "Bottom")).tag(SubtitlePosition.bottom)
-                    Text(store.tr("الثلث السفلي", "Lower Third")).tag(SubtitlePosition.lowerThird)
-                    Text(store.tr("الوسط", "Center")).tag(SubtitlePosition.center)
-                }
-                .labelsHidden()
-            }
+            popupRow("مكان الترجمة", "Subtitle Position",
+                     value: subtitlePositionLabel(
+                        store.settings.subtitlePosition),
+                     popup: .subtitlePosition)
         }
     }
 
@@ -846,21 +956,12 @@ struct SettingsView: View {
                  "Control how streams play: which player, quality and languages, and how heavy 4K remux files, audio and subtitles are handled. Every option is explained under its name.")
             subheader("المشغّل والجودة واللغة", "Player, Quality & Language")
 
-            row("المشغّل المفضل", "Preferred Player",
-                description: ("تلقائي: Wamda تختار حسب الرابط. السريع (Apple) للروابط العادية، مشغّل الريمكس للملفات الثقيلة Dolby Vision/HDR، وInfuse مشغّل خارجي إذا مثبّت.",
-                              "Auto picks per stream. Fast (Apple) for regular streams, the remux player for heavy Dolby Vision/HDR files, Infuse as external player when installed.")) {
-                Picker("", selection: bind(\.playerPreference)) {
-                    Text(store.tr("تلقائي حسب الرابط", "Auto per stream"))
-                        .tag(PlayerPreference.auto)
-                    Text(store.tr("السريع (Apple)", "Fast (Apple)"))
-                        .tag(PlayerPreference.native)
-                    Text(store.tr("مشغّل الريمكس (4K/Dolby Vision)", "Remux player (4K/Dolby Vision)"))
-                        .tag(PlayerPreference.wideCompat)
-                    Text(store.tr("مشغّل خارجي: Infuse", "External player: Infuse"))
-                        .tag(PlayerPreference.externalInfuse)
-                }
-                .labelsHidden()
-            }
+            popupRow("المشغّل المفضل", "Preferred Player",
+                     value: playerLabel(store.settings.playerPreference),
+                     description: ("اضغط لعرض شرح كل مشغّل: تلقائي، السريع (Apple)، مشغّل الريمكس، أو Infuse الخارجي.",
+                                   "Select for an explanation of each player: Auto, Fast (Apple), the remux player, or external Infuse."),
+                     popup: .player,
+                     focusID: "first.playback")
 
             Text(ExternalPlayerService.isInfuseAvailable
                  ? store.tr(
@@ -877,29 +978,26 @@ struct SettingsView: View {
                 Toggle("", isOn: bind(\.showNextEpisode)).labelsHidden()
             }
 
-            row("الجودة المفضلة", "Preferred Quality",
-                description: ("الجودة اللي يفضّلها التشغيل الذكي عند اختيار رابط. تلقائي = الأفضل المتوفر.",
-                              "Quality Smart Play prefers when picking a stream. Auto = best available.")) {
-                Picker("", selection: bind(\.preferredQuality)) {
-                    ForEach(QualityPreference.allCases) { quality in
-                        Text(quality.label).tag(quality)
-                    }
-                }
-                .labelsHidden()
-            }
+            popupRow("الجودة المفضلة", "Preferred Quality",
+                     value: qualityLabel(store.settings.preferredQuality),
+                     description: ("الجودة اللي يفضّلها التشغيل الذكي عند اختيار رابط. تلقائي = الأفضل المتوفر.",
+                                   "Quality Smart Play prefers when picking a stream. Auto = best available."),
+                     popup: .quality)
 
             }
             Group {
-            row("لغة الصوت المفضلة", "Preferred Audio",
-                description: ("مسار الصوت اللي يُختار تلقائيًا إذا توفر بأكثر من لغة.",
-                              "Audio track picked automatically when several languages exist.")) {
-                languagePicker(bind(\.preferredAudioLanguage))
-            }
-            row("لغة الترجمة المفضلة", "Preferred Subtitles",
-                description: ("لغة الترجمة اللي تُفعَّل تلقائيًا عند بدء التشغيل.",
-                              "Subtitle language enabled automatically on playback.")) {
-                languagePicker(bind(\.preferredSubtitleLanguage))
-            }
+            popupRow("لغة الصوت المفضلة", "Preferred Audio",
+                     value: languageCodeLabel(
+                        store.settings.preferredAudioLanguage),
+                     description: ("مسار الصوت اللي يُختار تلقائيًا إذا توفر بأكثر من لغة.",
+                                   "Audio track picked automatically when several languages exist."),
+                     popup: .audioLanguage)
+            popupRow("لغة الترجمة المفضلة", "Preferred Subtitles",
+                     value: languageCodeLabel(
+                        store.settings.preferredSubtitleLanguage),
+                     description: ("لغة الترجمة اللي تُفعَّل تلقائيًا عند بدء التشغيل.",
+                                   "Subtitle language enabled automatically on playback."),
+                     popup: .subtitleLanguage)
 
             Text(store.tr(
                 "إعدادات الريمكس 4K: ملفات ثقيلة (55–110 Mbps) مع Dolby Vision وHDR. لشاشتك LG C2: فعّل Match Content في إعدادات Apple TV (معدل الإطارات + النطاق الديناميكي) وخلِّ صيغة الإخراج 4K SDR عشان تتبدل الشاشة حسب العنوان، وفعّل HDMI Deep Color في التلفزيون.",
@@ -907,36 +1005,18 @@ struct SettingsView: View {
                 .foregroundColor(store.palette.secondaryText)
 
             subheader("ريمكس 4K والصورة", "4K Remux & Picture")
-            row("حجم التخزين المؤقت (البافر)", "Buffer Size",
-                description: ("كم يسبق المشغّل التحميل قبل العرض. الأكبر أثبت مع الريمكس الثقيل لكنه يستهلك مساحة وشبكة أكثر.",
-                              "How far ahead the player buffers. Larger is steadier for heavy remux but uses more storage and network.")) {
-                Picker("", selection: bind(\.bufferSize)) {
-                    Text(store.tr("قياسي (٤٠ ثانية)", "Standard (~40s)"))
-                        .tag(BufferSizeChoice.standard)
-                    Text(store.tr("كبير (دقيقتان) — موصى به للريمكس", "Large (~2 min) — recommended"))
-                        .tag(BufferSizeChoice.large)
-                    Text(store.tr("أقصى (٥ دقائق)", "Maximum (~5 min)"))
-                        .tag(BufferSizeChoice.maximum)
-                }
-                .labelsHidden()
-            }
+            popupRow("حجم التخزين المؤقت (البافر)", "Buffer Size",
+                     value: bufferLabel(store.settings.bufferSize),
+                     description: ("كم يسبق المشغّل التحميل قبل العرض. الأكبر أثبت مع الريمكس الثقيل لكنه يستهلك مساحة وشبكة أكثر.",
+                                   "How far ahead the player buffers. Larger is steadier for heavy remux but uses more storage and network."),
+                     popup: .buffer)
 
             subheader("الصوت", "Audio")
-            row("إخراج الصوت", "Audio Output",
-                description: ("سماعات التلفزيون: مزج ستيريو واضح للحوار. الوضع الليلي يخفف الانفجارات. المحيطي وPCM للساوندبار أو الرسيفر.",
-                              "TV speakers: clear stereo dialogue mix. Night mode tames loud peaks. Surround/PCM for a soundbar or receiver.")) {
-                Picker("", selection: bind(\.audioOutput)) {
-                    Text(store.tr("سماعات التلفزيون (LG C2)", "TV speakers (LG C2)"))
-                        .tag(AudioOutputPreference.tvSpeakers)
-                    Text(store.tr("سماعات التلفزيون — وضع ليلي", "TV speakers — night mode"))
-                        .tag(AudioOutputPreference.tvSpeakersNight)
-                    Text(store.tr("صوت محيطي (ساوندبار/رسيفر)", "Surround (soundbar/receiver)"))
-                        .tag(AudioOutputPreference.surround)
-                    Text(store.tr("PCM بدون فقدان", "Lossless PCM"))
-                        .tag(AudioOutputPreference.losslessPCM)
-                }
-                .labelsHidden()
-            }
+            popupRow("إخراج الصوت", "Audio Output",
+                     value: audioOutputLabel(store.settings.audioOutput),
+                     description: ("سماعات التلفزيون: مزج ستيريو واضح للحوار. الوضع الليلي يخفف الانفجارات. المحيطي وPCM للساوندبار أو الرسيفر.",
+                                   "TV speakers: clear stereo dialogue mix. Night mode tames loud peaks. Surround/PCM for a soundbar or receiver."),
+                     popup: .audioOutput)
 
             }
             Group {
@@ -951,31 +1031,21 @@ struct SettingsView: View {
                 Toggle("", isOn: bind(\.loudnessNormalization)).labelsHidden()
             }
 
-            row("ترميز الصوت المفضل", "Preferred Audio Codec",
-                description: ("إذا الملف فيه أكثر من مسار بنفس اللغة، هذا الترميز يُختار أولًا.",
-                              "When a file has several tracks in the same language, this codec is picked first.")) {
-                Picker("", selection: bind(\.preferredAudioCodec)) {
-                    Text(store.tr("تلقائي", "Auto")).tag(AudioCodecPreference.auto)
-                    Text("TrueHD").tag(AudioCodecPreference.trueHD)
-                    Text("DTS / DTS-HD").tag(AudioCodecPreference.dts)
-                    Text("E-AC-3").tag(AudioCodecPreference.eac3)
-                }
-                .labelsHidden()
-            }
+            popupRow("ترميز الصوت المفضل", "Preferred Audio Codec",
+                     value: audioCodecLabel(
+                        store.settings.preferredAudioCodec),
+                     description: ("إذا الملف فيه أكثر من مسار بنفس اللغة، هذا الترميز يُختار أولًا.",
+                                   "When a file has several tracks in the same language, this codec is picked first."),
+                     popup: .audioCodec)
 
             subheader("الترجمة والمطابقة", "Subtitles & Matching")
-            row("صيغة الترجمة المفضلة", "Preferred Subtitle Format",
-                description: ("نصية (SRT/VTT) خفيفة وقابلة للتعديل، PGS صورية من أقراص Blu-ray، ASS بتنسيقات ملونة (أنمي غالبًا).",
-                              "Text (SRT/VTT) is light and adjustable, PGS is bitmap from Blu-ray, ASS has styled formatting (often anime).")) {
-                Picker("", selection: bind(\.subtitleFormat)) {
-                    Text(store.tr("تلقائي", "Auto")).tag(SubtitleFormatPreference.auto)
-                    Text(store.tr("نصية (SRT/VTT)", "Text (SRT/VTT)"))
-                        .tag(SubtitleFormatPreference.text)
-                    Text("PGS").tag(SubtitleFormatPreference.pgs)
-                    Text("ASS").tag(SubtitleFormatPreference.ass)
-                }
-                .labelsHidden()
-            }
+            popupRow("صيغة الترجمة المفضلة",
+                     "Preferred Subtitle Format",
+                     value: subtitleFormatLabel(
+                        store.settings.subtitleFormat),
+                     description: ("نصية (SRT/VTT) خفيفة وقابلة للتعديل، PGS صورية من أقراص Blu-ray، ASS بتنسيقات ملونة (أنمي غالبًا).",
+                                   "Text (SRT/VTT) is light and adjustable, PGS is bitmap from Blu-ray, ASS has styled formatting (often anime)."),
+                     popup: .subtitleFormat)
 
             row("مطابقة المحتوى (Match Content)", "Match Content",
                 description: ("تبدّل الشاشة معدل الإطارات والنطاق الديناميكي حسب العنوان. لازم تفعّلها أيضًا من إعدادات Apple TV.",
@@ -998,16 +1068,6 @@ struct SettingsView: View {
         }
     }
 
-    @MainActor
-    private func languagePicker(_ selection: Binding<String>) -> some View {
-        Picker("", selection: selection) {
-            Text(store.tr("العربية", "Arabic")).tag("ar")
-            Text("English").tag("en")
-            Text(store.tr("الأصلية", "Original")).tag("original")
-        }
-        .labelsHidden()
-    }
-
     // MARK: Sign-in / accounts (after the standalone sync section)
 
     @MainActor
@@ -1016,16 +1076,12 @@ struct SettingsView: View {
             let _ = accountRefreshTick
             sectionTitle("تسجيل الدخول والحسابات", "Sign-In & Accounts")
 
-            row("الحساب النشط", "Active Account",
-                description: ("الحساب اللي تُزامَن إضافاته مع Wamda.",
-                              "The account whose add-ons sync with Wamda.")) {
-                Picker("", selection: bind(\.activeProvider)) {
-                    ForEach(AccountProvider.allCases) { provider in
-                        Text(provider.label).tag(provider)
-                    }
-                }
-                .labelsHidden()
-            }
+            popupRow("الحساب النشط", "Active Account",
+                     value: store.settings.activeProvider.label,
+                     description: ("الحساب اللي تُزامَن إضافاته مع Wamda.",
+                                   "The account whose add-ons sync with Wamda."),
+                     popup: .activeProvider,
+                     focusID: "first.accounts")
 
             // MARK: Stremio — real login (official api.strem.io)
             subheader("حساب Stremio", "Stremio Account")
@@ -1179,20 +1235,32 @@ struct SettingsView: View {
             HStack(spacing: 24) {
                 SecureField(store.tr("مفتاح API الخاص فيك", "Your API key"),
                             text: keyInput)
-                    .frame(width: 720)
-                Button(store.tr("حفظ المفتاح", "Save Key")) {
-                    DebridService.saveKey(keyInput.wrappedValue, for: provider)
+                    .frame(width: 640)
+                // Explicit OK/confirm (item 3): saves to Keychain,
+                // makes this the active Debrid service, then tests
+                // the connection and reports the result inline.
+                Button(debridBusyProvider == provider
+                       ? store.tr("جارٍ التأكيد والاختبار…",
+                                  "Confirming & testing…")
+                       : store.tr("OK — تأكيد وحفظ المفتاح",
+                                  "OK — Confirm & Save Key")) {
+                    let key = keyInput.wrappedValue
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                    guard !key.isEmpty else { return }
+                    DebridService.saveKey(key, for: provider)
                     keyInput.wrappedValue = ""
-                    debridStatus[provider.rawValue] = store.tr(
-                        "تم حفظ المفتاح في Keychain",
-                        "Key saved to Keychain")
+                    store.settings.debridProvider = provider
                     accountRefreshTick += 1
+                    debridStatus[provider.rawValue] = store.tr(
+                        "تم حفظ المفتاح في Keychain وصارت \(provider.label) هي الخدمة المستخدمة — جارٍ اختبار الاتصال…",
+                        "Key saved to Keychain and \(provider.label) is now the active service — testing connection…")
+                    Task { await testDebrid(provider) }
                 }
                 .disabled(keyInput.wrappedValue.trimmingCharacters(
-                    in: .whitespaces).isEmpty)
-                Button(debridBusyProvider == provider
-                       ? store.tr("جارٍ الاختبار…", "Testing…")
-                       : store.tr("اختبار الاتصال", "Test Connection")) {
+                    in: .whitespacesAndNewlines).isEmpty
+                    || debridBusyProvider != nil)
+                Button(store.tr("اختبار الاتصال", "Test Connection")) {
                     Task { await testDebrid(provider) }
                 }
                 .disabled(debridBusyProvider != nil
@@ -1265,9 +1333,11 @@ struct SettingsView: View {
             HStack(spacing: 24) {
                 TextField("https://…/manifest.json", text: $manifestURLInput)
                     .frame(width: 900)
+                    .focused($contentFocus, equals: "first.addons")
                 Button(isImportingAddon
                        ? store.tr("جارٍ الاستيراد…", "Importing…")
-                       : store.tr("استيراد", "Import")) {
+                       : store.tr("OK — استيراد الإضافة",
+                                  "OK — Import Add-on")) {
                     Task { await importAddon() }
                 }
                 .disabled(isImportingAddon
@@ -1382,6 +1452,7 @@ struct SettingsView: View {
 
             row("مزامنة Trakt", "Trakt Sync") {
                 Toggle("", isOn: bind(\.traktSyncEnabled)).labelsHidden()
+                    .focused($contentFocus, equals: "first.sync")
             }
             }
             Group {
@@ -1410,17 +1481,21 @@ struct SettingsView: View {
                         .frame(width: 620)
                 }
                 HStack(spacing: 24) {
-                    Button(store.tr("حفظ بيانات Trakt في Keychain",
-                                    "Save Trakt credentials to Keychain")) {
+                    Button(store.tr("OK — تأكيد وحفظ بيانات Trakt",
+                                    "OK — Confirm & Save Trakt Credentials")) {
                         trakt.saveCredentials(
                             clientID: traktClientIDInput,
                             clientSecret: traktClientSecretInput)
                         traktClientIDInput = ""
                         traktClientSecretInput = ""
                         statusMessage = store.tr(
-                            "تم حفظ بيانات Trakt بأمان في Keychain",
-                            "Trakt credentials saved securely in the Keychain")
+                            "تم حفظ بيانات Trakt بأمان في Keychain — اضغط «ربط Trakt» للاختبار والربط",
+                            "Trakt credentials saved securely in the Keychain — tap Connect Trakt to test and link")
                     }
+                    .disabled(traktClientIDInput
+                        .trimmingCharacters(in: .whitespaces).isEmpty
+                        || traktClientSecretInput
+                        .trimmingCharacters(in: .whitespaces).isEmpty)
                     Button(store.tr("ربط Trakt", "Connect Trakt")) {
                         Task { await trakt.beginConnect() }
                     }
@@ -1473,14 +1548,41 @@ struct SettingsView: View {
             }
             HStack(spacing: 24) {
                 SecureField(store.tr("رمز TMDB", "TMDB token"), text: $tmdbTokenInput)
-                    .frame(width: 620)
-                Button(store.tr("حفظ في Keychain", "Save to Keychain")) {
-                    KeychainStore.save(tmdbTokenInput, for: KeychainStore.Keys.tmdbToken)
+                    .frame(width: 560)
+                Button(store.tr("OK — تأكيد وحفظ الرمز",
+                                "OK — Confirm & Save Token")) {
+                    let token = tmdbTokenInput
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                    guard !token.isEmpty else { return }
+                    KeychainStore.save(token, for: KeychainStore.Keys.tmdbToken)
                     tmdbTokenInput = ""
                     RatingsService.clearCache()
                     ratingStatusTick += 1
-                    statusMessage = store.tr("تم حفظ رمز TMDB", "TMDB token saved")
+                    statusMessage = store.tr(
+                        "تم حفظ رمز TMDB — جارٍ اختبار الاتصال…",
+                        "TMDB token saved — testing connection…")
+                    Task { @MainActor in
+                        let result = await RatingsService.testTMDB()
+                        switch result {
+                        case .ok:
+                            statusMessage = store.tr(
+                                "رمز TMDB شغال ✓",
+                                "TMDB token works ✓")
+                        case .notLinked:
+                            statusMessage = store.tr(
+                                "ما في رمز TMDB محفوظ بعد",
+                                "No TMDB token saved yet")
+                        case .failed(let reason):
+                            statusMessage = store.tr(
+                                "فشل اختبار TMDB: \(reason) — تأكد من الرمز",
+                                "TMDB test failed: \(reason) — check the token")
+                        }
+                    }
                 }
+                .disabled(tmdbTokenInput
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty)
                 Text(SyncService.hasTMDBToken()
                      ? store.tr("رمز محفوظ", "Token saved")
                      : store.tr("لا يوجد رمز", "No token"))
@@ -1529,23 +1631,14 @@ struct SettingsView: View {
             // children; grouping also bounds type-check time.
             Group {
             sectionTitle("إضافات مميزة", "Extras")
-            note("«إضافات مميزة» هي ميزات اختيارية داخل Wamda نفسها — مو إضافات محتوى. هنا ترتيب الروابط والتشغيل الذكي، تخطي المقدمة والملخص والنهاية، مصادر التقييم، التنبيهات، والرقم السري ووضع الأطفال. كل مفتاح مشروح: فعّل اللي يناسبك وخلّ الباقي.",
-                 "Extras are optional built-in Wamda features — not content add-ons. Stream ordering and Smart Play, intro/recap/outro skip, rating sources, notifications, PIN and kids mode live here. Every toggle is explained: enable what suits you.")
+            note("ميزات اختيارية داخل Wamda نفسها — مو إضافات محتوى. اضغط أي إعداد لعرض اختياراته، وفعّل اللي يناسبك وخلّ الباقي.",
+                 "Optional built-in Wamda features — not content add-ons. Select any setting to see its choices; enable what suits you.")
             subheader("الروابط والتشغيل الذكي", "Streams & Smart Play")
 
-            row("ترتيب الروابط الافتراضي", "Default Stream Sort") {
-                Picker("", selection: bind(\.streamSortOrder)) {
-                    Text(store.tr("ذكي (حسب تفضيلاتي)", "Smart"))
-                        .tag(StreamSortOrder.smart)
-                    Text(store.tr("الجودة", "Quality"))
-                        .tag(StreamSortOrder.quality)
-                    Text(store.tr("الحجم", "Size"))
-                        .tag(StreamSortOrder.size)
-                    Text(store.tr("ترتيب الإضافات", "Add-on Order"))
-                        .tag(StreamSortOrder.addonOrder)
-                }
-                .labelsHidden()
-            }
+            popupRow("ترتيب الروابط الافتراضي", "Default Stream Sort",
+                     value: streamSortLabel(store.settings.streamSortOrder),
+                     popup: .streamSort,
+                     focusID: "first.extras")
             row("تفضيل الريمكس", "Prefer Remux") {
                 Toggle("", isOn: bind(\.preferRemuxStreams))
                     .labelsHidden()
@@ -1554,16 +1647,10 @@ struct SettingsView: View {
                 Toggle("", isOn: bind(\.preferDolbyVision))
                     .labelsHidden()
             }
-            row("أقصى حجم رابط", "Max Stream Size") {
-                Picker("", selection: bind(\.maxStreamSizeGB)) {
-                    Text(store.tr("بدون حد", "Unlimited")).tag(0.0)
-                    Text("20 GB").tag(20.0)
-                    Text("40 GB").tag(40.0)
-                    Text("60 GB").tag(60.0)
-                    Text("90 GB").tag(90.0)
-                }
-                .labelsHidden()
-            }
+            popupRow("أقصى حجم رابط", "Max Stream Size",
+                     value: maxStreamSizeLabel(
+                        store.settings.maxStreamSizeGB),
+                     popup: .maxStreamSize)
             }
             Group {
             Text(store.tr(
@@ -1571,12 +1658,13 @@ struct SettingsView: View {
                 "Smart Play on the detail page picks the best stream by these preferences plus preferred audio language and quality, with badges explaining the pick."))
                 .foregroundColor(store.palette.secondaryText)
 
-            row("إزاحة الترجمة الافتراضية", "Default Subtitle Offset") {
-                offsetPicker(bind(\.subtitleOffsetMs))
-            }
-            row("إزاحة الصوت الافتراضية", "Default Audio Offset") {
-                offsetPicker(bind(\.audioOffsetMs))
-            }
+            popupRow("إزاحة الترجمة الافتراضية",
+                     "Default Subtitle Offset",
+                     value: offsetLabel(store.settings.subtitleOffsetMs),
+                     popup: .subtitleOffset)
+            popupRow("إزاحة الصوت الافتراضية", "Default Audio Offset",
+                     value: offsetLabel(store.settings.audioOffsetMs),
+                     popup: .audioOffset)
             Text(store.tr(
                 "الإزاحة لكل عنوان تُضبط من أدوات المشغّل وتُحفظ له. إزاحة الصوت والترجمة المدمجة تشتغل في مشغّل الريمكس؛ المشغّل السريع (Apple) ما يدعم تأخير الصوت.",
                 "Per-title offsets are set in the player tools and saved per title. Audio and embedded-subtitle offsets work in the remux player; the fast Apple player cannot delay audio."))
@@ -1586,27 +1674,13 @@ struct SettingsView: View {
                 Toggle("", isOn: bind(\.showPlaybackStats))
                     .labelsHidden()
             }
-            row("سرعة التشغيل الافتراضية", "Default Playback Speed") {
-                Picker("", selection: bind(\.defaultPlaybackSpeed)) {
-                    ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0],
-                            id: \.self) { speed in
-                        Text(String(format: "%.2gx", speed)).tag(speed)
-                    }
-                }
-                .labelsHidden()
-            }
-            row("تشغيل الإعلان تلقائيًا عند التركيز",
-                "Autoplay Trailer on Focus") {
-                trailerPreviewDelayPicker
-            }
+            popupRow("سرعة التشغيل الافتراضية",
+                     "Default Playback Speed",
+                     value: speedLabel(store.settings.defaultPlaybackSpeed),
+                     popup: .playbackSpeed)
             }
             Group {
-            Text(store.tr(
-                "عند وقوف المؤشر على بوستر أو البانر أو بلاطة الكاميرا «الإعلان» في صفحة التفاصيل هذي المدة (الافتراضي ٣ ثوانٍ)، يشتغل الإعلان صامتًا، ويوقف أول ما يتحرك المؤشر. الضغط على بلاطة الإعلان يشغّله بملء الشاشة مع الصوت. الإعلانات المتوفرة على يوتيوب فقط ما تشتغل داخل التطبيق.",
-                "When focus rests on a poster, the hero, or the camera Trailer tile on the detail page for this long (default 3 seconds), the trailer plays muted and stops as soon as focus moves. Selecting the trailer tile plays fullscreen with sound. YouTube-only trailers cannot play in-app."))
-                .foregroundColor(store.palette.secondaryText)
-
-            sectionTitle("وضع السينما وتخطي المقدمة والملخص والنهاية",
+            subheader("وضع السينما وتخطي المقدمة والملخص والنهاية",
                          "Cinema Mode & Skip Intro/Recap/Outro")
             row("وضع السينما عند التشغيل", "Cinema Mode on Playback") {
                 Toggle("", isOn: bind(\.cinemaModeEnabled))
@@ -1620,46 +1694,28 @@ struct SettingsView: View {
                 Toggle("", isOn: bind(\.skipIntroEnabled))
                     .labelsHidden()
             }
-            row("وضع تخطي المقدمة", "Skip Intro Mode") {
-                Picker("", selection: bind(\.skipIntroMode)) {
-                    Text(store.tr("يدوي (زر)", "Manual (button)"))
-                        .tag(SkipSegmentMode.manual)
-                    Text(store.tr("تلقائي", "Automatic"))
-                        .tag(SkipSegmentMode.automatic)
-                }
-                .labelsHidden()
-                .disabled(!store.settings.skipIntroEnabled)
-            }
+            popupRow("وضع تخطي المقدمة", "Skip Intro Mode",
+                     value: skipModeLabel(store.settings.skipIntroMode),
+                     popup: .skipIntroMode,
+                     isDisabled: !store.settings.skipIntroEnabled)
             row("تخطي الملخص", "Skip Recap") {
                 Toggle("", isOn: bind(\.skipRecapEnabled))
                     .labelsHidden()
             }
             }
             Group {
-            row("وضع تخطي الملخص", "Skip Recap Mode") {
-                Picker("", selection: bind(\.skipRecapMode)) {
-                    Text(store.tr("يدوي (زر)", "Manual (button)"))
-                        .tag(SkipSegmentMode.manual)
-                    Text(store.tr("تلقائي", "Automatic"))
-                        .tag(SkipSegmentMode.automatic)
-                }
-                .labelsHidden()
-                .disabled(!store.settings.skipRecapEnabled)
-            }
+            popupRow("وضع تخطي الملخص", "Skip Recap Mode",
+                     value: skipModeLabel(store.settings.skipRecapMode),
+                     popup: .skipRecapMode,
+                     isDisabled: !store.settings.skipRecapEnabled)
             row("تخطي النهاية", "Skip Outro") {
                 Toggle("", isOn: bind(\.skipOutroEnabled))
                     .labelsHidden()
             }
-            row("وضع تخطي النهاية", "Skip Outro Mode") {
-                Picker("", selection: bind(\.skipOutroMode)) {
-                    Text(store.tr("يدوي (زر)", "Manual (button)"))
-                        .tag(SkipSegmentMode.manual)
-                    Text(store.tr("تلقائي", "Automatic"))
-                        .tag(SkipSegmentMode.automatic)
-                }
-                .labelsHidden()
-                .disabled(!store.settings.skipOutroEnabled)
-            }
+            popupRow("وضع تخطي النهاية", "Skip Outro Mode",
+                     value: skipModeLabel(store.settings.skipOutroMode),
+                     popup: .skipOutroMode,
+                     isDisabled: !store.settings.skipOutroEnabled)
             row("تعلم مواضع التخطي لكل مسلسل", "Learn Skip Positions") {
                 Toggle("", isOn: bind(\.smartSkipEnabled))
                     .labelsHidden()
@@ -1669,27 +1725,20 @@ struct SettingsView: View {
                 "In-player buttons: Skip Recap at the start, Skip Intro after it, Skip Outro near the credits (jumps to the next episode when available). Positions come first from stream chapter/metadata markers, then per-show timings Wamda learns from your skips, else default buttons (recap first ~90s, intro early, outro last ~2 min). Automatic mode only applies detected/learned positions — it never guesses."))
                 .foregroundColor(store.palette.secondaryText)
 
-            sectionTitle("فلاتر التشغيل التلقائي",
+            subheader("فلاتر التشغيل التلقائي",
                          "Auto-Play Quality Filters")
-            row("أقل جودة", "Minimum Quality") {
-                Picker("", selection: bind(\.autoMinQualityRank)) {
-                    Text(store.tr("بدون حد", "No minimum")).tag(0)
-                    Text("720p").tag(2)
-                    Text("1080p").tag(3)
-                    Text("4K").tag(4)
-                }
-                .labelsHidden()
-            }
+            popupRow("أقل جودة", "Minimum Quality",
+                     value: qualityRankLabel(
+                        store.settings.autoMinQualityRank,
+                        allowNone: true),
+                     popup: .autoMinQuality)
             }
             Group {
-            row("أقصى جودة", "Maximum Quality") {
-                Picker("", selection: bind(\.autoMaxQualityRank)) {
-                    Text("720p").tag(2)
-                    Text("1080p").tag(3)
-                    Text("4K").tag(4)
-                }
-                .labelsHidden()
-            }
+            popupRow("أقصى جودة", "Maximum Quality",
+                     value: qualityRankLabel(
+                        store.settings.autoMaxQualityRank,
+                        allowNone: false),
+                     popup: .autoMaxQuality)
             row("ريمكس 4K فقط", "Only 4K Remux") {
                 Toggle("", isOn: bind(\.autoOnly4KRemux))
                     .labelsHidden()
@@ -1699,24 +1748,15 @@ struct SettingsView: View {
                 Toggle("", isOn: bind(\.autoExcludeLowQuality))
                     .labelsHidden()
             }
-            row("نوع HDR المفضل", "Preferred HDR") {
-                Picker("", selection: bind(\.autoPreferredHDR)) {
-                    Text(store.tr("أي نوع", "Any"))
-                        .tag(AutoHDRPreference.any)
-                    Text("Dolby Vision")
-                        .tag(AutoHDRPreference.dolbyVision)
-                    Text("HDR10").tag(AutoHDRPreference.hdr10)
-                    Text("HDR10+").tag(AutoHDRPreference.hdr10Plus)
-                    Text("SDR").tag(AutoHDRPreference.sdr)
-                }
-                .labelsHidden()
-            }
+            popupRow("نوع HDR المفضل", "Preferred HDR",
+                     value: hdrLabel(store.settings.autoPreferredHDR),
+                     popup: .autoHDR)
             Text(store.tr(
                 "هذه الفلاتر تحكم زر التشغيل الذكي فقط، مع أقصى حجم رابط فوق. إذا ما طابق أي رابط، يشرح لك التطبيق وتقدر تختار يدويًا من القائمة دائمًا. قياس السرعة موجود في صفحة التفاصيل ويسحب عيّنة من رابط عندك بدون خدمة خارجية.",
                 "These filters govern Smart Play only, together with max stream size above. If nothing matches, the app explains and manual choice always remains. The speed test lives on the detail page and samples your own stream, no external service."))
                 .foregroundColor(store.palette.secondaryText)
 
-            sectionTitle("ربط خدمات التقييم", "Link Rating Services")
+            subheader("ربط خدمات التقييم", "Link Rating Services")
             note("صناديق التقييم في صفحة التفاصيل (فوق القصة) تظهر بس للخدمات المربوطة والمفعّلة هنا. IMDb وRotten Tomatoes وMetacritic ما عندهم مفاتيح مجانية مباشرة للتطبيقات، فالطريق العملي مفتاح OMDb واحد مجاني يجيب الثلاثة. Trakt يرتبط بحسابك من قسم المزامنة، وTMDB برمزك. كل المفاتيح في Keychain فقط، ما في أي مفتاح مدمج بالتطبيق.",
                  "Rating boxes on the detail page (above the synopsis) show only for services linked and enabled here. IMDb, Rotten Tomatoes and Metacritic offer no free direct API keys for apps, so one free OMDb key is the practical route to all three. Trakt links via your account in Sync; TMDB via your token. All keys live in the Keychain only — no embedded key.")
             }
@@ -1733,7 +1773,8 @@ struct SettingsView: View {
                                      "OMDb API key"),
                             text: $omdbKeyInput)
                     .frame(width: 460)
-                Button(store.tr("حفظ وربط", "Save & Link")) {
+                Button(store.tr("OK — تأكيد وربط المفتاح",
+                                "OK — Confirm & Link Key")) {
                     let key = omdbKeyInput.trimmingCharacters(
                         in: .whitespacesAndNewlines)
                     guard !key.isEmpty else { return }
@@ -1743,9 +1784,29 @@ struct SettingsView: View {
                     RatingsService.clearCache()
                     ratingStatusTick += 1
                     statusMessage = store.tr(
-                        "تم ربط OMDb — IMDb وRotten Tomatoes وMetacritic جاهزة",
-                        "OMDb linked — IMDb, Rotten Tomatoes and Metacritic ready")
+                        "تم ربط OMDb — جارٍ اختبار الاتصال…",
+                        "OMDb linked — testing connection…")
+                    Task { @MainActor in
+                        let result = await RatingsService.testOMDb()
+                        switch result {
+                        case .ok(let detail):
+                            ratingTestText["omdb"] = store.tr(
+                                "الربط شغال ✓ (\(detail))",
+                                "Connection works ✓ (\(detail))")
+                        case .notLinked:
+                            ratingTestText["omdb"] = store.tr(
+                                "ما في مفتاح مربوط بعد",
+                                "No key linked yet")
+                        case .failed(let reason):
+                            ratingTestText["omdb"] = store.tr(
+                                "فشل الاختبار: \(reason) — تأكد من المفتاح",
+                                "Test failed: \(reason) — check the key")
+                        }
+                    }
                 }
+                .disabled(omdbKeyInput
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty)
                 if RatingsService.isLinked(.imdb, store: store) {
                     Button(store.tr("إزالة المفتاح", "Remove Key"),
                            role: .destructive) {
@@ -1769,7 +1830,8 @@ struct SettingsView: View {
                 SecureField(store.tr("رمز TMDB", "TMDB token"),
                             text: $ratingTMDBInput)
                     .frame(width: 460)
-                Button(store.tr("حفظ وربط", "Save & Link")) {
+                Button(store.tr("OK — تأكيد وربط الرمز",
+                                "OK — Confirm & Link Token")) {
                     let token = ratingTMDBInput
                         .trimmingCharacters(
                             in: .whitespacesAndNewlines)
@@ -1779,9 +1841,30 @@ struct SettingsView: View {
                     ratingTMDBInput = ""
                     RatingsService.clearCache()
                     ratingStatusTick += 1
-                    statusMessage = store.tr("تم ربط TMDB",
-                                             "TMDB linked")
+                    statusMessage = store.tr(
+                        "تم ربط TMDB — جارٍ اختبار الاتصال…",
+                        "TMDB linked — testing connection…")
+                    Task { @MainActor in
+                        let result = await RatingsService.testTMDB()
+                        switch result {
+                        case .ok(let detail):
+                            ratingTestText["tmdb"] = store.tr(
+                                "الربط شغال ✓ (\(detail))",
+                                "Connection works ✓ (\(detail))")
+                        case .notLinked:
+                            ratingTestText["tmdb"] = store.tr(
+                                "ما في رمز مربوط بعد",
+                                "No token linked yet")
+                        case .failed(let reason):
+                            ratingTestText["tmdb"] = store.tr(
+                                "فشل الاختبار: \(reason) — تأكد من الرمز",
+                                "Test failed: \(reason) — check the token")
+                        }
+                    }
                 }
+                .disabled(ratingTMDBInput
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty)
                 if RatingsService.isLinked(.tmdb, store: store) {
                     Button(store.tr("إزالة الرمز", "Remove Token"),
                            role: .destructive) {
@@ -1821,7 +1904,7 @@ struct SettingsView: View {
                 }
             }
 
-            sectionTitle("قائمتي والتنبيهات", "My List & Notifications")
+            subheader("قائمتي والتنبيهات", "My List & Notifications")
             row("مزامنة قائمتي مع Trakt",
                 "Sync My List with Trakt") {
                 Toggle("", isOn: bind(\.traktWatchlistEnabled))
@@ -1861,7 +1944,7 @@ struct SettingsView: View {
                 "My List is unified: additions here or by long-pressing a poster sync automatically with your Trakt watchlist and appear in Infuse. Notifications are local and permission is requested only when enabled; the Calendar section lists the next 14 days."))
                 .foregroundColor(store.palette.secondaryText)
 
-            sectionTitle("الرقم السري ووضع الأطفال",
+            subheader("الرقم السري ووضع الأطفال",
                          "PIN & Kids Mode")
             }
             Group {
@@ -1870,7 +1953,8 @@ struct SettingsView: View {
                                      "4-digit PIN for current profile"),
                             text: $pinInput)
                     .frame(width: 620)
-                Button(store.tr("تعيين الرقم السري", "Set PIN")) {
+                Button(store.tr("OK — تأكيد الرقم السري",
+                                "OK — Confirm PIN")) {
                     if ProfileSecurity.setPIN(
                         pinInput,
                         profileID: store.activeProfileID) {
@@ -1912,22 +1996,37 @@ struct SettingsView: View {
                         }
                     })).labelsHidden()
             }
-            row("أقصى تصنيف عمري للأطفال",
-                "Kids Max Certification") {
-                Picker("", selection: bind(\.kidsMaxCertification)) {
-                    Text("G").tag(KidsMaxCertification.g)
-                    Text("PG").tag(KidsMaxCertification.pg)
-                    Text("PG-13").tag(KidsMaxCertification.pg13)
-                    Text("R").tag(KidsMaxCertification.r)
-                }
-                .labelsHidden()
-            }
+            popupRow("أقصى تصنيف عمري للأطفال",
+                     "Kids Max Certification",
+                     value: kidsCertLabel(
+                        store.settings.kidsMaxCertification),
+                     popup: .kidsCertification)
             Text(store.tr(
                 "الرقم السري يُحفظ مشفّرًا (hash) في Keychain. ملف الأطفال: الخروج منه وفتح الإعدادات يحتاجان رقمًا سريًا من ملف غير أطفال، والعناوين ذات التصنيف العمري المعروف فوق الحد تُخفى (التصنيف غير المعروف يبقى ظاهرًا لأن أغلب الإضافات ما توفره). عيّن الرقم السري على ملفك أنت أولًا قبل تفعيل ملف الأطفال.",
                 "The PIN is stored hashed in the Keychain. Kids profile: leaving it and opening Settings require a PIN from a non-kids profile, and titles with a known certification above the limit are hidden (unknown certification stays visible — most add-ons omit it). Set a PIN on your own profile before enabling a kids profile."))
                 .foregroundColor(store.palette.secondaryText)
             }
         }
+    }
+
+    /// Rating-source toggle binding: flipping a source drops the
+    /// cached ratings immediately, so the detail-page boxes
+    /// reflect the new linked/enabled state on next open instead
+    /// of serving a stale partial row for up to 7 days.
+    @MainActor
+    private func ratingBinding(
+        _ keyPath: WritableKeyPath<CustomizationSettings, Bool>)
+        -> Binding<Bool> {
+        Binding(
+            get: { MainActor.assumeIsolated {
+                store.settings[keyPath: keyPath] } },
+            set: { newValue in
+                MainActor.assumeIsolated {
+                    store.settings[keyPath: keyPath] = newValue
+                    RatingsService.clearCache()
+                    ratingStatusTick += 1
+                }
+            })
     }
 
     /// Per-service enable toggle + clear linked status.
@@ -1937,28 +2036,28 @@ struct SettingsView: View {
         let _ = ratingStatusTick
         return VStack(alignment: .leading, spacing: 24) {
             ratingRow("IMDb", source: .imdb,
-                      binding: bind(\.showIMDbRating),
+                      binding: ratingBinding(\.showIMDbRating),
                       linkedText: ("مربوط عبر OMDb (وإلا من بيانات الإضافة)",
                                    "Linked via OMDb (otherwise from add-on data)"),
                       unlinkedText: ("بدون مفتاح OMDb — يظهر من بيانات الإضافة فقط",
                                      "No OMDb key — add-on data only"))
             ratingRow("Rotten Tomatoes", source: .rottenTomatoes,
-                      binding: bind(\.showRottenTomatoesRating),
+                      binding: ratingBinding(\.showRottenTomatoesRating),
                       linkedText: ("مربوط عبر OMDb", "Linked via OMDb"),
                       unlinkedText: ("يحتاج مفتاح OMDb تحت",
                                      "Needs the OMDb key below"))
             ratingRow("Metacritic", source: .metacritic,
-                      binding: bind(\.showMetacriticRating),
+                      binding: ratingBinding(\.showMetacriticRating),
                       linkedText: ("مربوط عبر OMDb", "Linked via OMDb"),
                       unlinkedText: ("يحتاج مفتاح OMDb تحت",
                                      "Needs the OMDb key below"))
             ratingRow("Trakt", source: .trakt,
-                      binding: bind(\.showTraktRating),
+                      binding: ratingBinding(\.showTraktRating),
                       linkedText: ("الحساب مربوط", "Account linked"),
                       unlinkedText: ("الحساب غير مربوط (قسم المزامنة)",
                                      "Account not linked (Sync section)"))
             ratingRow("TMDB", source: .tmdb,
-                      binding: bind(\.showTMDBRating),
+                      binding: ratingBinding(\.showTMDBRating),
                       linkedText: ("الرمز محفوظ", "Token saved"),
                       unlinkedText: ("يحتاج رمز TMDB تحت",
                                      "Needs the TMDB token below"))
@@ -2028,19 +2127,6 @@ struct SettingsView: View {
     }
 
     @MainActor
-    private func offsetPicker(_ binding: Binding<Int>) -> some View {
-        Picker("", selection: binding) {
-            ForEach([-2000, -1000, -500, -250, -100, -50, 0,
-                     50, 100, 250, 500, 1000, 2000], id: \.self) { ms in
-                Text(ms == 0
-                     ? store.tr("بدون إزاحة", "None")
-                     : "\(ms) ms").tag(ms)
-            }
-        }
-        .labelsHidden()
-    }
-
-    @MainActor
     private var aboutSection: some View {
         VStack(alignment: .leading, spacing: 24) {
             sectionTitle("حول Wamda", "About Wamda")
@@ -2080,28 +2166,111 @@ struct SettingsView: View {
             sectionTitle("استيراد وتصدير الإعدادات", "Settings Import / Export")
             note("التصدير يحفظ إعدادات الملف الحالي في ملف JSON واحد (بدون أي كلمات مرور أو مفاتيح — الأسرار ما تطلع من Keychain أبدًا). الاستيراد يقرأ نفس الملف ويطبّق الإعدادات، والإعدادات القديمة تتوافق وتتحول تلقائيًا.",
                  "Export saves the current profile's settings to one JSON file (no passwords or keys — secrets never leave the Keychain). Import reads that file back and applies it; older settings migrate automatically.")
-            note("ملاحظة نظام: tvOS ما فيه تطبيق ملفات ولا منتقي مستندات، فالملف ينحفظ داخل مساحة التطبيق (وiCloud إذا كان مفعّلًا للتطبيق) باسم wamda-settings.json، والاستيراد يقرأه من نفس المكان. ما نعرض الكود الخام على الشاشة.",
-                 "System note: tvOS has no Files app or document picker, so the file is saved in the app's storage (and iCloud when enabled for the app) as wamda-settings.json, and import reads it from the same place. Raw code is never shown on screen.")
+            // Honest copy: local app storage only. No iCloud claim —
+            // iCloud backup is deferred to a future update, and tvOS
+            // has no Files app / document picker to move the file.
+            note("وين ينحفظ الملف؟ داخل مساحة التطبيق على هذا الجهاز فقط، باسم wamda-settings.json — ما في iCloud ولا تطبيق ملفات على tvOS، فالتصدير والاستيراد يشتغلون على نفس الجهاز، وما تقدر تنقل الملف لجهاز ثاني من داخل التطبيق حاليًا. ما نعرض الكود الخام على الشاشة.",
+                 "Where does the file live? Inside the app's storage on this device only, as wamda-settings.json — there is no iCloud and no Files app on tvOS, so export/import work on this same device and the file cannot be moved to another device from inside the app yet. Raw code is never shown on screen.")
             HStack(spacing: 24) {
                 Button(store.tr("تصدير الإعدادات", "Export Settings")) {
+                    importArmed = false
                     exportSettings()
                 }
-                Button(store.tr("استيراد الإعدادات", "Import Settings")) {
-                    importSettings()
+                .focused($contentFocus, equals: "first.importExport")
+                Button(importArmed
+                       ? store.tr("OK — تأكيد الاستيراد واستبدال إعداداتي",
+                                  "OK — Confirm Import & Replace My Settings")
+                       : store.tr("استيراد الإعدادات", "Import Settings")) {
+                    if importArmed {
+                        importArmed = false
+                        importSettings()
+                    } else {
+                        // Guard first, confirm second: never replace
+                        // settings from an empty/missing file, and
+                        // never on a single accidental press.
+                        if let problem = importFileProblem() {
+                            exportStatus = problem
+                        } else {
+                            importArmed = true
+                            exportStatus = store.tr(
+                                "لقينا ملف إعدادات صالح. الاستيراد بيستبدل إعدادات الملف الحالي — اضغط OK للتأكيد، أو صدّر أولًا إذا تبي نسخة احتياطية.",
+                                "Found a valid settings file. Importing will replace the current profile's settings — press OK to confirm, or export first if you want a backup.")
+                        }
+                    }
+                }
+                if importArmed {
+                    Button(store.tr("إلغاء", "Cancel")) {
+                        importArmed = false
+                        exportStatus = nil
+                    }
                 }
             }
             if let exportStatus {
                 Text(exportStatus)
-                    .foregroundColor(store.palette.accent)
-                    .font(.system(size: 26))
+                    .foregroundColor(store.palette.primaryText)
+                    .font(scaledFont(26))
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .onDisappear { importArmed = false }
+    }
+
+    /// Pre-import guard: returns a plain-language problem, or nil
+    /// when wamda-settings.json exists, is non-empty, and actually
+    /// contains settings. An empty JSON object ({}) would decode
+    /// to factory defaults through the tolerant decoder and wipe
+    /// the profile's settings, so it is rejected here.
+    @MainActor
+    private func importFileProblem() -> String? {
+        guard let dir = FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask).first
+        else {
+            return store.tr(
+                "ما قدرنا نوصل لمساحة التطبيق على هذا الجهاز.",
+                "Could not reach the app's storage on this device.")
+        }
+        let url = dir.appendingPathComponent("wamda-settings.json")
+        guard let data = try? Data(contentsOf: url),
+              !data.isEmpty else {
+            return store.tr(
+                "ما لقينا ملف wamda-settings.json للاستيراد. صدّر أولًا من نفس الجهاز — الملف ينحفظ محليًا فقط، ما في iCloud.",
+                "No wamda-settings.json found to import. Export first on this device — the file is stored locally only, there is no iCloud.")
+        }
+        guard let object = try? JSONSerialization.jsonObject(
+                with: data) as? [String: Any] else {
+            return store.tr(
+                "ملف الاستيراد مو JSON صالح، فما طبّقنا أي تغيير على إعداداتك.",
+                "The import file is not valid JSON, so nothing was changed.")
+        }
+        // Empty object, or an object with no recognised settings
+        // keys, must never reset the profile to defaults.
+        let knownKeys: Set<String> = [
+            "language", "theme", "accentHex", "navigationStyle",
+            "posterShape", "posterSize", "fontChoice",
+            "textSizePercent", "playerPreference",
+            "preferredQuality", "homeRows"]
+        guard !object.isEmpty,
+              !knownKeys.isDisjoint(with: object.keys) else {
+            return store.tr(
+                "ملف الاستيراد فاضي أو ما فيه إعدادات معروفة، فما طبّقنا أي تغيير — إعداداتك الحالية محفوظة مثل ما هي.",
+                "The import file is empty or contains no recognised settings, so nothing was applied — your current settings are untouched.")
+        }
+        return nil
     }
 
     @MainActor
     private func exportSettings() {
         let json = store.exportSettingsJSON()
+        // Empty-JSON guard: "{}" / blank must never be written as
+        // a "successful" backup that later resets settings.
+        let trimmed = json.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard trimmed.count > 2 else {
+            exportStatus = store.tr(
+                "تعذر تجهيز ملف التصدير: الإعدادات طلعت فاضية، فما كتبنا أي ملف.",
+                "Could not prepare the export file: settings came out empty, so no file was written.")
+            return
+        }
         do {
             _ = try JSONDecoder().decode(
                 CustomizationSettings.self, from: Data(json.utf8))
@@ -2116,8 +2285,8 @@ struct SettingsView: View {
                 .attributesOfItem(atPath: url.path)
             let size = (attributes?[.size] as? NSNumber)?.intValue ?? 0
             exportStatus = store.tr(
-                "تم التصدير بنجاح: \(url.lastPathComponent) (\(size) بايت)",
-                "Exported successfully: \(url.lastPathComponent) (\(size) bytes)")
+                "تم التصدير بنجاح داخل التطبيق على هذا الجهاز: \(url.lastPathComponent) (\(size) بايت). ما في نسخة iCloud.",
+                "Exported inside the app on this device: \(url.lastPathComponent) (\(size) bytes). There is no iCloud copy.")
         } else {
             exportStatus = store.tr(
                 "فشل حفظ ملف التصدير على الجهاز",
@@ -2127,26 +2296,50 @@ struct SettingsView: View {
 
     @MainActor
     private func importSettings() {
+        if let problem = importFileProblem() {
+            exportStatus = problem
+            return
+        }
         do {
             try store.importSettingsFromFile()
+            RatingsService.clearCache()
             exportStatus = store.tr(
                 "تم استيراد الإعدادات وتطبيقها",
                 "Settings imported and applied")
         } catch {
             exportStatus = store.tr(
-                "ما لقينا ملف wamda-settings.json صالح للاستيراد. صدّر أولًا من نفس الجهاز أو تأكد من الملف. (\(error.localizedDescription))",
-                "No valid wamda-settings.json found to import. Export first on this device or check the file. (\(error.localizedDescription))")
+                "تعذر استيراد الإعدادات، وإعداداتك الحالية ما تغيرت. (\(error.localizedDescription))",
+                "Could not import settings; your current settings are unchanged. (\(error.localizedDescription))")
         }
     }
 }
 
-/// Small popups for layout/poster/font choices (item: choices open
-/// in a popup on press instead of expanding inline).
+/// Small popups for every choice setting (item 14): options appear
+/// only after pressing the setting; the row shows the current value.
 enum SettingsPopup: String, Identifiable {
     case navigation, posterShape, posterSize, posterQuality
     case oledIntensity, uiFont, subtitleFont, debridProvider
     case nuvioExplanation
+    case language, theme, accent, background, clockPosition
+    case dayTheme, eveningTheme, dayHour, eveningHour, screensaver
+    case trailerDelay
+    case detailLayout, subtitleSize, subtitleColor, subtitlePosition
+    case player, quality, audioLanguage, subtitleLanguage
+    case buffer, audioOutput, audioCodec, subtitleFormat
+    case activeProvider
+    case streamSort, maxStreamSize, subtitleOffset, audioOffset
+    case playbackSpeed, skipIntroMode, skipRecapMode, skipOutroMode
+    case autoMinQuality, autoMaxQuality, autoHDR, kidsCertification
     var id: String { rawValue }
+}
+
+/// One choice inside a popup, with an optional plain-language
+/// explanation under its title.
+private struct SettingsChoice {
+    let title: String
+    var detail: String? = nil
+    let selected: Bool
+    let action: @MainActor () -> Void
 }
 
 @MainActor
@@ -2161,12 +2354,31 @@ extension SettingsView {
             CustomizationSettings.nearestTextSize(percent: clamped)
     }
 
+    // MARK: Value labels (current value shown on each row)
+
     var oledIntensityLabel: String {
         switch store.settings.oledBlackIntensity {
         case ..<0.6: return store.tr("خفيفة ٥٠٪", "Light 50%")
         case ..<0.9: return store.tr("قوية ٧٥٪", "Strong 75%")
         default: return store.tr("أسود تام ١٠٠٪", "True black 100%")
         }
+    }
+
+    var accentLabel: String {
+        if let preset = ColorPresets.accents.first(
+            where: { $0.hex == store.settings.accentHex }) {
+            return preset.name
+        }
+        return store.settings.accentHex
+    }
+
+    var backgroundLabel: String {
+        if let preset = ColorPresets.backgrounds.first(
+            where: { $0.hex == store.settings.backgroundHex }) {
+            return preset.name
+        }
+        return store.settings.backgroundHex
+            ?? store.tr("حسب الثيم", "Theme default")
     }
 
     func navigationLabel(_ style: NavigationStyle) -> String {
@@ -2193,7 +2405,219 @@ extension SettingsView {
         }
     }
 
-    // MARK: Theme preview cards
+    func clockPositionLabel(_ position: ClockPosition) -> String {
+        position == .right
+            ? store.tr("يمين", "Right")
+            : store.tr("يسار", "Left")
+    }
+
+    func hourLabel(_ hour: Int) -> String {
+        String(format: "%02d:00", min(max(hour, 0), 23))
+    }
+
+    func screensaverLabel(_ minutes: Int) -> String {
+        switch minutes {
+        case 2: return store.tr("دقيقتان", "2 minutes")
+        case 5: return store.tr("٥ دقائق", "5 minutes")
+        case 10: return store.tr("١٠ دقائق", "10 minutes")
+        default: return store.tr("إيقاف", "Off")
+        }
+    }
+
+    func detailLayoutLabel(_ layout: DetailLayout) -> String {
+        layout == .backdropFirst
+            ? store.tr("خلفية كبيرة أولًا", "Backdrop First")
+            : store.tr("ملصق أولًا", "Poster First")
+    }
+
+    func subtitleSizeLabel(_ size: TextSizeChoice) -> String {
+        switch size {
+        case .small: return store.tr("صغير", "Small")
+        case .standard: return store.tr("قياسي", "Standard")
+        case .large: return store.tr("كبير", "Large")
+        }
+    }
+
+    func subtitleColorLabel(_ hex: String) -> String {
+        switch hex {
+        case "#FFFFFF": return store.tr("أبيض", "White")
+        case "#FFE45C": return store.tr("أصفر", "Yellow")
+        case "#7CFC9A": return store.tr("أخضر", "Green")
+        case "#7CD4FC": return store.tr("سماوي", "Sky blue")
+        default: return hex
+        }
+    }
+
+    func subtitlePositionLabel(_ position: SubtitlePosition) -> String {
+        switch position {
+        case .bottom: return store.tr("أسفل الشاشة", "Bottom")
+        case .lowerThird: return store.tr("الثلث السفلي", "Lower Third")
+        case .center: return store.tr("الوسط", "Center")
+        }
+    }
+
+    /// Preferred player names (item 13): each option is explained
+    /// in the popup, in Arabic first.
+    func playerLabel(_ player: PlayerPreference) -> String {
+        switch player {
+        case .auto:
+            return store.tr("تلقائي حسب الرابط", "Auto per stream")
+        case .native:
+            return store.tr("السريع (Apple)", "Fast (Apple)")
+        case .wideCompat:
+            return store.tr("مشغّل الريمكس (4K/Dolby Vision)",
+                            "Remux player (4K/Dolby Vision)")
+        case .externalInfuse:
+            return store.tr("مشغّل خارجي: Infuse",
+                            "External player: Infuse")
+        }
+    }
+
+    func playerDetail(_ player: PlayerPreference) -> String {
+        switch player {
+        case .auto:
+            return store.tr(
+                "الموصى به: Wamda تختار المشغّل المناسب لكل رابط بنفسها — السريع للروابط العادية، ومشغّل الريمكس للملفات الثقيلة Dolby Vision/HDR.",
+                "Recommended: Wamda picks the right player per stream — Fast for regular streams, the remux player for heavy Dolby Vision/HDR files.")
+        case .native:
+            return store.tr(
+                "مشغّل Apple الأصلي: الأسرع بدءًا والأخف، مناسب للروابط العادية MP4/HLS. ما يدعم ملفات الريمكس الثقيلة ولا بعض صيغ الصوت والترجمة المدمجة.",
+                "Apple's native player: fastest to start, best for regular MP4/HLS streams. No heavy remux, and some embedded audio/subtitle formats are unsupported.")
+        case .wideCompat:
+            return store.tr(
+                "مشغّل الريمكس: للملفات الثقيلة 4K مع Dolby Vision وHDR وTrueHD/DTS وترجمة PGS المدمجة. أثقل بدءًا من السريع لكنه الأقوى للجودة القصوى.",
+                "The remux player: heavy 4K files with Dolby Vision, HDR, TrueHD/DTS and embedded PGS subtitles. Slower to start than Fast, strongest for maximum quality.")
+        case .externalInfuse:
+            return store.tr(
+                "يفتح الرابط في تطبيق Infuse الخارجي إذا كان مثبّتًا، وترجع لـ Wamda بعده. تقدّم المشاهدة يتزامن عبر Trakt. الروابط اللي تحتاج هيدرز خاصة من الإضافة ممكن ما تشتغل فيه.",
+                "Opens the stream in the external Infuse app when installed, then returns to Wamda. Progress syncs via Trakt. Streams needing custom add-on headers may fail there.")
+        }
+    }
+
+    func qualityLabel(_ quality: QualityPreference) -> String {
+        quality == .auto
+            ? store.tr("تلقائي — الأفضل المتوفر", "Auto — best available")
+            : quality.label
+    }
+
+    func languageCodeLabel(_ code: String) -> String {
+        switch code {
+        case "ar": return store.tr("العربية", "Arabic")
+        case "en": return "English"
+        case "original": return store.tr("الأصلية", "Original")
+        default: return code
+        }
+    }
+
+    func bufferLabel(_ buffer: BufferSizeChoice) -> String {
+        switch buffer {
+        case .standard:
+            return store.tr("قياسي (٤٠ ثانية)", "Standard (~40s)")
+        case .large:
+            return store.tr("كبير (دقيقتان) — موصى به للريمكس",
+                            "Large (~2 min) — recommended")
+        case .maximum:
+            return store.tr("أقصى (٥ دقائق)", "Maximum (~5 min)")
+        }
+    }
+
+    func audioOutputLabel(_ output: AudioOutputPreference) -> String {
+        switch output {
+        case .tvSpeakers:
+            return store.tr("سماعات التلفزيون (LG C2)",
+                            "TV speakers (LG C2)")
+        case .tvSpeakersNight:
+            return store.tr("سماعات التلفزيون — وضع ليلي",
+                            "TV speakers — night mode")
+        case .surround:
+            return store.tr("صوت محيطي (ساوندبار/رسيفر)",
+                            "Surround (soundbar/receiver)")
+        case .losslessPCM:
+            return store.tr("PCM بدون فقدان", "Lossless PCM")
+        }
+    }
+
+    func audioCodecLabel(_ codec: AudioCodecPreference) -> String {
+        switch codec {
+        case .auto: return store.tr("تلقائي", "Auto")
+        case .trueHD: return "TrueHD"
+        case .dts: return "DTS / DTS-HD"
+        case .eac3: return "E-AC-3"
+        }
+    }
+
+    func subtitleFormatLabel(_ format: SubtitleFormatPreference) -> String {
+        switch format {
+        case .auto: return store.tr("تلقائي", "Auto")
+        case .text: return store.tr("نصية (SRT/VTT)", "Text (SRT/VTT)")
+        case .pgs: return "PGS"
+        case .ass: return "ASS"
+        }
+    }
+
+    func streamSortLabel(_ order: StreamSortOrder) -> String {
+        switch order {
+        case .smart: return store.tr("ذكي (حسب تفضيلاتي)", "Smart")
+        case .quality: return store.tr("الجودة", "Quality")
+        case .size: return store.tr("الحجم", "Size")
+        case .addonOrder: return store.tr("ترتيب الإضافات", "Add-on Order")
+        }
+    }
+
+    func maxStreamSizeLabel(_ gb: Double) -> String {
+        gb <= 0
+            ? store.tr("بدون حد", "Unlimited")
+            : "\(Int(gb)) GB"
+    }
+
+    func offsetLabel(_ ms: Int) -> String {
+        ms == 0
+            ? store.tr("بدون إزاحة", "None")
+            : "\(ms) ms"
+    }
+
+    func speedLabel(_ speed: Double) -> String {
+        String(format: "%.2gx", speed)
+    }
+
+    func skipModeLabel(_ mode: SkipSegmentMode) -> String {
+        mode == .manual
+            ? store.tr("يدوي (زر)", "Manual (button)")
+            : store.tr("تلقائي", "Automatic")
+    }
+
+    func qualityRankLabel(_ rank: Int, allowNone: Bool) -> String {
+        switch rank {
+        case 2: return "720p"
+        case 3: return "1080p"
+        case 4: return "4K"
+        default:
+            return allowNone
+                ? store.tr("بدون حد", "No minimum")
+                : "4K"
+        }
+    }
+
+    func hdrLabel(_ hdr: AutoHDRPreference) -> String {
+        switch hdr {
+        case .any: return store.tr("أي نوع", "Any")
+        case .dolbyVision: return "Dolby Vision"
+        case .hdr10: return "HDR10"
+        case .hdr10Plus: return "HDR10+"
+        case .sdr: return "SDR"
+        }
+    }
+
+    func kidsCertLabel(_ cert: KidsMaxCertification) -> String {
+        switch cert {
+        case .g: return "G"
+        case .pg: return "PG"
+        case .pg13: return "PG-13"
+        case .r: return "R"
+        }
+    }
+
+    // MARK: Theme preview cards (inside the theme popup)
 
     func themePreviewCard(_ theme: AppTheme) -> some View {
         let isSelected = store.settings.theme == theme
@@ -2206,8 +2630,9 @@ extension SettingsView {
         return Button {
             store.settings.theme = theme
             store.settings.autoThemeEnabled = false
+            activePopup = nil
         } label: {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
                 ZStack(alignment: .bottomLeading) {
                     LinearGradient(colors: palette.backgroundGradient,
                                    startPoint: .topLeading,
@@ -2228,34 +2653,36 @@ extension SettingsView {
                                                 lineWidth: index == 1
                                                     ? theme.focusBorderWidth
                                                     : 1))
-                                .frame(width: 62, height: 92)
+                                .frame(width: 56, height: 82)
                                 .scaleEffect(index == 1
                                              ? theme.focusScale : 1.0)
                         }
                     }
-                    .padding(18)
+                    .padding(16)
                 }
-                .frame(height: 150)
+                .frame(height: 124)
                 .clipShape(RoundedRectangle(
                     cornerRadius: theme.cardCornerRadius,
                     style: .continuous))
-                Text(store.tr(theme.labelArabic, theme.labelEnglish))
-                    .font(.system(size: 28, weight: .bold))
-                    .foregroundColor(store.palette.primaryText)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 14) {
+                    Text(store.tr(theme.labelArabic, theme.labelEnglish))
+                        .font(scaledFont(28, weight: .bold))
+                        .foregroundColor(store.palette.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if isSelected {
+                        Label(store.tr("الثيم الحالي", "Current theme"),
+                              systemImage: "checkmark.circle.fill")
+                            .foregroundColor(store.palette.primaryText)
+                            .font(scaledFont(23, weight: .semibold))
+                    }
+                }
                 Text(theme.characterArabic)
-                    .font(.system(size: 21))
+                    .font(scaledFont(21))
                     .foregroundColor(store.palette.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
-                if isSelected {
-                    Label(store.tr("الثيم الحالي", "Current theme"),
-                          systemImage: "checkmark.circle.fill")
-                        .foregroundColor(store.palette.accent)
-                        .font(.system(size: 23, weight: .semibold))
-                }
             }
             .padding(20)
-            .frame(width: 318, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
                     .fill(store.palette.surface)
@@ -2267,147 +2694,729 @@ extension SettingsView {
                                     : Color.white.opacity(0.08),
                                     lineWidth: isSelected ? 4 : 1)))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WamdaFocusButtonStyle(
+            cornerRadius: 22, scale: 1.02))
     }
 
     // MARK: Popup content
 
+    /// Scrollable popup shell: choices scroll with the arrows past
+    /// the first rows (font list, hours, offsets — items 12/14).
+    /// The close button sits in the header so it is always one
+    /// up-press away, however long the list is.
     @ViewBuilder
     func popupView(_ popup: SettingsPopup) -> some View {
-        VStack(alignment: .leading, spacing: 22) {
-            switch popup {
-            case .navigation:
-                popupTitle("شريط التنقل", "Navigation Bar")
-                choiceButton(navigationLabel(.sidebar),
-                             selected: store.settings.navigationStyle == .sidebar) {
-                    store.settings.navigationStyle = .sidebar
-                }
-                choiceButton(navigationLabel(.topBar),
-                             selected: store.settings.navigationStyle == .topBar) {
-                    store.settings.navigationStyle = .topBar
-                }
-                choiceButton(navigationLabel(.none),
-                             selected: store.settings.navigationStyle == .none) {
-                    store.settings.navigationStyle = .none
-                }
-            case .posterShape:
-                popupTitle("شكل الملصق", "Poster Shape")
-                choiceButton(store.tr("عمودي", "Portrait"),
-                             selected: store.settings.posterShape == .portrait) {
-                    store.settings.posterShape = .portrait
-                }
-                choiceButton(store.tr("أفقي", "Landscape"),
-                             selected: store.settings.posterShape == .landscape) {
-                    store.settings.posterShape = .landscape
-                }
-            case .posterSize:
-                popupTitle("حجم الملصق", "Poster Size")
-                ForEach(PosterSize.allCases) { size in
-                    choiceButton(posterSizeLabel(size),
-                                 selected: store.settings.posterSize == size) {
-                        store.settings.posterSize = size
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 20) {
+                    Spacer(minLength: 0)
+                    Button {
+                        activePopup = nil
+                    } label: {
+                        Label(store.tr("إغلاق", "Close"),
+                              systemImage: "xmark.circle.fill")
+                            .font(scaledFont(25, weight: .semibold))
+                            .foregroundColor(store.palette.primaryText)
+                            .padding(.horizontal, 22)
+                            .padding(.vertical, 12)
+                            .background(
+                                RoundedRectangle(cornerRadius: 14,
+                                                 style: .continuous)
+                                    .fill(Color.white.opacity(0.08)))
                     }
+                    .buttonStyle(WamdaFocusButtonStyle(
+                        cornerRadius: 14, scale: 1.04))
                 }
-            case .posterQuality:
-                popupTitle("جودة البوسترات", "Poster Quality")
-                ForEach(PosterQuality.allCases) { quality in
-                    choiceButton(posterQualityLabel(quality),
-                                 selected: store.settings.posterQuality == quality) {
-                        store.settings.posterQuality = quality
-                    }
-                }
-            case .oledIntensity:
-                popupTitle("كثافة الأسود", "Black Intensity")
-                choiceButton(store.tr("خفيفة ٥٠٪", "Light 50%"),
-                             selected: store.settings.oledBlackIntensity < 0.6) {
-                    store.settings.oledBlackIntensity = 0.5
-                }
-                choiceButton(store.tr("قوية ٧٥٪", "Strong 75%"),
-                             selected: store.settings.oledBlackIntensity >= 0.6
-                                 && store.settings.oledBlackIntensity < 0.9) {
-                    store.settings.oledBlackIntensity = 0.75
-                }
-                choiceButton(store.tr("أسود تام ١٠٠٪", "True black 100%"),
-                             selected: store.settings.oledBlackIntensity >= 0.9) {
-                    store.settings.oledBlackIntensity = 1.0
-                }
-            case .uiFont:
-                fontPopup(isSubtitle: false)
-            case .subtitleFont:
-                fontPopup(isSubtitle: true)
-            case .debridProvider:
-                popupTitle("خدمة Debrid", "Debrid Provider")
-                choiceButton(store.tr("بدون خدمة", "None"),
-                             selected: store.settings.debridProvider == .none) {
-                    store.settings.debridProvider = .none
-                }
-                choiceButton("Real-Debrid",
-                             selected: store.settings.debridProvider == .realDebrid) {
-                    store.settings.debridProvider = .realDebrid
-                }
-                choiceButton("TorBox",
-                             selected: store.settings.debridProvider == .torBox) {
-                    store.settings.debridProvider = .torBox
-                }
-            case .nuvioExplanation:
-                popupTitle("حساب Nuvio", "Nuvio Account")
-                Text(store.tr(
-                    "Nuvio ما يوفر واجهة حسابات عامة موثقة نقدر نربطها بأمان، فما اخترعنا طريقة دخول غير رسمية ولا نطلب كلمة مرور Nuvio.",
-                    "Nuvio provides no verifiable public account API we can connect safely, so we did not invent an unofficial sign-in and never ask for your Nuvio password."))
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(store.tr(
-                    "البدائل اللي تشتغل الآن:\n١) أضف إضافاتك برابط manifest من قسم «الإضافات» — نفس الإضافات اللي تستخدمها في Nuvio.\n٢) اربط حساب Stremio من قسم الحسابات وبتستورد مجموعة إضافاتك منه مباشرة.\n٣) تقدّم المشاهدة وقائمتك يتزامنون عبر Trakt مع Infuse وغيره.",
-                    "Alternatives that work now:\n1) Add your add-ons by manifest URL in the Add-ons section — the same add-ons you use in Nuvio.\n2) Connect your Stremio account in Accounts to import your collection directly.\n3) Progress and your list sync through Trakt with Infuse and others."))
-                    .fixedSize(horizontal: false, vertical: true)
-                Button(store.tr("تمام، فهمت", "Got it")) {
-                    activePopup = nil
-                }
+                popupContent(popup)
             }
-            if popup != .nuvioExplanation {
-                Button(store.tr("إغلاق", "Close")) {
-                    activePopup = nil
-                }
-                .padding(.top, 8)
-            }
+            .padding(44)
+            .frame(minWidth: 780, maxWidth: 980, alignment: .leading)
         }
-        .padding(48)
-        .frame(minWidth: 760, maxWidth: 980, alignment: .leading)
+        .frame(maxHeight: 880)
+        .focusSection()
+        .buttonStyle(WamdaFocusButtonStyle(
+            cornerRadius: 16, scale: 1.02))
         .background(store.palette.background)
         .foregroundColor(store.palette.primaryText)
     }
 
+    /// AnyView-erased on purpose: a 45-case ViewBuilder switch
+    /// builds a huge buildEither type and can stall the
+    /// type checker; erasure keeps each popup independent.
+    func popupContent(_ popup: SettingsPopup) -> AnyView {
+        switch popup {
+        case .language:
+            return AnyView(Group {
+                choicePopup("لغة الواجهة", "UI Language",
+                    AppLanguage.allCases.map { language in
+                        SettingsChoice(
+                            title: language.label,
+                            selected: store.settings.language == language) {
+                            store.settings.language = language
+                        }
+                    })
+            })
+        case .theme:
+            return AnyView(Group {
+                popupTitle("الثيم — لكل ثيم شخصيته",
+                           "Theme — each has its own character")
+                Text(store.tr(
+                    "الثيمات تختلف في الخلفية وحواف البطاقات وحركة المؤشر، مو بس اللون. اضغط أي معاينة لتطبيقها فورًا.",
+                    "Themes differ in background, card corners and cursor motion — not just colour. Select a preview to apply it instantly."))
+                    .font(scaledFont(24))
+                    .foregroundColor(store.palette.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                ForEach(AppTheme.allCases) { theme in
+                    themePreviewCard(theme)
+                }
+            })
+        case .accent:
+            return AnyView(Group {
+                popupTitle("لون التمييز", "Accent Color")
+                Text(store.tr(
+                    "يغيّر لون المؤشر وحلقته فقط — لون النص تحت المؤشر يبقى مثل ما هو.",
+                    "Changes only the cursor and its ring — text under the cursor keeps its colour."))
+                    .font(scaledFont(24))
+                    .foregroundColor(store.palette.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                ForEach(ColorPresets.accents) { preset in
+                    swatchButton(
+                        title: preset.name,
+                        hex: preset.hex ?? "",
+                        selected: store.settings.accentHex == preset.hex) {
+                        if let hex = preset.hex {
+                            store.settings.accentHex = hex
+                        }
+                    }
+                }
+            })
+        case .background:
+            return AnyView(Group {
+                choicePopup("لون الخلفية", "Background Color",
+                    ColorPresets.backgrounds.map { preset in
+                        SettingsChoice(
+                            title: preset.name,
+                            selected: store.settings.backgroundHex
+                                == preset.hex) {
+                            store.settings.backgroundHex = preset.hex
+                        }
+                    })
+            })
+        case .clockPosition:
+            return AnyView(Group {
+                choicePopup("مكان الساعة", "Clock Position", [
+                    SettingsChoice(
+                        title: clockPositionLabel(.right),
+                        selected: store.settings.clockPosition == .right) {
+                        store.settings.clockPosition = .right
+                    },
+                    SettingsChoice(
+                        title: clockPositionLabel(.left),
+                        selected: store.settings.clockPosition == .left) {
+                        store.settings.clockPosition = .left
+                    }
+                ])
+            })
+        case .dayTheme:
+            return AnyView(Group {
+                themeChoicePopup("ثيم النهار", "Day Theme",
+                                 current: store.settings.dayTheme) { theme in
+                    store.settings.dayTheme = theme
+                }
+            })
+        case .eveningTheme:
+            return AnyView(Group {
+                themeChoicePopup("ثيم المساء", "Evening Theme",
+                                 current: store.settings.eveningTheme) { theme in
+                    store.settings.eveningTheme = theme
+                }
+            })
+        case .dayHour:
+            return AnyView(Group {
+                hourChoicePopup("يبدأ ثيم النهار الساعة",
+                                "Day Theme Starts",
+                                current: store.settings.dayThemeStartHour) {
+                    store.settings.dayThemeStartHour = $0
+                }
+            })
+        case .eveningHour:
+            return AnyView(Group {
+                hourChoicePopup("يبدأ ثيم المساء الساعة",
+                                "Evening Theme Starts",
+                                current: store.settings.eveningThemeStartHour) {
+                    store.settings.eveningThemeStartHour = $0
+                }
+            })
+        case .screensaver:
+            return AnyView(Group {
+                choicePopup("شاشة التوقف", "Screensaver",
+                    [0, 2, 5, 10].map { minutes in
+                        SettingsChoice(
+                            title: screensaverLabel(minutes),
+                            selected: store.settings.screensaverMinutes
+                                == minutes) {
+                            store.settings.screensaverMinutes = minutes
+                        }
+                    })
+            })
+        case .trailerDelay:
+            return AnyView(Group {
+                choicePopup("معاينة الإعلان عند التركيز",
+                            "Trailer Preview on Focus",
+                    TrailerPreviewDelay.allCases.map { delay in
+                        SettingsChoice(
+                            title: store.tr(delay.labelArabic,
+                                            delay.labelEnglish),
+                            selected: store.settings.trailerPreviewDelay
+                                == delay) {
+                            trailerPreviewDelayBinding.wrappedValue = delay
+                        }
+                    })
+            })
+        case .navigation:
+            return AnyView(Group {
+                choicePopup("شريط التنقل", "Navigation Bar",
+                    NavigationStyle.allCases.map { style in
+                        SettingsChoice(
+                            title: navigationLabel(style),
+                            selected: store.settings.navigationStyle
+                                == style) {
+                            store.settings.navigationStyle = style
+                        }
+                    })
+            })
+        case .posterShape:
+            return AnyView(Group {
+                choicePopup("شكل الملصق", "Poster Shape", [
+                    SettingsChoice(
+                        title: store.tr("عمودي", "Portrait"),
+                        selected: store.settings.posterShape == .portrait) {
+                        store.settings.posterShape = .portrait
+                    },
+                    SettingsChoice(
+                        title: store.tr("أفقي", "Landscape"),
+                        selected: store.settings.posterShape == .landscape) {
+                        store.settings.posterShape = .landscape
+                    }
+                ])
+            })
+        case .posterSize:
+            return AnyView(Group {
+                choicePopup("حجم الملصق", "Poster Size",
+                    PosterSize.allCases.map { size in
+                        SettingsChoice(
+                            title: posterSizeLabel(size),
+                            selected: store.settings.posterSize == size) {
+                            store.settings.posterSize = size
+                        }
+                    })
+            })
+        case .posterQuality:
+            return AnyView(Group {
+                choicePopup("جودة البوسترات", "Poster Quality",
+                    PosterQuality.allCases.map { quality in
+                        SettingsChoice(
+                            title: posterQualityLabel(quality),
+                            selected: store.settings.posterQuality
+                                == quality) {
+                            store.settings.posterQuality = quality
+                        }
+                    })
+            })
+        case .oledIntensity:
+            return AnyView(Group {
+                choicePopup("كثافة الأسود", "Black Intensity", [
+                    SettingsChoice(
+                        title: store.tr("خفيفة ٥٠٪", "Light 50%"),
+                        selected: store.settings.oledBlackIntensity < 0.6) {
+                        store.settings.oledBlackIntensity = 0.5
+                    },
+                    SettingsChoice(
+                        title: store.tr("قوية ٧٥٪", "Strong 75%"),
+                        selected: store.settings.oledBlackIntensity >= 0.6
+                            && store.settings.oledBlackIntensity < 0.9) {
+                        store.settings.oledBlackIntensity = 0.75
+                    },
+                    SettingsChoice(
+                        title: store.tr("أسود تام ١٠٠٪", "True black 100%"),
+                        selected: store.settings.oledBlackIntensity >= 0.9) {
+                        store.settings.oledBlackIntensity = 1.0
+                    }
+                ])
+            })
+        case .uiFont:
+            return AnyView(Group {
+                fontPopup(isSubtitle: false)
+            })
+        case .subtitleFont:
+            return AnyView(Group {
+                fontPopup(isSubtitle: true)
+            })
+        case .detailLayout:
+            return AnyView(Group {
+                choicePopup("تخطيط التفاصيل", "Detail Layout",
+                    DetailLayout.allCases.map { layout in
+                        SettingsChoice(
+                            title: detailLayoutLabel(layout),
+                            selected: store.settings.detailLayout
+                                == layout) {
+                            store.settings.detailLayout = layout
+                        }
+                    })
+            })
+        case .subtitleSize:
+            return AnyView(Group {
+                choicePopup("حجم الترجمة", "Subtitle Size",
+                    TextSizeChoice.allCases.map { size in
+                        SettingsChoice(
+                            title: subtitleSizeLabel(size),
+                            selected: store.settings.subtitleSize == size) {
+                            store.settings.subtitleSize = size
+                        }
+                    })
+            })
+        case .subtitleColor:
+            return AnyView(Group {
+                popupTitle("لون الترجمة", "Subtitle Color")
+                ForEach(["#FFFFFF", "#FFE45C", "#7CFC9A", "#7CD4FC"],
+                        id: \.self) { hex in
+                    swatchButton(
+                        title: subtitleColorLabel(hex),
+                        hex: hex,
+                        selected: store.settings.subtitleColorHex == hex) {
+                        store.settings.subtitleColorHex = hex
+                    }
+                }
+            })
+        case .subtitlePosition:
+            return AnyView(Group {
+                choicePopup("مكان الترجمة", "Subtitle Position",
+                    SubtitlePosition.allCases.map { position in
+                        SettingsChoice(
+                            title: subtitlePositionLabel(position),
+                            selected: store.settings.subtitlePosition
+                                == position) {
+                            store.settings.subtitlePosition = position
+                        }
+                    })
+            })
+        case .player:
+            return AnyView(Group {
+                choicePopup("المشغّل المفضل", "Preferred Player",
+                    PlayerPreference.allCases.map { player in
+                        SettingsChoice(
+                            title: playerLabel(player),
+                            detail: playerDetail(player),
+                            selected: store.settings.playerPreference
+                                == player) {
+                            store.settings.playerPreference = player
+                        }
+                    })
+            })
+        case .quality:
+            return AnyView(Group {
+                choicePopup("الجودة المفضلة", "Preferred Quality",
+                    QualityPreference.allCases.map { quality in
+                        SettingsChoice(
+                            title: qualityLabel(quality),
+                            selected: store.settings.preferredQuality
+                                == quality) {
+                            store.settings.preferredQuality = quality
+                        }
+                    })
+            })
+        case .audioLanguage:
+            return AnyView(Group {
+                languageChoicePopup(
+                    "لغة الصوت المفضلة", "Preferred Audio",
+                    current: store.settings.preferredAudioLanguage) {
+                    store.settings.preferredAudioLanguage = $0
+                }
+            })
+        case .subtitleLanguage:
+            return AnyView(Group {
+                languageChoicePopup(
+                    "لغة الترجمة المفضلة", "Preferred Subtitles",
+                    current: store.settings.preferredSubtitleLanguage) {
+                    store.settings.preferredSubtitleLanguage = $0
+                }
+            })
+        case .buffer:
+            return AnyView(Group {
+                choicePopup("حجم التخزين المؤقت (البافر)", "Buffer Size",
+                    BufferSizeChoice.allCases.map { buffer in
+                        SettingsChoice(
+                            title: bufferLabel(buffer),
+                            selected: store.settings.bufferSize == buffer) {
+                            store.settings.bufferSize = buffer
+                        }
+                    })
+            })
+        case .audioOutput:
+            return AnyView(Group {
+                choicePopup("إخراج الصوت", "Audio Output",
+                    AudioOutputPreference.allCases.map { output in
+                        SettingsChoice(
+                            title: audioOutputLabel(output),
+                            selected: store.settings.audioOutput
+                                == output) {
+                            store.settings.audioOutput = output
+                        }
+                    })
+            })
+        case .audioCodec:
+            return AnyView(Group {
+                choicePopup("ترميز الصوت المفضل",
+                            "Preferred Audio Codec",
+                    AudioCodecPreference.allCases.map { codec in
+                        SettingsChoice(
+                            title: audioCodecLabel(codec),
+                            selected: store.settings.preferredAudioCodec
+                                == codec) {
+                            store.settings.preferredAudioCodec = codec
+                        }
+                    })
+            })
+        case .subtitleFormat:
+            return AnyView(Group {
+                choicePopup("صيغة الترجمة المفضلة",
+                            "Preferred Subtitle Format",
+                    SubtitleFormatPreference.allCases.map { format in
+                        SettingsChoice(
+                            title: subtitleFormatLabel(format),
+                            selected: store.settings.subtitleFormat
+                                == format) {
+                            store.settings.subtitleFormat = format
+                        }
+                    })
+            })
+        case .activeProvider:
+            return AnyView(Group {
+                choicePopup("الحساب النشط", "Active Account",
+                    AccountProvider.allCases.map { provider in
+                        SettingsChoice(
+                            title: provider.label,
+                            selected: store.settings.activeProvider
+                                == provider) {
+                            store.settings.activeProvider = provider
+                        }
+                    })
+            })
+        case .debridProvider:
+            return AnyView(Group {
+                choicePopup("خدمة Debrid", "Debrid Provider", [
+                    SettingsChoice(
+                        title: store.tr("بدون خدمة", "None"),
+                        selected: store.settings.debridProvider == .none) {
+                        store.settings.debridProvider = .none
+                    },
+                    SettingsChoice(
+                        title: "Real-Debrid",
+                        selected: store.settings.debridProvider
+                            == .realDebrid) {
+                        store.settings.debridProvider = .realDebrid
+                    },
+                    SettingsChoice(
+                        title: "TorBox",
+                        selected: store.settings.debridProvider
+                            == .torBox) {
+                        store.settings.debridProvider = .torBox
+                    }
+                ])
+            })
+        case .streamSort:
+            return AnyView(Group {
+                choicePopup("ترتيب الروابط الافتراضي",
+                            "Default Stream Sort",
+                    StreamSortOrder.allCases.map { order in
+                        SettingsChoice(
+                            title: streamSortLabel(order),
+                            selected: store.settings.streamSortOrder
+                                == order) {
+                            store.settings.streamSortOrder = order
+                        }
+                    })
+            })
+        case .maxStreamSize:
+            return AnyView(Group {
+                choicePopup("أقصى حجم رابط", "Max Stream Size",
+                    [0.0, 20.0, 40.0, 60.0, 90.0].map { gb in
+                        SettingsChoice(
+                            title: maxStreamSizeLabel(gb),
+                            selected: store.settings.maxStreamSizeGB == gb) {
+                            store.settings.maxStreamSizeGB = gb
+                        }
+                    })
+            })
+        case .subtitleOffset:
+            return AnyView(Group {
+                offsetChoicePopup(
+                    "إزاحة الترجمة الافتراضية",
+                    "Default Subtitle Offset",
+                    current: store.settings.subtitleOffsetMs) {
+                    store.settings.subtitleOffsetMs = $0
+                }
+            })
+        case .audioOffset:
+            return AnyView(Group {
+                offsetChoicePopup(
+                    "إزاحة الصوت الافتراضية", "Default Audio Offset",
+                    current: store.settings.audioOffsetMs) {
+                    store.settings.audioOffsetMs = $0
+                }
+            })
+        case .playbackSpeed:
+            return AnyView(Group {
+                choicePopup("سرعة التشغيل الافتراضية",
+                            "Default Playback Speed",
+                    [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0].map { speed in
+                        SettingsChoice(
+                            title: speedLabel(speed),
+                            selected: store.settings.defaultPlaybackSpeed
+                                == speed) {
+                            store.settings.defaultPlaybackSpeed = speed
+                        }
+                    })
+            })
+        case .skipIntroMode:
+            return AnyView(Group {
+                skipModeChoicePopup(
+                    "وضع تخطي المقدمة", "Skip Intro Mode",
+                    current: store.settings.skipIntroMode) {
+                    store.settings.skipIntroMode = $0
+                }
+            })
+        case .skipRecapMode:
+            return AnyView(Group {
+                skipModeChoicePopup(
+                    "وضع تخطي الملخص", "Skip Recap Mode",
+                    current: store.settings.skipRecapMode) {
+                    store.settings.skipRecapMode = $0
+                }
+            })
+        case .skipOutroMode:
+            return AnyView(Group {
+                skipModeChoicePopup(
+                    "وضع تخطي النهاية", "Skip Outro Mode",
+                    current: store.settings.skipOutroMode) {
+                    store.settings.skipOutroMode = $0
+                }
+            })
+        case .autoMinQuality:
+            return AnyView(Group {
+                choicePopup("أقل جودة", "Minimum Quality",
+                    [0, 2, 3, 4].map { rank in
+                        SettingsChoice(
+                            title: qualityRankLabel(rank, allowNone: true),
+                            selected: store.settings.autoMinQualityRank
+                                == rank) {
+                            store.settings.autoMinQualityRank = rank
+                        }
+                    })
+            })
+        case .autoMaxQuality:
+            return AnyView(Group {
+                choicePopup("أقصى جودة", "Maximum Quality",
+                    [2, 3, 4].map { rank in
+                        SettingsChoice(
+                            title: qualityRankLabel(rank, allowNone: false),
+                            selected: store.settings.autoMaxQualityRank
+                                == rank) {
+                            store.settings.autoMaxQualityRank = rank
+                        }
+                    })
+            })
+        case .autoHDR:
+            return AnyView(Group {
+                choicePopup("نوع HDR المفضل", "Preferred HDR",
+                    AutoHDRPreference.allCases.map { hdr in
+                        SettingsChoice(
+                            title: hdrLabel(hdr),
+                            selected: store.settings.autoPreferredHDR
+                                == hdr) {
+                            store.settings.autoPreferredHDR = hdr
+                        }
+                    })
+            })
+        case .kidsCertification:
+            return AnyView(Group {
+                choicePopup("أقصى تصنيف عمري للأطفال",
+                            "Kids Max Certification",
+                    KidsMaxCertification.allCases.map { cert in
+                        SettingsChoice(
+                            title: kidsCertLabel(cert),
+                            selected: store.settings.kidsMaxCertification
+                                == cert) {
+                            store.settings.kidsMaxCertification = cert
+                        }
+                    })
+            })
+        case .nuvioExplanation:
+            return AnyView(Group {
+                popupTitle("حساب Nuvio", "Nuvio Account")
+                Text(store.tr(
+                    "Nuvio ما يوفر واجهة حسابات عامة موثقة نقدر نربطها بأمان، فما اخترعنا طريقة دخول غير رسمية ولا نطلب كلمة مرور Nuvio.",
+                    "Nuvio provides no verifiable public account API we can connect safely, so we did not invent an unofficial sign-in and never ask for your Nuvio password."))
+                    .font(scaledFont(26))
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(store.tr(
+                    "البدائل اللي تشتغل الآن:\n١) أضف إضافاتك برابط manifest من قسم «الإضافات» — نفس الإضافات اللي تستخدمها في Nuvio.\n٢) اربط حساب Stremio من قسم الحسابات وبتستورد مجموعة إضافاتك منه مباشرة.\n٣) تقدّم المشاهدة وقائمتك يتزامنون عبر Trakt مع Infuse وغيره.",
+                    "Alternatives that work now:\n1) Add your add-ons by manifest URL in the Add-ons section — the same add-ons you use in Nuvio.\n2) Connect your Stremio account in Accounts to import your collection directly.\n3) Progress and your list sync through Trakt with Infuse and others."))
+                    .font(scaledFont(26))
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(store.tr("تمام، فهمت", "Got it")) {
+                    activePopup = nil
+                }
+                .font(scaledFont(27, weight: .semibold))
+            })
+        }
+    }
+
+    // MARK: Popup building blocks
+
+    @ViewBuilder
+    func choicePopup(_ arabic: String, _ english: String,
+                     _ options: [SettingsChoice]) -> some View {
+        popupTitle(arabic, english)
+        ForEach(Array(options.enumerated()), id: \.offset) { _, option in
+            choiceButton(option.title, detail: option.detail,
+                         selected: option.selected,
+                         action: option.action)
+        }
+    }
+
+    @ViewBuilder
+    func themeChoicePopup(_ arabic: String, _ english: String,
+                          current: AppTheme,
+                          apply: @escaping @MainActor (AppTheme) -> Void)
+        -> some View {
+        choicePopup(arabic, english,
+            AppTheme.allCases.map { theme in
+                SettingsChoice(
+                    title: store.tr(theme.labelArabic,
+                                    theme.labelEnglish),
+                    detail: theme.characterArabic,
+                    selected: current == theme) {
+                    apply(theme)
+                }
+            })
+    }
+
+    @ViewBuilder
+    func hourChoicePopup(_ arabic: String, _ english: String,
+                         current: Int,
+                         apply: @escaping @MainActor (Int) -> Void)
+        -> some View {
+        choicePopup(arabic, english,
+            (0..<24).map { hour in
+                SettingsChoice(
+                    title: hourLabel(hour),
+                    selected: current == hour) {
+                    apply(hour)
+                }
+            })
+    }
+
+    @ViewBuilder
+    func languageChoicePopup(_ arabic: String, _ english: String,
+                             current: String,
+                             apply: @escaping @MainActor (String) -> Void)
+        -> some View {
+        choicePopup(arabic, english,
+            ["ar", "en", "original"].map { code in
+                SettingsChoice(
+                    title: languageCodeLabel(code),
+                    selected: current == code) {
+                    apply(code)
+                }
+            })
+    }
+
+    @ViewBuilder
+    func offsetChoicePopup(_ arabic: String, _ english: String,
+                           current: Int,
+                           apply: @escaping @MainActor (Int) -> Void)
+        -> some View {
+        choicePopup(arabic, english,
+            [-2000, -1000, -500, -250, -100, -50, 0,
+             50, 100, 250, 500, 1000, 2000].map { ms in
+                SettingsChoice(
+                    title: offsetLabel(ms),
+                    selected: current == ms) {
+                    apply(ms)
+                }
+            })
+    }
+
+    @ViewBuilder
+    func skipModeChoicePopup(_ arabic: String, _ english: String,
+                             current: SkipSegmentMode,
+                             apply: @escaping @MainActor (SkipSegmentMode) -> Void)
+        -> some View {
+        choicePopup(arabic, english,
+            SkipSegmentMode.allCases.map { mode in
+                SettingsChoice(
+                    title: skipModeLabel(mode),
+                    detail: mode == .manual
+                        ? store.tr("يظهر زر داخل المشغّل وأنت تضغطه.",
+                                   "A button appears in the player; you press it.")
+                        : store.tr("يُطبق وحده للمواضع المكتشفة أو المتعلمة فقط — ما يخمّن.",
+                                   "Applies itself only to detected/learned positions — never guesses."),
+                    selected: current == mode) {
+                    apply(mode)
+                }
+            })
+    }
+
     func popupTitle(_ arabic: String, _ english: String) -> some View {
         Text(store.tr(arabic, english))
-            .font(.system(size: 38, weight: .bold))
+            .font(scaledFont(36, weight: .bold))
             .foregroundColor(store.palette.primaryText)
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    func choiceButton(_ title: String, selected: Bool,
-                      action: @escaping @MainActor () -> Void) -> some View {
+    /// Choice row: focus = scale + accent ring, no white highlight;
+    /// the checkmark marks the current value.
+    func choiceButton(_ title: String, detail: String? = nil,
+                      selected: Bool,
+                      action: @escaping @MainActor () -> Void)
+        -> some View {
         Button {
             action()
             activePopup = nil
         } label: {
-            HStack(spacing: 16) {
+            HStack(alignment: .top, spacing: 16) {
                 Image(systemName: selected
                       ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 28))
                     .foregroundColor(selected
                                      ? store.palette.accent
                                      : store.palette.secondaryText)
-                Text(title)
-                    .font(.system(size: 29,
-                                  weight: selected ? .bold : .medium))
-                    .foregroundColor(store.palette.primaryText)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(title)
+                        .font(scaledFont(28,
+                                         weight: selected
+                                             ? .bold : .medium))
+                        .foregroundColor(store.palette.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let detail {
+                        Text(detail)
+                            .font(scaledFont(23))
+                            .foregroundColor(
+                                store.palette.secondaryText)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                    }
+                }
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 24)
-            .padding(.vertical, 18)
+            .padding(.vertical, 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .fill(selected
-                          ? store.palette.accent.opacity(0.16)
+                          ? store.palette.accent.opacity(0.14)
                           : store.palette.surface)
                     .overlay(
                         RoundedRectangle(cornerRadius: 16,
@@ -2417,18 +3426,69 @@ extension SettingsView {
                                     : Color.clear,
                                     lineWidth: 3)))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WamdaFocusButtonStyle(
+            cornerRadius: 16, scale: 1.02))
+    }
+
+    /// Colour swatch choice (accent / subtitle colour popups).
+    func swatchButton(title: String, hex: String, selected: Bool,
+                      action: @escaping @MainActor () -> Void)
+        -> some View {
+        Button {
+            action()
+            activePopup = nil
+        } label: {
+            HStack(spacing: 18) {
+                Circle()
+                    .fill(Color(hex: hex) ?? .gray)
+                    .frame(width: 52, height: 52)
+                    .overlay(
+                        Circle().stroke(Color.white.opacity(0.35),
+                                        lineWidth: 2))
+                Text(title)
+                    .font(scaledFont(28,
+                                     weight: selected
+                                         ? .bold : .medium))
+                    .foregroundColor(store.palette.primaryText)
+                Spacer(minLength: 0)
+                if selected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 30))
+                        .foregroundColor(store.palette.accent)
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(selected
+                          ? store.palette.accent.opacity(0.14)
+                          : store.palette.surface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16,
+                                         style: .continuous)
+                            .stroke(selected
+                                    ? store.palette.accent
+                                    : Color.clear,
+                                    lineWidth: 3)))
+        }
+        .buttonStyle(WamdaFocusButtonStyle(
+            cornerRadius: 16, scale: 1.02))
     }
 
     /// Font choices with a live sample subtitle line in each font,
-    /// so the user sees Arabic + English before confirming.
+    /// so the user sees Arabic + English before confirming. The
+    /// popup shell scrolls, so every font past the first rows is
+    /// reachable with the arrows (item 12).
     @ViewBuilder
     func fontPopup(isSubtitle: Bool) -> some View {
         popupTitle(isSubtitle ? "خط الترجمة" : "خط الواجهة",
                    isSubtitle ? "Subtitle Font" : "UI Font")
         Text(store.tr(
-            "الخطوط العربية أولًا. المعاينة تحت كل خط بسطر ترجمة عربي وإنجليزي — اضغط الخط للتأكيد.",
-            "Arabic-capable fonts first. Each shows an Arabic + English subtitle sample — select to confirm."))
+            "الخطوط العربية أولًا. المعاينة تحت كل خط بسطر ترجمة عربي وإنجليزي — اضغط الخط للتأكيد، وحرّك الأسهم للأسفل لباقي الخطوط.",
+            "Arabic-capable fonts first. Each shows an Arabic + English subtitle sample — select to confirm, and keep pressing down for the rest."))
+            .font(scaledFont(24))
             .foregroundColor(store.palette.secondaryText)
             .fixedSize(horizontal: false, vertical: true)
         ForEach(FontChoice.allCases) { font in
@@ -2451,16 +3511,17 @@ extension SettingsView {
                                              ? store.palette.accent
                                              : store.palette.secondaryText)
                         Text(font.label)
-                            .font(.system(size: 29, weight: .bold))
+                            .font(scaledFont(28, weight: .bold))
                             .foregroundColor(store.palette.primaryText)
                         Text(font.supportsArabic
                              ? store.tr("يدعم العربية", "Arabic")
                              : store.tr("إنجليزي — العربية بخط النظام",
                                         "Latin — Arabic falls back"))
-                            .font(.system(size: 22))
+                            .font(scaledFont(22))
                             .foregroundColor(store.palette.secondaryText)
                         Spacer(minLength: 0)
                     }
+                    // Subtitle preview in this exact font.
                     Text("Wamda: الليلة نشاهد فيلمًا عظيمًا")
                         .font(font.font(size: 32, weight: .semibold))
                         .foregroundColor(store.palette.primaryText)
@@ -2472,10 +3533,11 @@ extension SettingsView {
                 }
                 .padding(.horizontal, 24)
                 .padding(.vertical, 16)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .fill(selected
-                              ? store.palette.accent.opacity(0.16)
+                              ? store.palette.accent.opacity(0.14)
                               : store.palette.surface)
                         .overlay(
                             RoundedRectangle(cornerRadius: 16,
@@ -2485,7 +3547,8 @@ extension SettingsView {
                                         : Color.clear,
                                         lineWidth: 3)))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WamdaFocusButtonStyle(
+                cornerRadius: 16, scale: 1.02))
         }
     }
 }
@@ -2560,9 +3623,9 @@ struct SettingsSectionLabel: View {
                     .opacity(0.8)
             }
         }
-        // Accent changes only the cursor (ring + glow + soft fill);
-        // the text colour never flips under the cursor.
-        .foregroundColor(isSelected && !isFocused ? accent : textColor)
+        // Accent is cursor-only (ring + glow + soft fill); the
+        // text colour never flips — selected or focused.
+        .foregroundColor(textColor)
         .padding(.horizontal, 22)
         .padding(.vertical, 16)
         .frame(maxWidth: .infinity, alignment: .leading)

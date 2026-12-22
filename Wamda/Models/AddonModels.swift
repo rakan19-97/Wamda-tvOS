@@ -106,6 +106,10 @@ struct MetaPreview: Codable, Identifiable, Hashable {
     var genres: [String]? = nil
     /// Age certification when the add-on provides one (kids filter).
     var certification: String? = nil
+    /// IMDb id when the add-on sends it separately (`imdb_id`) —
+    /// many catalogs key items by tmdb:/kitsu: id but still carry
+    /// the IMDb id here. Ratings (OMDb/RT/Metacritic) need it.
+    var imdbID: String? = nil
 
     /// Which installed add-on produced this item (set client-side, not decoded).
     var sourceManifestURL: String? = nil
@@ -113,6 +117,12 @@ struct MetaPreview: Codable, Identifiable, Hashable {
     enum CodingKeys: String, CodingKey {
         case id, type, name, poster, background, logo, description
         case releaseInfo, year, imdbRating, runtime, genres, certification
+        case imdbID = "imdb_id"
+    }
+
+    var resolvedIMDbID: String? {
+        if let imdbID, imdbID.hasPrefix("tt") { return imdbID }
+        return id.hasPrefix("tt") ? id : nil
     }
 
     var displayYear: String? {
@@ -169,13 +179,31 @@ struct MetaDetail: Codable, Hashable {
     var status: String?
     var videos: [MetaVideo]?
     var trailerStreams: [AddonStream]?
+    /// IMDb id from `imdb_id` when the meta id itself is not tt…
+    var imdbID: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, type, name, poster, background, logo, description
+        case releaseInfo, year, imdbRating, runtime, genres, cast
+        case director, recommendations, certification, status
+        case videos, trailerStreams
+        case imdbID = "imdb_id"
+    }
+
+    /// Best IMDb id for ratings lookups: explicit field, else a
+    /// tt… meta id.
+    var resolvedIMDbID: String? {
+        if let imdbID, imdbID.hasPrefix("tt") { return imdbID }
+        return id.hasPrefix("tt") ? id : nil
+    }
 
     var asPreview: MetaPreview {
         MetaPreview(
             id: id, type: type, name: name, poster: poster,
             background: background, logo: logo, description: description,
             releaseInfo: releaseInfo, year: year, imdbRating: imdbRating,
-            runtime: runtime, genres: genres, certification: certification
+            runtime: runtime, genres: genres, certification: certification,
+            imdbID: imdbID
         )
     }
 }
@@ -272,20 +300,36 @@ struct AddonSubtitle: Codable, Identifiable, Hashable {
 
 // MARK: - Response envelopes
 
-struct CatalogResponse: Codable {
+struct CatalogResponse: Decodable {
     var metas: [MetaPreview]
+    private enum CodingKeys: String, CodingKey { case metas }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        metas = c.tolerantLossy([MetaPreview].self, forKey: .metas)
+    }
 }
 
 struct MetaResponse: Codable {
     var meta: MetaDetail
 }
 
-struct StreamResponse: Codable {
+struct StreamResponse: Decodable {
     var streams: [AddonStream]
+    private enum CodingKeys: String, CodingKey { case streams }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        streams = c.tolerantLossy([AddonStream].self, forKey: .streams)
+    }
 }
 
-struct SubtitlesResponse: Codable {
+struct SubtitlesResponse: Decodable {
     var subtitles: [AddonSubtitle]
+    private enum CodingKeys: String, CodingKey { case subtitles }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        subtitles = c.tolerantLossy([AddonSubtitle].self,
+                                    forKey: .subtitles)
+    }
 }
 
 /// A list that decodes from ["Name", …] or [{"name": "Name"}, …].
@@ -376,5 +420,266 @@ struct FlexibleInt: Codable, Hashable {
     func encode(to encoder: Encoder) throws {
         var c = encoder.singleValueContainer()
         try c.encode(value)
+    }
+}
+
+// MARK: - Tolerant Codable (item 16/18)
+//
+// Installed add-ons persist their cached manifest. Synthesized
+// decoding required every non-optional key, so a manifest cached by
+// an older build (missing a field added later, e.g. isEnabled)
+// failed the whole add-ons array and every add-on "disappeared"
+// after an update. These default every missing/bad field; they live
+// in extensions so memberwise initializers stay available.
+
+extension AddonCatalog {
+    private enum CodingKeys: String, CodingKey {
+        case type, id, name, extra
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        type = c.tolerant(String.self, forKey: .type, default: "movie")
+        id = c.tolerant(String.self, forKey: .id, default: "")
+        name = c.tolerantOptional(String.self, forKey: .name)
+        extra = c.contains(.extra)
+            ? c.tolerantLossy([Extra].self, forKey: .extra) : nil
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(type, forKey: .type)
+        try c.encode(id, forKey: .id)
+        try c.encodeIfPresent(name, forKey: .name)
+        try c.encodeIfPresent(extra, forKey: .extra)
+    }
+}
+
+extension AddonCatalog.Extra {
+    private enum CodingKeys: String, CodingKey {
+        case name, isRequired, options
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = c.tolerant(String.self, forKey: .name, default: "")
+        isRequired = c.tolerantOptional(Bool.self, forKey: .isRequired)
+        options = c.tolerantOptional([String].self, forKey: .options)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(isRequired, forKey: .isRequired)
+        try c.encodeIfPresent(options, forKey: .options)
+    }
+}
+
+extension AddonManifest {
+    private enum CodingKeys: String, CodingKey {
+        case id, version, name, description, logo, types
+        case catalogs, resources
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.tolerant(String.self, forKey: .id, default: "")
+        version = c.tolerantOptional(String.self, forKey: .version)
+        name = c.tolerant(String.self, forKey: .name, default: "Add-on")
+        description = c.tolerantOptional(String.self,
+                                         forKey: .description)
+        logo = c.tolerantOptional(String.self, forKey: .logo)
+        types = c.tolerantOptional([String].self, forKey: .types)
+        catalogs = c.contains(.catalogs)
+            ? c.tolerantLossy([AddonCatalog].self, forKey: .catalogs)
+            : nil
+        resources = c.contains(.resources)
+            ? c.tolerantLossy([AddonResource].self, forKey: .resources)
+            : nil
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encodeIfPresent(version, forKey: .version)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(description, forKey: .description)
+        try c.encodeIfPresent(logo, forKey: .logo)
+        try c.encodeIfPresent(types, forKey: .types)
+        try c.encodeIfPresent(catalogs, forKey: .catalogs)
+        try c.encodeIfPresent(resources, forKey: .resources)
+    }
+}
+
+extension InstalledAddon {
+    private enum CodingKeys: String, CodingKey {
+        case manifestURL, manifest, isEnabled
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        manifestURL = c.tolerant(String.self, forKey: .manifestURL,
+                                 default: "")
+        manifest = c.tolerant(
+            AddonManifest.self, forKey: .manifest,
+            default: AddonManifest(id: "", name: "Add-on"))
+        isEnabled = c.tolerant(Bool.self, forKey: .isEnabled,
+                               default: true)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(manifestURL, forKey: .manifestURL)
+        try c.encode(manifest, forKey: .manifest)
+        try c.encode(isEnabled, forKey: .isEnabled)
+    }
+}
+
+extension MetaPreview {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.tolerant(String.self, forKey: .id, default: "")
+        type = c.tolerant(String.self, forKey: .type, default: "movie")
+        name = c.tolerant(String.self, forKey: .name, default: "")
+        poster = c.tolerantOptional(String.self, forKey: .poster)
+        background = c.tolerantOptional(String.self, forKey: .background)
+        logo = c.tolerantOptional(String.self, forKey: .logo)
+        description = c.tolerantOptional(String.self,
+                                         forKey: .description)
+        releaseInfo = c.tolerantOptional(String.self,
+                                         forKey: .releaseInfo)
+        year = c.tolerantOptional(FlexibleInt.self, forKey: .year)
+        imdbRating = c.tolerantOptional(FlexibleDouble.self,
+                                        forKey: .imdbRating)
+        runtime = c.tolerantOptional(String.self, forKey: .runtime)
+        genres = c.tolerantOptional([String].self, forKey: .genres)
+        certification = c.tolerantOptional(String.self,
+                                           forKey: .certification)
+        imdbID = c.tolerantOptional(String.self, forKey: .imdbID)
+            ?? c.tolerantOptional(String.self, forKey: .id)
+                .flatMap { $0.hasPrefix("tt") ? $0 : nil }
+        sourceManifestURL = nil
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(type, forKey: .type)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(poster, forKey: .poster)
+        try c.encodeIfPresent(background, forKey: .background)
+        try c.encodeIfPresent(logo, forKey: .logo)
+        try c.encodeIfPresent(description, forKey: .description)
+        try c.encodeIfPresent(releaseInfo, forKey: .releaseInfo)
+        try c.encodeIfPresent(year, forKey: .year)
+        try c.encodeIfPresent(imdbRating, forKey: .imdbRating)
+        try c.encodeIfPresent(runtime, forKey: .runtime)
+        try c.encodeIfPresent(genres, forKey: .genres)
+        try c.encodeIfPresent(certification, forKey: .certification)
+        try c.encodeIfPresent(imdbID, forKey: .imdbID)
+    }
+}
+
+extension MetaDetail {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.tolerant(String.self, forKey: .id, default: "")
+        type = c.tolerant(String.self, forKey: .type, default: "movie")
+        name = c.tolerant(String.self, forKey: .name, default: "")
+        poster = c.tolerantOptional(String.self, forKey: .poster)
+        background = c.tolerantOptional(String.self, forKey: .background)
+        logo = c.tolerantOptional(String.self, forKey: .logo)
+        description = c.tolerantOptional(String.self,
+                                         forKey: .description)
+        releaseInfo = c.tolerantOptional(String.self,
+                                         forKey: .releaseInfo)
+        year = c.tolerantOptional(FlexibleInt.self, forKey: .year)
+        imdbRating = c.tolerantOptional(FlexibleDouble.self,
+                                        forKey: .imdbRating)
+        runtime = c.tolerantOptional(String.self, forKey: .runtime)
+        genres = c.tolerantOptional([String].self, forKey: .genres)
+        cast = c.tolerantOptional(FlexibleStringList.self, forKey: .cast)
+        director = c.tolerantOptional(FlexibleStringList.self,
+                                      forKey: .director)
+        recommendations = c.contains(.recommendations)
+            ? c.tolerantLossy([MetaPreview].self,
+                              forKey: .recommendations) : nil
+        certification = c.tolerantOptional(String.self,
+                                           forKey: .certification)
+        status = c.tolerantOptional(String.self, forKey: .status)
+        videos = c.contains(.videos)
+            ? c.tolerantLossy([MetaVideo].self, forKey: .videos) : nil
+        trailerStreams = c.contains(.trailerStreams)
+            ? c.tolerantLossy([AddonStream].self,
+                              forKey: .trailerStreams) : nil
+        imdbID = c.tolerantOptional(String.self, forKey: .imdbID)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(type, forKey: .type)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(poster, forKey: .poster)
+        try c.encodeIfPresent(background, forKey: .background)
+        try c.encodeIfPresent(logo, forKey: .logo)
+        try c.encodeIfPresent(description, forKey: .description)
+        try c.encodeIfPresent(releaseInfo, forKey: .releaseInfo)
+        try c.encodeIfPresent(year, forKey: .year)
+        try c.encodeIfPresent(imdbRating, forKey: .imdbRating)
+        try c.encodeIfPresent(runtime, forKey: .runtime)
+        try c.encodeIfPresent(genres, forKey: .genres)
+        try c.encodeIfPresent(cast, forKey: .cast)
+        try c.encodeIfPresent(director, forKey: .director)
+        try c.encodeIfPresent(recommendations, forKey: .recommendations)
+        try c.encodeIfPresent(certification, forKey: .certification)
+        try c.encodeIfPresent(status, forKey: .status)
+        try c.encodeIfPresent(videos, forKey: .videos)
+        try c.encodeIfPresent(trailerStreams, forKey: .trailerStreams)
+        try c.encodeIfPresent(imdbID, forKey: .imdbID)
+    }
+}
+
+extension MetaVideo {
+    private enum CodingKeys: String, CodingKey {
+        case id, title, name, season, episode, number, released
+        case overview, description, thumbnail
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.tolerant(String.self, forKey: .id, default: "")
+        title = c.tolerantOptional(String.self, forKey: .title)
+        name = c.tolerantOptional(String.self, forKey: .name)
+        season = c.tolerantOptional(Int.self, forKey: .season)
+        episode = c.tolerantOptional(Int.self, forKey: .episode)
+        number = c.tolerantOptional(Int.self, forKey: .number)
+        released = c.tolerantOptional(String.self, forKey: .released)
+        overview = c.tolerantOptional(String.self, forKey: .overview)
+        description = c.tolerantOptional(String.self,
+                                         forKey: .description)
+        thumbnail = c.tolerantOptional(String.self, forKey: .thumbnail)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encodeIfPresent(title, forKey: .title)
+        try c.encodeIfPresent(name, forKey: .name)
+        try c.encodeIfPresent(season, forKey: .season)
+        try c.encodeIfPresent(episode, forKey: .episode)
+        try c.encodeIfPresent(number, forKey: .number)
+        try c.encodeIfPresent(released, forKey: .released)
+        try c.encodeIfPresent(overview, forKey: .overview)
+        try c.encodeIfPresent(description, forKey: .description)
+        try c.encodeIfPresent(thumbnail, forKey: .thumbnail)
+    }
+}
+
+extension AddonSubtitle {
+    private enum CodingKeys: String, CodingKey {
+        case id, url, lang, source
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.tolerantOptional(String.self, forKey: .id)
+        url = c.tolerant(String.self, forKey: .url, default: "")
+        lang = c.tolerant(String.self, forKey: .lang, default: "")
+        source = c.tolerantOptional(String.self, forKey: .source)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(id, forKey: .id)
+        try c.encode(url, forKey: .url)
+        try c.encode(lang, forKey: .lang)
+        try c.encodeIfPresent(source, forKey: .source)
     }
 }

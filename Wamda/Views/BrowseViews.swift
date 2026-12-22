@@ -20,6 +20,8 @@ import SwiftUI
 /// Every catalog from every enabled add-on, as rows.
 struct DiscoverView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.wamdaLeadingChromeInset)
+    private var leadingChromeInset
 
     private struct Section: Identifiable {
         var id: String          // manifestURL|type|catalogID
@@ -30,15 +32,36 @@ struct DiscoverView: View {
     @State private var sections: [Section] = []
     @State private var isLoading = false
     @State private var loadTask: Task<Void, Never>?
-    // Rotating series banner (5-10 titles, pauses while focused).
+    // Rotating series banner (5-10 titles, pauses while focused;
+    // left/right switches manually and resets the timer).
     @State private var bannerIndex = 0
+    @State private var bannerManualToken = 0
     @FocusState private var bannerFocused: Bool
+    /// First poster of the first row: banner move-down target.
+    @FocusState private var firstRowFocused: Bool
     // Muted trailer preview when banner focus rests (direct only).
     @State private var bannerTrailer: AddonStream?
     @State private var bannerPreviewTask: Task<Void, Never>?
 
     var body: some View {
         Group {
+            if isSearching {
+                HStack(spacing: 18) {
+                    ProgressView()
+                    Text(store.tr("جارٍ البحث في إضافاتك…",
+                                  "Searching your add-ons…"))
+                        .font(WamdaTypography.font(
+                            store.settings, size: 25,
+                            weight: .semibold))
+                        .foregroundColor(
+                            store.palette.secondaryText)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 60)
+                .accessibilityElement(children: .combine)
+            }
+
             if store.enabledAddons.isEmpty {
                 EmptyStateView(
                     symbol: "safari",
@@ -56,17 +79,51 @@ struct DiscoverView: View {
                             discoverBanner(hero)
                         }
                         if sections.isEmpty && !isLoading {
-                            Text(store.tr(
-                                "ما وصل محتوى من إضافاتك بعد. تأكد أن الإضافة مفعّلة، أو جرّب تحديثها من قسم الإضافات.",
-                                "No content arrived from your add-ons yet. Check the add-on is enabled, or refresh it in the Add-ons section."))
-                                .font(.system(size: 26))
-                                .foregroundColor(
-                                    store.palette.secondaryText)
-                                .padding(.horizontal, 60)
+                            VStack(alignment: .leading, spacing: 28) {
+                                Text(store.tr(
+                                    "ما وصل محتوى من إضافاتك بعد. تأكد أن الإضافة مفعّلة، أو جرّب تحديثها من قسم الإضافات.",
+                                    "No content arrived from your add-ons yet. Check the add-on is enabled, or refresh it in the Add-ons section."))
+                                    .font(WamdaTypography.font(
+                                        store.settings, size: 26))
+                                    .foregroundColor(
+                                        store.palette.secondaryText)
+                                    .lineLimit(4)
+                                Button {
+                                    loadTask?.cancel()
+                                    loadTask = Task {
+                                        await load(force: true)
+                                    }
+                                } label: {
+                                    Label(store.tr(
+                                        "إعادة المحاولة", "Retry"),
+                                        systemImage: "arrow.clockwise")
+                                        .font(WamdaTypography.font(
+                                            store.settings, size: 28,
+                                            weight: .bold))
+                                        .foregroundColor(
+                                            store.palette.primaryText)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 34)
+                                        .padding(.vertical, 16)
+                                        .background(
+                                            store.palette.surface)
+                                        .cornerRadius(16)
+                                }
+                                .buttonStyle(WamdaFocusButtonStyle(
+                                    cornerRadius: 16, scale: 1.06))
+                            }
+                            .padding(.leading, 60 + leadingChromeInset)
+                            .padding(.trailing, 60)
+                            .padding(.top, 140)
+                            .focusSection()
                         }
                         ForEach(sections) { section in
-                            PosterRow(title: section.title,
-                                      items: section.items)
+                            PosterRow(
+                                title: section.title,
+                                items: section.items,
+                                firstItemFocus: section.id
+                                    == sections.first?.id
+                                    ? $firstRowFocused : nil)
                         }
                         if isLoading {
                             ProgressView()
@@ -74,18 +131,22 @@ struct DiscoverView: View {
                                 .padding(.vertical, 24)
                         }
                     }
+                    .padding(.top, bannerHero == nil ? 170 : 0)
                     .padding(.bottom, 40)
                 }
+                // Banner artwork edge-to-edge under the chrome.
+                .ignoresSafeArea()
                 .focusSection()
             }
         }
-        .task(id: store.addons.map(\.manifestURL)
-            .joined(separator: ",")) {
+        .task(id: store.addons.map {
+            "\($0.manifestURL):\($0.isEnabled ? 1 : 0)"
+        }.joined(separator: ",")) {
             await load()
         }
         // Banner rotation: every ~6s, paused while the banner
         // holds focus so the title never changes under the cursor.
-        .task(id: bannerFocused) {
+        .task(id: "\(bannerFocused)|\(bannerManualToken)") {
             guard !bannerFocused else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 6_000_000_000)
@@ -144,9 +205,13 @@ struct DiscoverView: View {
         return candidates[bannerIndex % candidates.count]
     }
 
-    /// Full-screen banner like the Home hero: edge-to-edge, full
-    /// height (1080pt), title/meta overlaid, rows below on scroll. The whole banner is
-    /// one focusable link: Select opens the detail page.
+    /// Full-screen banner like the Home hero: edge-to-edge under
+    /// the chrome, full height (1080pt), title/meta/synopsis
+    /// overlaid, rows below on scroll. The whole banner is one
+    /// focusable link: Select opens the title, left/right
+    /// switches banner title manually (rotation pauses while
+    /// focused, timer resets on a manual move), up = chrome,
+    /// down = first row.
     private func discoverBanner(_ meta: MetaPreview) -> some View {
         NavigationLink(value: meta) {
             ZStack(alignment: .bottomLeading) {
@@ -177,13 +242,13 @@ struct DiscoverView: View {
                     .allowsHitTesting(false)
                 VStack(alignment: .leading, spacing: 14) {
                     Text(store.tr("مسلسلات مميزة", "Featured Series"))
-                        .font(.system(size: 26, weight: .bold))
-                        .foregroundColor(store.palette.accent)
+                        .font(WamdaTypography.font(
+                            store.settings, size: 26, weight: .bold))
+                        .foregroundColor(Color.white.opacity(0.85))
                         .lineLimit(1)
                     Text(meta.name)
-                        .font(.system(
-                            size: 68, weight: .bold,
-                            design: store.settings.fontChoice.design))
+                        .font(WamdaTypography.displayFont(
+                            store.settings, size: 68, weight: .bold))
                         .foregroundColor(.white)
                         .lineLimit(2)
                         .minimumScaleFactor(0.7)
@@ -202,14 +267,16 @@ struct DiscoverView: View {
                                           rating.value))
                         }
                     }
-                    .font(.system(size: 28, weight: .semibold))
+                    .font(WamdaTypography.font(
+                        store.settings, size: 28, weight: .semibold))
                     .foregroundColor(.white.opacity(0.92))
                     .lineLimit(1)
                     if let description = meta.description,
                        !description.isEmpty {
                         Text(description)
-                            .font(.system(size: 27))
-                            .lineLimit(2)
+                            .font(WamdaTypography.font(
+                                store.settings, size: 27))
+                            .lineLimit(3)
                             .foregroundColor(
                                 Color.white.opacity(0.85))
                             .fixedSize(horizontal: false,
@@ -217,18 +284,52 @@ struct DiscoverView: View {
                             .frame(maxWidth: 1150,
                                    alignment: .leading)
                     }
-                    Label(store.tr("اضغط للتفاصيل والتشغيل",
-                                   "Select for Details & Play"),
-                          systemImage: "play.fill")
-                        .font(.system(size: 27, weight: .bold))
-                        .foregroundColor(.black)
-                        .lineLimit(1)
-                        .padding(.horizontal, 30)
-                        .padding(.vertical, 14)
-                        .background(store.palette.accent)
-                        .cornerRadius(14)
+                    HStack(spacing: 24) {
+                        Label(store.tr("اضغط للتفاصيل والتشغيل",
+                                       "Select for Details & Play"),
+                              systemImage: "play.fill")
+                            .font(WamdaTypography.font(
+                                store.settings, size: 27,
+                                weight: .bold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                            .padding(.horizontal, 30)
+                            .padding(.vertical, 14)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(.ultraThinMaterial
+                                        .opacity(0.8)))
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .stroke(Color.white.opacity(0.35),
+                                            lineWidth: 1.5))
+                        Spacer(minLength: 0)
+                        if bannerCandidates.count > 1 {
+                            HStack(spacing: 10) {
+                                Image(systemName:
+                                    "chevron.left.chevron.right")
+                                    .font(.system(size: 22,
+                                                  weight: .semibold))
+                                ForEach(bannerCandidates.indices,
+                                        id: \.self) { index in
+                                    Circle()
+                                        .fill(index == bannerIndex
+                                                % max(bannerCandidates
+                                                    .count, 1)
+                                              ? Color.white
+                                              : Color.white
+                                                .opacity(0.35))
+                                        .frame(width: 10, height: 10)
+                                }
+                            }
+                            .foregroundColor(
+                                Color.white.opacity(0.85))
+                            .padding(.trailing, 8)
+                        }
+                    }
                 }
-                .padding(.horizontal, 60)
+                .padding(.leading, 60 + leadingChromeInset)
+                .padding(.trailing, 60)
                 .padding(.bottom, 40)
                 .id(meta.id)
                 .transition(.opacity)
@@ -237,9 +338,45 @@ struct DiscoverView: View {
             .animation(.easeInOut(duration: 0.8), value: meta.id)
         }
         .buttonStyle(WamdaFocusButtonStyle(cornerRadius: 0,
-                                           scale: 1.0))
+                                           scale: 1.0,
+                                           ringInset: 8))
         .focused($bannerFocused)
         .focusSection()
+        .onMoveCommand { direction in
+            handleBannerMove(direction)
+        }
+    }
+
+    /// Remote control of the banner while it holds focus:
+    /// left/right = previous/next title (mirrored in RTL),
+    /// up = chrome, down = first poster row.
+    private func handleBannerMove(
+        _ direction: MoveCommandDirection) {
+        switch direction {
+        case .left, .right:
+            let candidates = bannerCandidates
+            guard candidates.count > 1 else { return }
+            let isRTL = store.settings.language.layoutDirection
+                == .rightToLeft
+            let forward = (direction == .left) == isRTL
+            let current = bannerIndex % candidates.count
+            let next = (current
+                + (forward ? 1 : candidates.count - 1))
+                % candidates.count
+            stopBannerPreview()
+            withAnimation(.easeInOut(duration: 0.5)) {
+                bannerIndex = next
+            }
+            bannerManualToken += 1
+            scheduleBannerPreview(for: candidates[next])
+        case .up:
+            NotificationCenter.default.post(
+                name: .wamdaFocusChrome, object: nil)
+        case .down:
+            firstRowFocused = true
+        @unknown default:
+            break
+        }
     }
 
     /// Banner-focus preview: same delay/direct-only rules as Home.
@@ -427,6 +564,9 @@ struct SearchView: View {
     @State private var isSearching = false
     @State private var searchedOnce = false
     @State private var searchTask: Task<Void, Never>?
+    /// Monotonic search generation: stale parallel responses
+    /// from an older query never overwrite newer results.
+    @State private var searchGeneration = 0
     @FocusState private var searchFieldFocused: Bool
 
     var body: some View {
@@ -435,7 +575,8 @@ struct SearchView: View {
                 TextField(store.tr("ابحث عن فيلم أو مسلسل…",
                                    "Search movies & shows…"),
                           text: $query)
-                    .font(.system(size: 32))
+                    .font(WamdaTypography.font(store.settings,
+                                               size: 32))
                     .focused($searchFieldFocused)
                     .submitLabel(.search)
                     .autocorrectionDisabled(true)
@@ -475,7 +616,8 @@ struct SearchView: View {
             Text(store.tr(
                 "اختر حقل البحث لفتح لوحة المفاتيح، ومنها زر الميكروفون للإملاء الصوتي بالعربي أو الإنجليزي. النتائج تتحدث أثناء الكتابة.",
                 "Select the search field to open the keyboard; its microphone button dictates in Arabic or English. Results update as you type."))
-                .font(.system(size: 23))
+                .font(WamdaTypography.font(store.settings,
+                                           size: 23))
                 .foregroundColor(store.palette.secondaryText)
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
@@ -509,7 +651,9 @@ struct SearchView: View {
                             NavigationLink(value: meta) {
                                 PosterCard(meta: meta)
                             }
-                            .buttonStyle(WamdaFocusButtonStyle())
+                            .buttonStyle(WamdaFocusButtonStyle(
+                                cornerRadius: store.palette
+                                    .cardCornerRadius))
                         }
                     }
                     .padding(.horizontal, 60)
@@ -554,29 +698,65 @@ struct SearchView: View {
         searchTask = Task { @MainActor in await search(term: term) }
     }
 
+    /// Parallel search across every search-capable catalog of
+    /// every enabled add-on (up to 4 at a time), publishing as
+    /// results land instead of waiting for the slowest add-on.
     private func search(term: String) async {
+        searchGeneration += 1
+        let generation = searchGeneration
         isSearching = true
         searchedOnce = true
+        results = []
+
+        struct SearchJob {
+            var addon: InstalledAddon
+            var type: String
+            var catalogID: String
+        }
+        var jobs: [SearchJob] = []
+        for addon in store.enabledAddons {
+            for catalog in addon.manifest.catalogs ?? []
+            where catalog.supportsSearch {
+                jobs.append(SearchJob(
+                    addon: addon, type: catalog.type,
+                    catalogID: catalog.id))
+            }
+        }
 
         let client = AddonClient()
         var found: [MetaPreview] = []
         var seen = Set<String>()
-        for addon in store.enabledAddons {
-            for catalog in addon.manifest.catalogs ?? [] where catalog.supportsSearch {
-                if let items = try? await client.catalog(
-                    addon: addon, type: catalog.type, catalogID: catalog.id,
-                    extra: ["search": term]) {
-                    for item in items where !seen.contains(item.id) {
-                        seen.insert(item.id)
-                        found.append(item)
-                    }
+        await withTaskGroup(of: [MetaPreview].self) { group in
+            var iterator = jobs.makeIterator()
+            func enqueueNext() {
+                guard let job = iterator.next() else { return }
+                group.addTask {
+                    (try? await client.catalog(
+                        addon: job.addon, type: job.type,
+                        catalogID: job.catalogID,
+                        extra: ["search": term])) ?? []
                 }
             }
+            for _ in 0..<min(4, jobs.count) { enqueueNext() }
+            for await items in group {
+                if Task.isCancelled
+                    || generation != searchGeneration {
+                    group.cancelAll()
+                    break
+                }
+                for item in items where seen.insert(item.id).inserted {
+                    found.append(item)
+                }
+                // Publish progressively; drop stale generations.
+                if generation == searchGeneration,
+                   query.trimmingCharacters(
+                    in: .whitespaces) == term {
+                    results = store.kidsFiltered(found)
+                }
+                enqueueNext()
+            }
         }
-        // Drop stale responses if the query moved on meanwhile.
-        guard query.trimmingCharacters(in: .whitespaces) == term
-        else { return }
-        results = store.kidsFiltered(found)
+        guard generation == searchGeneration else { return }
         isSearching = false
     }
 }
@@ -610,10 +790,9 @@ struct MyListView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 32) {
                         Text(store.tr("قائمتي", "My List"))
-                            .font(.system(
-                                size: 48, weight: .bold,
-                                design: store.settings.fontChoice
-                                    .design))
+                            .font(WamdaTypography.displayFont(
+                                store.settings, size: 48,
+                                weight: .bold))
                             .foregroundColor(
                                 store.palette.primaryText)
                             .lineLimit(1)
@@ -627,7 +806,9 @@ struct MyListView: View {
                                 NavigationLink(value: meta) {
                                     PosterCard(meta: meta)
                                 }
-                                .buttonStyle(WamdaFocusButtonStyle())
+                                .buttonStyle(WamdaFocusButtonStyle(
+                                cornerRadius: store.palette
+                                    .cardCornerRadius))
                             }
                         }
                         .environment(\.layoutDirection, .leftToRight)
@@ -663,14 +844,17 @@ struct PersonWorksView: View {
                         .cornerRadius(20)
                     VStack(alignment: .leading, spacing: 12) {
                         Text(person.name)
-                            .font(.system(size: 52, weight: .bold))
+                            .font(WamdaTypography.displayFont(
+                                store.settings, size: 52,
+                                weight: .bold))
                             .foregroundColor(store.palette.primaryText)
                             .lineLimit(2)
                             .minimumScaleFactor(0.7)
                             .fixedSize(horizontal: false,
                                        vertical: true)
                         Text(store.tr("أعماله", "Works"))
-                            .font(.system(size: 30))
+                            .font(WamdaTypography.font(
+                                store.settings, size: 30))
                             .foregroundColor(store.palette.secondaryText)
                     }
                     Spacer()
@@ -681,7 +865,8 @@ struct PersonWorksView: View {
                     Text(store.tr(
                         "ما لقينا أعمالًا لهذا الشخص من إضافاتك. الفيلموغرافيا الكاملة تظهر إذا حفظت توكن TMDB في قسم المزامنة؛ بدونها نبحث بالاسم في كتالوجات إضافاتك فقط.",
                         "No works found from your add-ons. A full filmography needs a TMDB token in Sync; otherwise we search your add-on catalogs by name only."))
-                        .font(.system(size: 26))
+                        .font(WamdaTypography.font(
+                            store.settings, size: 26))
                         .foregroundColor(store.palette.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: 1500, alignment: .leading)
@@ -695,7 +880,9 @@ struct PersonWorksView: View {
                             NavigationLink(value: meta) {
                                 PosterCard(meta: meta)
                             }
-                            .buttonStyle(WamdaFocusButtonStyle())
+                            .buttonStyle(WamdaFocusButtonStyle(
+                                cornerRadius: store.palette
+                                    .cardCornerRadius))
                         }
                     }
                     .environment(\.layoutDirection, .leftToRight)
@@ -729,16 +916,33 @@ struct ServerComparisonView: View {
                 HStack {
                     Text(store.tr("مقارنة المصادر",
                                   "Source Comparison"))
-                        .font(.system(size: 42, weight: .bold))
+                        .font(WamdaTypography.displayFont(
+                            store.settings, size: 42, weight: .bold))
                         .foregroundColor(store.palette.primaryText)
                     Spacer()
-                    Button(store.tr("إغلاق", "Close")) { dismiss() }
-                        .font(.system(size: 27))
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text(store.tr("إغلاق", "Close"))
+                            .font(WamdaTypography.font(
+                                store.settings, size: 27,
+                                weight: .semibold))
+                            .foregroundColor(
+                                store.palette.primaryText)
+                            .lineLimit(1)
+                            .padding(.horizontal, 30)
+                            .padding(.vertical, 12)
+                            .background(store.palette.surface)
+                            .cornerRadius(14)
+                    }
+                    .buttonStyle(WamdaFocusButtonStyle(
+                        cornerRadius: 14, scale: 1.06))
                 }
                 Text(store.tr(
                     "البيانات مستخرجة من أسماء الروابط كما ترسلها إضافاتك؛ الفراغ يعني أن الإضافة ما ذكرته. الترجمة العربية على مستوى العنوان، مو كل رابط لحاله.",
                     "Data is parsed from stream names as your add-ons send them; blank means the add-on didn't state it. Arabic subtitles are title-level, not per-stream."))
-                    .font(.system(size: 23))
+                    .font(WamdaTypography.font(store.settings,
+                                               size: 23))
                     .foregroundColor(store.palette.secondaryText)
 
                 // Header row
@@ -752,7 +956,13 @@ struct ServerComparisonView: View {
                     isHeader: true)
                 ForEach(streams) { ranked in
                     Button {
-                        onPick(ranked)
+                        // Never disabled (unfocusable on tvOS and
+                        // breaks the focus path); unplayable rows
+                        // simply don't pick.
+                        if ranked.stream.isPlayable
+                            || ranked.stream.isDebridResolvable {
+                            onPick(ranked)
+                        }
                     } label: {
                         AccentFocusRing(palette: store.palette,
                                         cornerRadius: 14) {
@@ -774,8 +984,6 @@ struct ServerComparisonView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(!ranked.stream.isPlayable
-                              && !ranked.stream.isDebridResolvable)
                 }
             }
             .padding(56)
@@ -792,7 +1000,7 @@ struct ServerComparisonView: View {
             return store.tr("عربية متوفرة للعنوان",
                             "Arabic available for title")
         }
-        return store.tr("غير مؤكدة", "Unconfirmed")
+        return "—"
     }
 
     private func comparisonRow(cells: [String],
@@ -800,10 +1008,12 @@ struct ServerComparisonView: View {
         HStack(spacing: 16) {
             ForEach(cells.indices, id: \.self) { index in
                 Text(cells[index].isEmpty ? "—" : cells[index])
-                    .font(.system(size: isHeader ? 24 : 26,
-                                  weight: isHeader ? .bold : .medium))
+                    .font(WamdaTypography.font(
+                        store.settings,
+                        size: isHeader ? 24 : 26,
+                        weight: isHeader ? .bold : .medium))
                     .foregroundColor(isHeader
-                                     ? store.palette.accent
+                                     ? store.palette.secondaryText
                                      : store.palette.primaryText)
                     .lineLimit(2)
                     .frame(width: index == 0 ? 380 : 250,
@@ -844,7 +1054,8 @@ struct TonightView: View {
             VStack(alignment: .leading, spacing: 36) {
                 Text(store.tr("وش أشوف الليلة؟",
                               "What Should I Watch Tonight?"))
-                    .font(.system(size: 52, weight: .bold))
+                    .font(WamdaTypography.displayFont(
+                        store.settings, size: 52, weight: .bold))
                     .foregroundColor(store.palette.primaryText)
                 HStack(spacing: 28) {
                     Picker(store.tr("الوقت المتاح", "Time Available"),
@@ -872,8 +1083,25 @@ struct TonightView: View {
                               ? store.tr("اقترح لي", "Suggest")
                               : store.tr("غيّره", "Reshuffle"),
                               systemImage: "shuffle")
-                            .font(.system(size: 30, weight: .bold))
+                            .font(WamdaTypography.font(
+                                store.settings, size: 30,
+                                weight: .bold))
+                            .foregroundColor(
+                                store.palette.primaryText)
+                            .lineLimit(1)
+                            .padding(.horizontal, 36)
+                            .padding(.vertical, 16)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(.ultraThinMaterial
+                                        .opacity(0.72)))
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .stroke(Color.white.opacity(0.28),
+                                            lineWidth: 1.5))
                     }
+                    .buttonStyle(WamdaFocusButtonStyle(
+                        cornerRadius: 40, scale: 1.07))
                     Spacer()
                 }
                 if let pick {
@@ -887,28 +1115,32 @@ struct TonightView: View {
                                 .cornerRadius(22)
                             VStack(alignment: .leading, spacing: 16) {
                                 Text(pick.name)
-                                    .font(.system(size: 46,
-                                                  weight: .bold))
+                                    .font(WamdaTypography.displayFont(
+                                        store.settings, size: 46,
+                                        weight: .bold))
                                     .foregroundColor(
                                         store.palette.primaryText)
                                 if let rating = pick.imdbRating?.value {
                                     Label(String(format: "%.1f", rating),
                                           systemImage: "star.fill")
                                         .foregroundColor(
-                                            store.palette.accent)
-                                        .font(.system(size: 30,
-                                                      weight: .bold))
+                                            store.palette.primaryText)
+                                        .font(WamdaTypography.font(
+                                            store.settings, size: 30,
+                                            weight: .bold))
                                 }
                                 if let genres = pick.genres,
                                    !genres.isEmpty {
                                     Text(genres.joined(separator: "، "))
-                                        .font(.system(size: 27))
+                                        .font(WamdaTypography.font(
+                                            store.settings, size: 27))
                                         .foregroundColor(
                                             store.palette.secondaryText)
                                 }
                                 if let description = pick.description {
                                     Text(description)
-                                        .font(.system(size: 27))
+                                        .font(WamdaTypography.font(
+                                            store.settings, size: 27))
                                         .foregroundColor(
                                             store.palette.secondaryText)
                                         .lineLimit(5)
@@ -918,9 +1150,11 @@ struct TonightView: View {
                                 Text(store.tr(
                                     "اضغط لفتح صفحة العمل والتشغيل",
                                     "Select to open and play"))
-                                    .font(.system(size: 25,
-                                                  weight: .semibold))
-                                    .foregroundColor(store.palette.accent)
+                                    .font(WamdaTypography.font(
+                                        store.settings, size: 25,
+                                        weight: .semibold))
+                                    .foregroundColor(
+                                        store.palette.primaryText)
                             }
                             Spacer()
                         }
@@ -928,18 +1162,21 @@ struct TonightView: View {
                         .background(store.palette.surface)
                         .cornerRadius(24)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WamdaFocusButtonStyle(
+                        cornerRadius: 24, scale: 1.02))
                 } else if tried {
                     Text(store.tr(
                         "قائمتك فارغة أو كلها مشاهَدة. أضف عناوين لقائمتك أولًا وبرجع أقترح منها.",
                         "Your list is empty or all watched. Add titles to your list first."))
-                        .font(.system(size: 27))
+                        .font(WamdaTypography.font(
+                            store.settings, size: 27))
                         .foregroundColor(store.palette.secondaryText)
                 } else {
                     Text(store.tr(
                         "اختر وقتك ومزاجك، وبقترح عليك من قائمتك حسب المدة والتصنيف والتقييم.",
                         "Pick your time and mood; I'll suggest from your list by runtime, genre, and rating."))
-                        .font(.system(size: 27))
+                        .font(WamdaTypography.font(
+                            store.settings, size: 27))
                         .foregroundColor(store.palette.secondaryText)
                 }
             }

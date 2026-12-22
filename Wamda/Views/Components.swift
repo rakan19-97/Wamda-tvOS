@@ -1,6 +1,57 @@
 import SwiftUI
 import UIKit
 
+// MARK: - Typography (text-size percent + chosen font, app-wide)
+//
+// Single helper every view in Root/Home/Browse/Components uses so
+// the 30-200% text-size setting and the chosen tvOS font actually
+// apply (previously only a few labels multiplied the legacy
+// three-step `textSize.scale`, and `.system(design:)` never
+// applied the named font at all). `display` caps the scale for
+// huge hero/banner titles so 200% cannot push the synopsis and
+// actions off screen; body text uses the full percent.
+enum WamdaTypography {
+    static func font(_ settings: CustomizationSettings,
+                     size: CGFloat,
+                     weight: Font.Weight = .regular) -> Font {
+        settings.fontChoice.font(
+            size: size * settings.textScale, weight: weight)
+    }
+
+    static func displayFont(_ settings: CustomizationSettings,
+                            size: CGFloat,
+                            weight: Font.Weight = .bold) -> Font {
+        let scale = min(max(settings.textScale, 0.7), 1.35)
+        return settings.fontChoice.font(
+            size: size * scale, weight: weight)
+    }
+}
+
+/// Width of the overlay sidebar when it floats over a full-bleed
+/// banner section (Home/Discover): banner artwork ignores it,
+/// row titles / poster rows / hero text inset by it so nothing
+/// hides under the sidebar. Zero in every other layout/section
+/// (RootView pads those sections itself).
+private struct LeadingChromeInsetKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    var wamdaLeadingChromeInset: CGFloat {
+        get { self[LeadingChromeInsetKey.self] }
+        set { self[LeadingChromeInsetKey.self] = newValue }
+    }
+}
+
+extension Notification.Name {
+    /// Banner "move up" asks RootView to focus the chrome item
+    /// for the current section (the banner intercepts all move
+    /// commands for left/right title switching, so up/down are
+    /// handed off explicitly instead of trapping the user).
+    static let wamdaFocusChrome =
+        Notification.Name("wamda.focusChrome")
+}
+
 /// Built-in profile avatar: one of the 20 embedded cinematic scene
 /// images (`ProfileAvatarImages`), fill-cropped in a rounded square
 /// with a subtle border and glow. Falls back to a gradient + SF
@@ -52,10 +103,15 @@ struct ProfileAvatarView: View {
 struct WamdaFocusButtonStyle: ButtonStyle {
     var cornerRadius: CGFloat = 22
     var scale: CGFloat = 1.05
+    /// Ring drawn this far inside the label bounds. Full-bleed
+    /// banners pass a few points so the ring is not clipped by
+    /// the screen edge.
+    var ringInset: CGFloat = 0
 
     func makeBody(configuration: Configuration) -> some View {
         FocusButtonBody(configuration: configuration,
-                        cornerRadius: cornerRadius, scale: scale)
+                        cornerRadius: cornerRadius, scale: scale,
+                        ringInset: ringInset)
     }
 
     private struct FocusButtonBody: View {
@@ -64,23 +120,89 @@ struct WamdaFocusButtonStyle: ButtonStyle {
         let configuration: ButtonStyleConfiguration
         let cornerRadius: CGFloat
         let scale: CGFloat
+        let ringInset: CGFloat
+
+        /// Focused element is visibly larger than its neighbours
+        /// (item 21): at least the theme's focus scale, never the
+        /// old big white highlight box. `scale == 1` opts out
+        /// (full-screen banner, where scaling would crop art).
+        private var focusedScale: CGFloat {
+            guard scale > 1 else { return 1 }
+            return max(scale, min(store.palette.focusScale, 1.08))
+        }
 
         var body: some View {
             configuration.label
                 .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius,
-                                     style: .continuous)
-                        .stroke(store.palette.accent,
-                                lineWidth: isFocused ? 4 : 0))
+                    RoundedRectangle(
+                        cornerRadius: max(cornerRadius - ringInset, 0),
+                        style: .continuous)
+                        .stroke(store.palette.focusRingColor,
+                                lineWidth: isFocused
+                                    ? store.palette.focusBorderWidth
+                                    : 0)
+                        .padding(ringInset))
                 .shadow(color: isFocused
-                        ? store.palette.accent.opacity(0.35) : .clear,
+                        ? store.palette.focusGlowColor.opacity(0.35)
+                        : .clear,
                         radius: 18, y: 6)
                 .scaleEffect(configuration.isPressed
-                             ? 0.98 : (isFocused ? scale : 1))
-                .animation(.easeOut(duration: 0.18), value: isFocused)
+                             ? 0.98 : (isFocused ? focusedScale : 1))
+                .animation(.easeOut(
+                    duration: store.palette.focusAnimationDuration),
+                    value: isFocused)
                 .animation(.easeOut(duration: 0.12),
                            value: configuration.isPressed)
         }
+    }
+}
+
+/// Theme-character background (item 10): each theme gets its own
+/// treatment, not just a palette swap — OLED is true black with
+/// no wash, Glass layers translucent light over a diagonal
+/// gradient, Cinematic is a warm evening vignette, Dark is a
+/// quiet navy gradient. The accent never tints the background;
+/// it is reserved for the focus cursor.
+struct ThemedBackgroundView: View {
+    @EnvironmentObject private var store: AppStore
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: store.palette.backgroundGradient,
+                startPoint: .topLeading, endPoint: .bottomTrailing)
+            switch store.palette.theme {
+            case .oledBlack:
+                Color.black
+            case .glass:
+                RadialGradient(
+                    colors: [Color.white.opacity(0.14), .clear],
+                    center: .topLeading,
+                    startRadius: 40, endRadius: 1100)
+                LinearGradient(
+                    colors: [Color.white.opacity(0.06), .clear,
+                             Color.black.opacity(0.35)],
+                    startPoint: .top, endPoint: .bottom)
+            case .cinematic:
+                RadialGradient(
+                    colors: [Color(red: 0.35, green: 0.18,
+                                   blue: 0.06).opacity(0.55),
+                             .clear],
+                    center: .top, startRadius: 60, endRadius: 1250)
+                LinearGradient(
+                    colors: [.clear, Color.black.opacity(0.55)],
+                    startPoint: .center, endPoint: .bottom)
+            case .dark:
+                RadialGradient(
+                    colors: [Color.white.opacity(0.05), .clear],
+                    center: .topTrailing,
+                    startRadius: 60, endRadius: 1150)
+                LinearGradient(
+                    colors: [.clear, Color.black.opacity(0.45)],
+                    startPoint: .center, endPoint: .bottom)
+            }
+        }
+        .ignoresSafeArea()
     }
 }
 
@@ -224,10 +346,11 @@ struct PosterImage: View {
             VStack(spacing: 12) {
                 Image(systemName: "film")
                     .font(.system(size: 40))
-                    .foregroundColor(store.palette.accent.opacity(0.8))
+                    .foregroundColor(store.palette.secondaryText.opacity(0.8))
                 if !title.isEmpty {
                     Text(title)
-                        .font(.caption)
+                        .font(WamdaTypography.font(
+                            store.settings, size: 20))
                         .lineLimit(3)
                         .multilineTextAlignment(.center)
                         .foregroundColor(store.palette.secondaryText)
@@ -295,6 +418,33 @@ struct PosterCard: View {
     private var artworkMaxPixelSize: CGFloat {
         max(morphsOnFocus ? expandedWidth : baseWidth, height) * 2
     }
+    /// Per-theme card treatment: Glass cards get a brighter
+    /// glass edge and soft lift, OLED cards stay flat on true
+    /// black, Cinematic cards sit in a deeper warm shadow.
+    private var cardBorderOpacity: Double {
+        switch store.palette.theme {
+        case .glass: return 0.22
+        case .oledBlack: return 0.06
+        case .cinematic: return 0.12
+        case .dark: return 0.10
+        }
+    }
+    private var cardShadowOpacity: Double {
+        switch store.palette.theme {
+        case .glass: return 0.35
+        case .oledBlack: return 0.25
+        case .cinematic: return 0.60
+        case .dark: return 0.45
+        }
+    }
+    private var cardShadowRadius: CGFloat {
+        switch store.palette.theme {
+        case .glass: return 22
+        case .oledBlack: return 8
+        case .cinematic: return 18
+        case .dark: return 16
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -337,8 +487,9 @@ struct PosterCard: View {
                 }
             }
             .frame(width: currentWidth, height: height)
-            .clipShape(RoundedRectangle(cornerRadius: 20,
-                                        style: .continuous))
+            .clipShape(RoundedRectangle(
+                cornerRadius: store.palette.cardCornerRadius,
+                style: .continuous))
             // Focus shine: a soft light sheen sweeps across
             // the focused poster (see PosterShineSweep). Width
             // tracks the morph so the sweep stays clipped to the
@@ -346,27 +497,28 @@ struct PosterCard: View {
             .overlay {
                 if isFocused && !reduceMotion {
                     PosterShineSweep(width: currentWidth,
-                                     height: height)
+                                     height: height,
+                                     cornerRadius: store.palette.cardCornerRadius)
                 }
             }
             .overlay(
-                RoundedRectangle(cornerRadius: 20,
-                                 style: .continuous)
-                    .stroke(Color.white.opacity(0.10),
+                RoundedRectangle(
+                    cornerRadius: store.palette.cardCornerRadius,
+                    style: .continuous)
+                    .stroke(Color.white.opacity(cardBorderOpacity),
                             lineWidth: 1))
             .overlay(alignment: .topLeading) {
                 badges
                     .padding(10)
             }
-            .shadow(color: .black.opacity(0.45),
-                    radius: 16, y: 8)
+            .shadow(color: .black.opacity(cardShadowOpacity),
+                    radius: cardShadowRadius, y: 8)
             if showPosterTitle {
                 // Complete titles: wrap to two lines, never clip a
                 // word in half; fixed two-line height keeps rows even.
                 Text(meta.name)
-                    .font(.system(size: 25 * store.settings.textSize.scale,
-                                  weight: .semibold,
-                                  design: store.settings.fontChoice.design))
+                    .font(WamdaTypography.font(
+                        store.settings, size: 25, weight: .semibold))
                     .lineLimit(2)
                     .minimumScaleFactor(0.8)
                     .fixedSize(horizontal: false, vertical: true)
@@ -376,7 +528,7 @@ struct PosterCard: View {
                     // morph: animating it would re-wrap the text
                     // every frame.
                     .frame(width: baseWidth,
-                           height: 68 * store.settings.textSize.scale,
+                           height: 68 * min(store.settings.textScale, 1.6),
                            alignment: .topLeading)
             }
         }
@@ -391,7 +543,16 @@ struct PosterCard: View {
         .accessibilityLabel(meta.name)
         // Report this poster's global frame so the قائمتي
         // add/remove animation can start from the actual card.
-        .background(PosterFrameReporter(metaID: meta.id))
+        // ONLY while focused: a GeometryReader on every poster
+        // in every row churned layout on fast remote movement
+        // and froze scrolling (item 17). The fly animation
+        // always starts from the focused poster (long-press)
+        // or the detail/hero artwork, which report separately.
+        .background {
+            if isFocused {
+                PosterFrameReporter(metaID: meta.id)
+            }
+        }
         // Long-press / menu on any poster: قائمتي add/remove.
         .contextMenu {
             Button {
@@ -427,7 +588,8 @@ struct PosterCard: View {
 
     private func badge(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 18, weight: .semibold))
+            .font(WamdaTypography.displayFont(
+                store.settings, size: 18, weight: .semibold))
             .foregroundColor(.white)
             .lineLimit(1)
             .fixedSize()
@@ -447,6 +609,7 @@ struct PosterCard: View {
 private struct PosterShineSweep: View {
     let width: CGFloat
     let height: CGFloat
+    var cornerRadius: CGFloat = 20
     @State private var swept = false
 
     var body: some View {
@@ -460,7 +623,7 @@ private struct PosterShineSweep: View {
             .rotationEffect(.degrees(18))
             .offset(x: swept ? width * 0.95 : -width * 0.95)
             .frame(width: width, height: height)
-            .clipShape(RoundedRectangle(cornerRadius: 20,
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius,
                                         style: .continuous))
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -485,14 +648,21 @@ private struct PosterShineSweep: View {
 /// A horizontal scrolling row of posters (one home/catalog row).
 struct PosterRow: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.wamdaLeadingChromeInset)
+    private var leadingChromeInset
     let title: String
     let items: [MetaPreview]
     /// Optional focus callback (Home poster-focus preview).
     var onFocusItem: ((MetaPreview?) -> Void)? = nil
+    /// Optional external focus target on the FIRST poster, so a
+    /// banner above the row can hand focus down explicitly
+    /// (its move commands are intercepted for title switching).
+    var firstItemFocus: FocusState<Bool>.Binding? = nil
     @FocusState private var focusedID: String?
 
     init(title: String, items: [MetaPreview],
-         onFocusItem: ((MetaPreview?) -> Void)? = nil) {
+         onFocusItem: ((MetaPreview?) -> Void)? = nil,
+         firstItemFocus: FocusState<Bool>.Binding? = nil) {
         self.title = title
         // Stable, unique IDs: add-on catalogs sometimes repeat a
         // title; duplicate ForEach IDs cause disappearing cells and
@@ -502,6 +672,7 @@ struct PosterRow: View {
             seen.insert($0.id).inserted
         }.prefix(60))
         self.onFocusItem = onFocusItem
+        self.firstItemFocus = firstItemFocus
     }
 
     var body: some View {
@@ -511,9 +682,8 @@ struct PosterRow: View {
                     .fill(store.palette.accent)
                     .frame(width: 7, height: 38)
                 Text(title)
-                    .font(.system(size: 36 * store.settings.textSize.scale,
-                                  weight: .bold,
-                                  design: store.settings.fontChoice.design))
+                    .font(WamdaTypography.font(
+                        store.settings, size: 36, weight: .bold))
                     .foregroundColor(store.palette.primaryText)
                     // Full row titles: wrap to two lines / scale
                     // instead of clipping («TMDB Trending» was cut).
@@ -523,7 +693,9 @@ struct PosterRow: View {
                     .layoutPriority(1)
                 if !items.isEmpty {
                     Text("\(items.count)")
-                        .font(.system(size: 24, weight: .semibold))
+                        .font(WamdaTypography.font(
+                            store.settings, size: 24,
+                            weight: .semibold))
                         .foregroundColor(store.palette.secondaryText)
                         .lineLimit(1)
                         .fixedSize()
@@ -534,12 +706,16 @@ struct PosterRow: View {
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 60)
+            .padding(.leading, 60 + leadingChromeInset)
+            .padding(.trailing, 60)
 
             if items.isEmpty {
                 Text(store.tr("لا يوجد محتوى بعد", "Nothing here yet"))
+                    .font(WamdaTypography.font(store.settings,
+                                               size: 26))
                     .foregroundColor(store.palette.secondaryText)
-                    .padding(.horizontal, 60)
+                    .padding(.leading, 60 + leadingChromeInset)
+                    .padding(.trailing, 60)
                     .padding(.bottom, 8)
             } else {
                 // RTL focus fix: with the whole app in
@@ -556,15 +732,38 @@ struct PosterRow: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 32) {
                         ForEach(items) { meta in
-                            NavigationLink(value: meta) {
-                                PosterCard(meta: meta,
-                                           morphsOnFocus: true)
+                            if meta.id == items.first?.id,
+                               let firstItemFocus {
+                                NavigationLink(value: meta) {
+                                    PosterCard(meta: meta,
+                                               morphsOnFocus: true)
+                                }
+                                .buttonStyle(WamdaFocusButtonStyle(
+                                    cornerRadius: store.palette
+                                        .cardCornerRadius))
+                                .focused(firstItemFocus)
+                            } else {
+                                NavigationLink(value: meta) {
+                                    PosterCard(meta: meta,
+                                               morphsOnFocus: true)
+                                }
+                                .buttonStyle(WamdaFocusButtonStyle(
+                                    cornerRadius: store.palette
+                                        .cardCornerRadius))
+                                .focused($focusedID, equals: meta.id)
                             }
-                            .buttonStyle(WamdaFocusButtonStyle())
-                            .focused($focusedID, equals: meta.id)
                         }
                     }
-                    .padding(.horizontal, 60)
+                    // The row scrolls LTR (see below); the overlay
+                    // sidebar sits on the UI-leading side, which
+                    // is the physical right in Arabic, so the
+                    // first poster needs its clearance at the
+                    // row's trailing end in RTL and leading end
+                    // in LTR.
+                    .padding(.leading, 60 + (isRTL
+                        ? 0 : leadingChromeInset))
+                    .padding(.trailing, 60 + (isRTL
+                        ? leadingChromeInset : 0))
                     // Room for the focus ring + subtle scale so the
                     // focused poster is never clipped by the row.
                     .padding(.vertical, 24)
@@ -577,6 +776,38 @@ struct PosterRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .onChange(of: focusedID) { _, newValue in
             onFocusItem?(items.first { $0.id == newValue })
+            prefetchArtwork(around: newValue)
+        }
+    }
+
+    private var isRTL: Bool {
+        store.settings.language.layoutDirection == .rightToLeft
+    }
+
+    /// Warm the artwork cache for the next few posters so fast
+    /// remote movement lands on decoded images instead of
+    /// placeholders (item 17). The cache de-duplicates in-flight
+    /// requests and caps its size, so this is fire-and-forget.
+    private func prefetchArtwork(around focusedID: String?) {
+        guard let focusedID,
+              let index = items.firstIndex(
+                where: { $0.id == focusedID }) else { return }
+        let quality = store.settings.posterQuality
+        let landscape = store.settings.posterShape == .landscape
+        let cap = max(store.settings.posterSize.width * 2.4,
+                      store.settings.posterSize.width
+                        / store.settings.posterShape.aspectRatio) * 2
+        for meta in items[index..<min(index + 7, items.count)] {
+            let raw = landscape
+                ? (meta.background ?? meta.poster) : meta.poster
+            guard let url = ArtworkURL.upgraded(
+                raw, quality: quality,
+                kind: landscape ? .backdrop : .poster),
+                  !url.isEmpty else { continue }
+            Task.detached(priority: .utility) {
+                _ = await ArtworkImageCache.shared.image(
+                    urlString: url, maxPixelSize: cap)
+            }
         }
     }
 }
@@ -593,24 +824,38 @@ struct EmptyStateView: View {
         VStack(spacing: 24) {
             Image(systemName: symbol)
                 .font(.system(size: 72))
-                .foregroundColor(store.palette.accent)
+                .foregroundColor(store.palette.secondaryText)
             Text(title)
-                .font(.title.bold())
+                .font(WamdaTypography.displayFont(
+                    store.settings, size: 44, weight: .bold))
                 .foregroundColor(store.palette.primaryText)
                 .multilineTextAlignment(.center)
             Text(message)
+                .font(WamdaTypography.font(store.settings,
+                                           size: 27))
                 .multilineTextAlignment(.center)
                 .foregroundColor(store.palette.secondaryText)
                 .frame(maxWidth: 900)
         }
         .padding(64)
         .background(
-            RoundedRectangle(cornerRadius: 32, style: .continuous)
-                .fill(.ultraThinMaterial.opacity(0.55))
+            RoundedRectangle(
+                cornerRadius: store.palette.cardCornerRadius + 10,
+                style: .continuous)
+                .fill(store.palette.theme == .oledBlack
+                      ? AnyShapeStyle(store.palette.surface)
+                      : AnyShapeStyle(
+                        .ultraThinMaterial.opacity(
+                            store.palette.theme == .glass
+                                ? 0.75 : 0.55)))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 32,
-                                     style: .continuous)
-                        .stroke(Color.white.opacity(0.08),
+                    RoundedRectangle(
+                        cornerRadius: store.palette
+                            .cardCornerRadius + 10,
+                        style: .continuous)
+                        .stroke(Color.white.opacity(
+                            store.palette.theme == .glass
+                                ? 0.20 : 0.08),
                                 lineWidth: 1)))
         .padding(.horizontal, 140)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -620,8 +865,7 @@ struct EmptyStateView: View {
 
 // MARK: - Clock (glassy rounded capsule outline)
 //
-// Integration (RootView worker): replace `clockView`'s body with
-// `ClockCapsuleView()` — positioning/locale-side logic stays there.
+// Positioning/locale-side logic lives in RootView.
 
 struct ClockCapsuleView: View {
     @EnvironmentObject private var store: AppStore
@@ -629,8 +873,8 @@ struct ClockCapsuleView: View {
     var body: some View {
         TimelineView(.everyMinute) { context in
             Text(context.date, format: .dateTime.hour().minute())
-                .font(.system(size: 30, weight: .semibold,
-                              design: .rounded))
+                .font(WamdaTypography.displayFont(
+                    store.settings, size: 30, weight: .semibold))
                 .monospacedDigit()
                 .foregroundColor(.white)
                 .lineLimit(1)
@@ -661,8 +905,7 @@ struct ClockCapsuleView: View {
 
 // MARK: - Ratings chips (Origin-style compact labeled boxes)
 //
-// Integration (DetailView worker): replace the inline ratings HStack
-// in DetailView with `RatingsChipsRow(ratings: ratings)`.
+// Used by Home hero and DetailView.
 
 struct RatingsChipsRow: View {
     @EnvironmentObject private var store: AppStore
@@ -677,13 +920,16 @@ struct RatingsChipsRow: View {
                         .frame(width: 14, height: 14)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(rating.display)
-                            .font(.system(size: 28, weight: .bold,
-                                          design: .rounded))
+                            .font(WamdaTypography.displayFont(
+                                store.settings, size: 28,
+                                weight: .bold))
                             .foregroundColor(.white)
                             .lineLimit(1)
                             .fixedSize()
                         Text(rating.source.label)
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(WamdaTypography.displayFont(
+                                store.settings, size: 17,
+                                weight: .semibold))
                             .foregroundColor(.white.opacity(0.65))
                             .lineLimit(1)
                             .fixedSize()
@@ -721,10 +967,8 @@ struct RatingsChipsRow: View {
 
 // MARK: - Screensaver (posters from the user's add-on catalogs)
 //
-// Integration (RootView worker): present `ScreensaverPostersView`
-// from the existing fullScreenCover instead of the local
-// `ScreensaverView` (which shows the Wamda word when My List is
-// empty). Artwork comes from catalog items already loaded on Home /
+// Presented by RootView's fullScreenCover. Artwork comes from
+// catalog items already loaded on Home /
 // Discover (`store.homeCatalogItems`), then My List; only when
 // nothing has loaded yet does it fall back to a plain gradient.
 
@@ -775,8 +1019,8 @@ struct ScreensaverPostersView: View {
                     .ignoresSafeArea()
                 VStack(spacing: 20) {
                     Text("Wamda")
-                        .font(.system(size: 72, weight: .bold,
-                                      design: .rounded))
+                        .font(WamdaTypography.displayFont(
+                            store.settings, size: 72, weight: .bold))
                         .foregroundColor(.white)
                     ClockCapsuleView()
                 }
@@ -799,12 +1043,15 @@ struct ScreensaverPostersView: View {
                     HStack(alignment: .bottom, spacing: 32) {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(slide.name)
-                                .font(.system(size: 52, weight: .bold))
+                                .font(WamdaTypography.displayFont(
+                                    store.settings, size: 52,
+                                    weight: .bold))
                                 .foregroundColor(.white)
                                 .lineLimit(2)
                             if let year = slide.year {
                                 Text(year)
-                                    .font(.system(size: 30))
+                                    .font(WamdaTypography.font(
+                                        store.settings, size: 30))
                                     .foregroundColor(
                                         .white.opacity(0.8))
                                     .lineLimit(1)
@@ -825,6 +1072,7 @@ struct ScreensaverPostersView: View {
         .onAppear { focused = true }
         .onExitCommand { onExit() }
         .onMoveCommand { _ in onExit() }
+        .onPlayPauseCommand { onExit() }
         .task { await advanceLoop() }
     }
 

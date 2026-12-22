@@ -26,9 +26,16 @@ struct WamdaApp: App {
                 .onChange(of: scenePhase) { _, phase in
                     switch phase {
                     case .active:
+                        store.noteUserActivity()
+                        store.refreshCatalogRows()
                         Task { await store.trakt.pullSync() }
                         store.trakt.startAutoRefresh()
                     case .background, .inactive:
+                        // Flush coalesced persistence before the
+                        // system can suspend/kill the app, so an
+                        // update installed right after cannot lose
+                        // the last changes (item 16).
+                        store.flushPersistence()
                         store.trakt.stopAutoRefresh()
                     @unknown default:
                         break

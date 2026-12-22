@@ -95,11 +95,21 @@ enum PlayerEngineSelector {
     private static let remuxExtensions: Set<String> = [
         "mkv", "avi", "wmv", "flv", "webm", "ts", "m2ts", "mpg", "mpeg", "3gp", "iso"
     ]
-    /// Title/description hints that a stream is a UHD remux even when the
-    /// URL hides the container (common with debrid-style direct links).
+    /// Title/description hints that a stream needs the remux engine
+    /// even when the URL hides the container (common with debrid-style
+    /// direct links) or wraps it in MP4/MOV. AVPlayer cannot decode
+    /// TrueHD, any DTS flavour, or FLAC-in-MP4 reliably, cannot show
+    /// PGS bitmap subtitles, has no AV1/VP9 hardware decode on
+    /// current Apple TV, and cannot present Dolby Vision Profile 7
+    /// (UHD Blu-ray FEL) — AetherEngine handles all of these, so any
+    /// of these hints wins over a native-looking extension. Generic
+    /// "DV"/"HDR" alone does NOT force remux: a DV P5/P8.1 WEB-DL
+    /// MP4 is exactly AVPlayer's fast path, and a real P7 remux
+    /// virtually always also says REMUX/BluRay/TrueHD/FEL.
     private static let remuxHints: [String] = [
-        "remux", "truehd", "dts-hd", "dts:x", "dts x", "profile 7", "dv p7",
-        "p7 fel", "fel", "pgs", "bluray", "blu-ray", "uhd"
+        "remux", "bdremux", "truehd", "true hd", "dts", "pgs",
+        "profile 7", "dv p7", "p7 fel", " fel ", "bluray", "blu-ray",
+        "uhd bd", "flac", "av1", "vp9", "mkv", "m2ts"
     ]
 
     static func select(
@@ -121,9 +131,33 @@ enum PlayerEngineSelector {
             let ext = url.pathExtension.lowercased()
             if ext == "m3u8" { return .native }          // HLS → AVPlayer
             if remuxExtensions.contains(ext) { return .remux }
-            let hintText = [stream.name, stream.title, stream.description]
-                .compactMap { $0 }.joined(separator: " ").lowercased()
+            // Debrid links often hide the container in the path/query
+            // (…/dl/<token>?file=Movie.mkv) or only in the stream
+            // title, so search the decoded URL plus name/title/
+            // description for a remux container anywhere.
+            let decodedURL = urlString.removingPercentEncoding
+                ?? urlString
+            let hintText = " " + ([stream.name, stream.title,
+                                   stream.description]
+                .compactMap { $0 } + [decodedURL])
+                .joined(separator: " ").lowercased() + " "
+            for remuxExt in remuxExtensions
+            where hintText.contains(".\(remuxExt)") {
+                return .remux
+            }
             if remuxHints.contains(where: { hintText.contains($0) }) {
+                return .remux
+            }
+            // Parsed title facts (StreamRanking): a labelled remux or
+            // TrueHD/DTS audio track needs AetherEngine even inside
+            // MP4/MOV; a very large file is a remux in all but name.
+            let info = StreamParser.parse(stream)
+            let audio = info.audioLabel.lowercased()
+            if info.isRemux || audio.contains("truehd")
+                || audio.contains("dts") {
+                return .remux
+            }
+            if let sizeGB = info.sizeGB, sizeGB >= 25 {
                 return .remux
             }
             if nativeExtensions.contains(ext) { return .native }
@@ -296,6 +330,14 @@ struct PlayerView: View {
     @State private var subtitleSelectionName: String?
     @State private var subtitleSelectionNonce: Int = 0
     @State private var chosenSubtitleURL: String?
+    // Controls chrome (item 28): visible on entry / any press, hides
+    // after a few seconds; Menu hides first, exits second.
+    @State private var controlsVisible = true
+    @State private var controlsHideTask: Task<Void, Never>?
+    @State private var togglePlayNonce = 0
+    @State private var badgeVisibleUntil = Date.distantPast
+    @FocusState private var hiddenAnchorFocused: Bool
+    @FocusState private var skipButtonFocused: Bool
 
     private var traktIdentity: TraktIdentity? {
         TraktIdentity.parse(videoID: request.videoID,
@@ -316,6 +358,7 @@ struct PlayerView: View {
                     NativePlayerView(
                         url: url,
                         headers: request.stream.requestHeaders,
+                        hdrHintLabel: Self.nativeHDRHint(request.stream),
                         startPosition: resumeSeconds,
                         controller: nativeController,
                         speed: speed,
@@ -333,6 +376,9 @@ struct PlayerView: View {
                         subtitleOffsetMs: subtitleOffsetMs,
                         audioOffsetMs: audioOffsetMs,
                         pauseCommand: pauseCommand,
+                        togglePlayNonce: togglePlayNonce,
+                        controlsVisible: controlsVisible,
+                        onInteraction: { showControls() },
                         seekTarget: remuxSeekTarget,
                         seekNonce: remuxSeekNonce,
                         subtitleSelectionName: subtitleSelectionName,
@@ -352,15 +398,34 @@ struct PlayerView: View {
                 unplayableView
             }
 
+            // Invisible focus anchor while chrome is hidden, so any
+            // remote press lands somewhere we can react to (show
+            // controls) instead of triggering an invisible button.
+            if !controlsVisible, activeSkipSegment == nil {
+                Button { showControls() } label: {
+                    Color.clear.frame(maxWidth: .infinity,
+                                      maxHeight: .infinity)
+                }
+                .buttonStyle(.plain)
+                .focused($hiddenAnchorFocused)
+                .opacity(0.01)
+            }
+
             skipSegmentOverlay
             subtitleSyncToast
+            dolbyBadge
             toolsOverlay
-            if showStats, !store.cinemaModeActive { statsOverlay }
+                .opacity(controlsVisible ? 1 : 0)
+                .focusable(controlsVisible)
+                .allowsHitTesting(controlsVisible)
+            if showStats, controlsVisible,
+               !store.cinemaModeActive { statsOverlay }
             if isPaused, durationSeconds > 0, !request.isTrailer {
                 pauseCard
             }
             if durationSeconds > 0, !request.isTrailer {
                 finishTimeBadge
+                    .opacity(controlsVisible ? 1 : 0)
             }
             if let failureMessage {
                 VStack {
@@ -377,7 +442,41 @@ struct PlayerView: View {
             }
         }
         .background(Color.black)
+        // Item 28: any press shows the controls; Menu first hides
+        // them, a second Menu (controls already hidden) exits.
+        .onMoveCommand { _ in showControls() }
+        .onPlayPauseCommand {
+            showControls()
+            // AVKit toggles play/pause itself on the native path;
+            // the remux surface has no system handling, so drive it.
+            if engine == .remux { togglePlayNonce += 1 }
+        }
+        .onExitCommand {
+            if showTools || controlsVisible {
+                hideControls()
+            } else {
+                dismiss()
+            }
+        }
+        .onChange(of: isPaused) { paused in
+            if paused { showControls() }
+        }
+        .onChange(of: stats.hdrLabel) { label in
+            // Dolby/HDR pill greets for a few seconds when the
+            // format becomes known, then follows the controls.
+            if !label.isEmpty {
+                badgeVisibleUntil = Date().addingTimeInterval(5)
+            }
+        }
+        .onChange(of: activeSkipSegment?.kind) { kind in
+            // Platform behaviour: focus lands on تخطي when it
+            // appears while chrome is hidden, so Select just works.
+            if kind != nil, !controlsVisible {
+                skipButtonFocused = true
+            }
+        }
         .onAppear {
+            showControls()
             store.isPlaybackActive = true
             store.cinemaModeActive = store.settings.cinemaModeEnabled
             guard !extrasLoaded else { return }
@@ -413,6 +512,7 @@ struct PlayerView: View {
         }
         .task { await loadChapterSegments() }
         .onDisappear {
+            controlsHideTask?.cancel()
             store.isPlaybackActive = false
             store.cinemaModeActive = false
             guard !request.isTrailer else { return }
@@ -450,6 +550,82 @@ struct PlayerView: View {
                        "Fast player failed; trying the remux player…")
     }
 
+
+    // MARK: Controls chrome (auto-hide / Menu)
+
+    /// Show controls + time indicator and (re)start the hide timer.
+    /// Called on entry, any remote press, and every control action.
+    private func showControls() {
+        if !controlsVisible {
+            withAnimation(.easeOut(duration: 0.25)) {
+                controlsVisible = true
+            }
+        }
+        controlsHideTask?.cancel()
+        controlsHideTask = Task {
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled, !showTools else { return }
+            hideControls()
+        }
+    }
+
+    private func hideControls() {
+        controlsHideTask?.cancel()
+        withAnimation(.easeOut(duration: 0.25)) {
+            controlsVisible = false
+            showTools = false
+        }
+        if activeSkipSegment == nil {
+            hiddenAnchorFocused = true
+        }
+    }
+
+    /// Native path has no host-visible video-format publisher, so
+    /// the badge label comes from the parsed stream title; the
+    /// remux path reports the real presented format instead.
+    private static func nativeHDRHint(_ stream: AddonStream) -> String {
+        let info = StreamParser.parse(stream)
+        return info.hdr.isHDR ? info.hdr.label : ""
+    }
+
+    /// Item 30: small professional pill, physical top-right in both
+    /// languages, shown while DV/HDR is active — briefly on format
+    /// detection, then together with the controls. HDR10+ presents
+    /// as its HDR10 base layer on the LG C2, so it is labelled so.
+    @ViewBuilder
+    private var dolbyBadge: some View {
+        let label = stats.hdrLabel == "HDR10+"
+            ? "HDR10" : stats.hdrLabel
+        if !label.isEmpty,
+           controlsVisible || Date() < badgeVisibleUntil {
+            VStack {
+                HStack {
+                    Spacer()
+                    HStack(spacing: 8) {
+                        Image(systemName: label == "Dolby Vision"
+                              ? "visionpro" : "sun.max.fill")
+                            .font(.system(size: 17, weight: .semibold))
+                        Text(label)
+                            .font(.system(size: 19, weight: .semibold))
+                            .tracking(0.4)
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.55))
+                    .overlay(Capsule().stroke(
+                        Color.white.opacity(0.35), lineWidth: 1))
+                    .clipShape(Capsule())
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 60)
+            .padding(.top, 44)
+            .environment(\.layoutDirection, .leftToRight)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
+    }
 
     // MARK: Skip segments (المقدمة / الملخص / النهاية)
 
@@ -564,34 +740,79 @@ struct PlayerView: View {
                 Color.clear
                     .onAppear { applySkip(segment, automatic: true) }
             } else {
+                // Items 24/26: small platform-style pill at the
+                // bottom (trailing side), sitting just above the
+                // transport bar while it is visible and dropping
+                // near the bottom edge once chrome auto-hides.
                 VStack {
                     Spacer()
-                    HStack {
+                    HStack(alignment: .center, spacing: 14) {
                         Spacer()
-                        VStack(spacing: 10) {
-                            Button {
-                                applySkip(segment, automatic: false)
-                            } label: {
-                                Label(skipTitle(segment.kind),
-                                      systemImage: "forward.end.fill")
-                                    .font(.system(size: 30, weight: .bold))
-                                    .padding(.horizontal, 34)
-                                    .padding(.vertical, 18)
-                                    .background(store.palette.accent)
-                                    .foregroundColor(.black)
-                                    .cornerRadius(16)
-                            }
-                            .buttonStyle(.plain)
-                            Button(store.tr("إخفاء", "Dismiss")) {
-                                dismissedSegments.insert(segment.kind)
-                            }
-                            .font(.system(size: 22))
-                            .foregroundColor(.white.opacity(0.8))
+                        Button {
+                            dismissedSegments.insert(segment.kind)
+                            showControls()
+                        } label: {
+                            Text(store.tr("إخفاء", "Dismiss"))
+                                .font(.system(size: 20, weight: .medium))
+                                .foregroundColor(.white.opacity(0.75))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
                         }
+                        .buttonStyle(WamdaFocusButtonStyle(
+                            cornerRadius: 10, scale: 1.08))
+                        if segment.kind == .outro,
+                           request.hasNextEpisode,
+                           store.settings.showNextEpisode,
+                           onSkipToNextEpisode != nil {
+                            // Next episode: deliberately small,
+                            // beside تخطي النهاية, not the hero.
+                            Button {
+                                applySkip(segment, automatic: false,
+                                          forceNextEpisode: true)
+                            } label: {
+                                Label(store.tr("الحلقة التالية",
+                                               "Next Episode"),
+                                      systemImage: "forward.end.fill")
+                                    .font(.system(size: 20,
+                                                  weight: .semibold))
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 10)
+                                    .background(Color.black.opacity(0.55))
+                                    .foregroundColor(.white)
+                                    .cornerRadius(10)
+                                    .overlay(RoundedRectangle(
+                                        cornerRadius: 10)
+                                        .stroke(Color.white.opacity(0.35),
+                                                lineWidth: 1))
+                            }
+                            .buttonStyle(WamdaFocusButtonStyle(
+                                cornerRadius: 10, scale: 1.08))
+                        }
+                        Button {
+                            applySkip(segment, automatic: false)
+                        } label: {
+                            Label(skipTitle(segment.kind),
+                                  systemImage: "forward.end.fill")
+                                .font(.system(size: 23, weight: .semibold))
+                                .padding(.horizontal, 24)
+                                .padding(.vertical, 12)
+                                .background(Color.black.opacity(0.65))
+                                .foregroundColor(.white)
+                                .cornerRadius(10)
+                                .overlay(RoundedRectangle(
+                                    cornerRadius: 10)
+                                    .stroke(Color.white.opacity(0.5),
+                                            lineWidth: 1))
+                        }
+                        .buttonStyle(WamdaFocusButtonStyle(
+                            cornerRadius: 10, scale: 1.08))
+                        .focused($skipButtonFocused)
                     }
                 }
                 .padding(.horizontal, 70)
-                .padding(.bottom, 240)
+                .padding(.bottom, controlsVisible ? 215 : 70)
+                .animation(.easeOut(duration: 0.25),
+                           value: controlsVisible)
             }
         }
     }
@@ -603,22 +824,23 @@ struct PlayerView: View {
         case .intro:
             return store.tr("تخطي المقدمة", "Skip Intro")
         case .outro:
-            return request.hasNextEpisode
-                && store.settings.showNextEpisode
-                ? store.tr("تخطي النهاية والحلقة التالية",
-                           "Skip Outro — Next Episode")
-                : store.tr("تخطي النهاية", "Skip Outro")
+            return store.tr("تخطي النهاية", "Skip Outro")
         }
     }
 
-    private func applySkip(_ segment: SkipSegment, automatic: Bool) {
+    private func applySkip(_ segment: SkipSegment, automatic: Bool,
+                           forceNextEpisode: Bool = false) {
+        showControls()
         if automatic {
             guard !autoSkippedSegments.contains(segment.kind)
             else { return }
             autoSkippedSegments.insert(segment.kind)
         }
-        // Outro with a next episode jumps straight to it.
-        if segment.kind == .outro, request.hasNextEpisode,
+        // Outro: automatic mode (or the small الحلقة التالية
+        // button) jumps to the next episode; the manual
+        // تخطي النهاية button itself just skips the credits.
+        if segment.kind == .outro, automatic || forceNextEpisode,
+           request.hasNextEpisode,
            store.settings.showNextEpisode,
            let onSkipToNextEpisode {
             if !automatic { learnSkip(segment) }
@@ -1007,30 +1229,41 @@ struct PlayerView: View {
         }
     }
 
-    /// Elegant pause card: title, remaining, expected finish.
+    /// Item 25 (minimal until Rakan picks a design): no black box,
+    /// no card — just title + remaining + ends-at, bottom-leading,
+    /// legible over the frozen frame via text shadow only.
     private var pauseCard: some View {
         let remaining = max(durationSeconds - currentSeconds, 0)
         let finish = Date().addingTimeInterval(
             remaining / max(speed, 0.1))
-        return VStack(spacing: 14) {
-            Image(systemName: "pause.circle.fill")
-                .font(.system(size: 64))
-                .foregroundColor(store.palette.accent)
-            Text(request.title)
-                .font(.system(size: 40, weight: .bold))
-                .foregroundColor(.white)
-                .lineLimit(2)
-                .multilineTextAlignment(.center)
-            Text(store.tr(
-                "المتبقي \(Self.clockText(remaining)) — ينتهي الساعة \(Self.timeText(finish))",
-                "\(Self.clockText(remaining)) left — finishes at \(Self.timeText(finish))"))
-                .font(.system(size: 29))
-                .foregroundColor(.white.opacity(0.85))
+        return VStack {
+            Spacer()
+            HStack {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "pause.fill")
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundColor(store.palette.accent)
+                        Text(request.title)
+                            .font(.system(size: 32, weight: .bold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                    }
+                    Text(store.tr(
+                        "المتبقي \(Self.clockText(remaining)) — ينتهي الساعة \(Self.timeText(finish))",
+                        "\(Self.clockText(remaining)) left — finishes at \(Self.timeText(finish))"))
+                        .font(.system(size: 23, weight: .medium))
+                        .foregroundColor(.white.opacity(0.8))
+                }
+                .shadow(color: .black.opacity(0.85), radius: 10, y: 2)
+                Spacer()
+            }
         }
-        .padding(44)
-        .background(Color.black.opacity(0.78))
-        .cornerRadius(26)
+        .padding(.horizontal, 70)
+        .padding(.bottom, controlsVisible ? 215 : 80)
+        .animation(.easeOut(duration: 0.25), value: controlsVisible)
         .allowsHitTesting(false)
+        .transition(.opacity)
     }
 
     /// ينتهي الساعة badge beside progress; updates on seek/speed
@@ -1084,6 +1317,13 @@ struct PlayerView: View {
                 Spacer()
                 Button {
                     showTools.toggle()
+                    // Open panel pins the chrome; closing restarts
+                    // the auto-hide timer.
+                    if showTools {
+                        controlsHideTask?.cancel()
+                    } else {
+                        showControls()
+                    }
                 } label: {
                     Label(store.tr("أدوات المشغّل", "Player Tools"),
                           systemImage: "slider.horizontal.3")
@@ -1093,7 +1333,8 @@ struct PlayerView: View {
                         .background(Color.black.opacity(0.65))
                         .cornerRadius(14)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WamdaFocusButtonStyle(
+                    cornerRadius: 14, scale: 1.06))
                 .foregroundColor(.white)
                 .opacity(store.cinemaModeActive && !showTools
                          ? 0.25 : 1)
@@ -1197,6 +1438,10 @@ struct PlayerView: View {
         .padding(30)
         .background(Color.black.opacity(0.82))
         .cornerRadius(22)
+        // Item 21: focus = scale + accent ring, never the tvOS
+        // default white box, for every button in the panel.
+        .buttonStyle(WamdaFocusButtonStyle(
+            cornerRadius: 12, scale: 1.08))
     }
 
     private var sleepLabel: String {
@@ -1362,6 +1607,9 @@ final class NativePlaybackController: ObservableObject {
 struct NativePlayerView: UIViewControllerRepresentable {
     let url: URL
     var headers: [String: String] = [:]
+    /// Parsed DV/HDR label for the badge (AVKit exposes no
+    /// presented-format publisher to the host).
+    var hdrHintLabel: String = ""
     var startPosition: Double = 0
     var controller: NativePlaybackController? = nil
     var speed: Double = 1.0
@@ -1371,7 +1619,7 @@ struct NativePlayerView: UIViewControllerRepresentable {
 
     func makeCoordinator() -> Coordinator {
         Coordinator(onProgress: onProgress, onFailure: onFailure,
-                    onStats: onStats)
+                    onStats: onStats, hdrHintLabel: hdrHintLabel)
     }
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
@@ -1384,7 +1632,17 @@ struct NativePlayerView: UIViewControllerRepresentable {
                 options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         }
         let item = AVPlayerItem(asset: asset)
+        // Items 29/39: never downscale or cap bitrate on the
+        // native path either — .zero resolution / 0 peak bitrate
+        // mean "no limit", so DV P5/P8.1 and 4K HLS reach the
+        // LG C2 untouched. Deep forward buffer rides out spikes;
+        // stalling-minimisation stays on for smooth start.
+        item.preferredMaximumResolution = .zero
+        item.preferredPeakBitRate = 0
+        item.preferredForwardBufferDuration = 60
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
         let player = AVPlayer(playerItem: item)
+        player.automaticallyWaitsToMinimizeStalling = true
         let controller = AVPlayerViewController()
         controller.player = player
         // Let AVKit drive Match Content on the native path.
@@ -1421,14 +1679,17 @@ struct NativePlayerView: UIViewControllerRepresentable {
         private let onProgress: (Double, Double) -> Void
         private let onFailure: () -> Void
         private let onStats: (PlaybackStats) -> Void
+        private let hdrHintLabel: String
         private var statsTimer: Timer?
 
         init(onProgress: @escaping (Double, Double) -> Void,
              onFailure: @escaping () -> Void,
-             onStats: @escaping (PlaybackStats) -> Void = { _ in }) {
+             onStats: @escaping (PlaybackStats) -> Void = { _ in },
+             hdrHintLabel: String = "") {
             self.onProgress = onProgress
             self.onFailure = onFailure
             self.onStats = onStats
+            self.hdrHintLabel = hdrHintLabel
         }
 
         func observe(player: AVPlayer, item: AVPlayerItem) {
@@ -1461,6 +1722,7 @@ struct NativePlayerView: UIViewControllerRepresentable {
         private func publishStats() {
             guard let player, let item = player.currentItem else { return }
             var stats = PlaybackStats()
+            stats.hdrLabel = hdrHintLabel
             if let event = item.accessLog()?.events.last {
                 let observed = event.observedBitrate
                 let indicated = event.indicatedBitrate
@@ -1559,6 +1821,12 @@ struct RemuxPlayerView: View {
     var subtitleOffsetMs: Int = 0
     var audioOffsetMs: Int = 0
     var pauseCommand: Int = 0
+    /// Remote play/pause press (host command): bump to toggle.
+    var togglePlayNonce: Int = 0
+    /// Host chrome state (item 28 auto-hide) + interaction ping
+    /// that restarts the host's hide timer on any control press.
+    var controlsVisible: Bool = true
+    var onInteraction: () -> Void = {}
     /// Host-driven seek (skip segments): set target, bump nonce.
     var seekTarget: Double = 0
     var seekNonce: Int = 0
@@ -1587,6 +1855,9 @@ struct RemuxPlayerView: View {
     @State private var didReportFailure = false
     @State private var lastProgressSecond = -1
     @State private var bufferedPosition: Double = 0
+    /// Which transport control holds focus; any focus move is a
+    /// remote press, so it restarts the host auto-hide timer.
+    @FocusState private var focusedControl: Int?
 
     private var engine: AetherEngine? { RemuxEngineHost.shared.engine }
     private var isPlaying: Bool { state == .playing }
@@ -1649,6 +1920,10 @@ struct RemuxPlayerView: View {
                     .onChange(of: pauseCommand) { _ in
                         engine.pause()
                     }
+                    .onChange(of: togglePlayNonce) { _ in
+                        if isPlaying { engine.pause() }
+                        else { engine.play() }
+                    }
                     .onChange(of: seekNonce) { _ in
                         let target = seekTarget
                         Task { await engine.seek(to: target) }
@@ -1668,6 +1943,19 @@ struct RemuxPlayerView: View {
             }
             .padding(.horizontal, 60)
             .padding(.vertical, 40)
+            // Item 28: chrome + time indicator auto-hide together;
+            // hidden controls are unfocusable so Select cannot hit
+            // an invisible button.
+            .opacity(controlsVisible ? 1 : 0)
+            .focusable(controlsVisible)
+            .allowsHitTesting(controlsVisible)
+            .animation(.easeOut(duration: 0.25),
+                       value: controlsVisible)
+            .onChange(of: focusedControl) { _ in onInteraction() }
+            .onChange(of: controlsVisible) { visible in
+                // Land on play/pause when chrome reappears.
+                if visible { focusedControl = 3 }
+            }
         }
     }
 
@@ -1856,15 +2144,9 @@ struct RemuxPlayerView: View {
                 .font(.system(size: 34, weight: .bold))
                 .foregroundColor(.white)
                 .lineLimit(1)
-            if !videoFormatLabel.isEmpty {
-                Text(videoFormatLabel)
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundColor(.black)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background(store.palette.accent)
-                    .cornerRadius(8)
-            }
+                .shadow(color: .black.opacity(0.8), radius: 8, y: 2)
+            // DV/HDR format now shows as the host's small top-right
+            // pill (item 30), not an accent block beside the title.
             Spacer()
             Button {
                 engine?.stop()
@@ -1872,8 +2154,10 @@ struct RemuxPlayerView: View {
             } label: {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 40))
+                    .padding(6)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WamdaFocusButtonStyle(
+                cornerRadius: 26, scale: 1.1))
             .foregroundColor(.white.opacity(0.85))
         }
     }
@@ -1923,17 +2207,24 @@ struct RemuxPlayerView: View {
 
     @ViewBuilder
     private func cueView(_ cue: SubtitleCue) -> some View {
+        // Audit fix: host-drawn subtitles honour the chosen
+        // subtitle font and the 30–200% text size, on top of the
+        // dedicated subtitle-size step (clamped to stay readable).
+        let subtitleScale = store.settings.subtitleSize.scale
+            * store.settings.textScale
         switch cue.body {
         case .image(let image):
+            // PGS bitmap: no font to apply, size still follows.
             Image(decorative: image.cgImage, scale: 1)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
-                .frame(maxWidth: 1500, maxHeight: 220)
+                .frame(maxWidth: 1500,
+                       maxHeight: min(max(220 * subtitleScale, 140), 340))
         case .text, .richText:
             if let text = cue.text, !text.isEmpty {
                 Text(text)
-                    .font(.system(
-                        size: 40 * store.settings.subtitleSize.scale,
+                    .font(store.settings.subtitleFontChoice.font(
+                        size: min(max(40 * subtitleScale, 24), 88),
                         weight: .semibold))
                     .foregroundColor(
                         Color(hex: store.settings.subtitleColorHex) ?? .white)
@@ -1947,62 +2238,139 @@ struct RemuxPlayerView: View {
         }
     }
 
+    /// Item 27: progress fills right-to-left in Arabic (current
+    /// time at the right, fill grows leftwards, buffered ahead of
+    /// the playhead); left-to-right in English. The bar forces a
+    /// physical LTR layout internally so anchoring is explicit
+    /// and never double-flips with the RTL environment.
+    private var progressBar: some View {
+        let fraction: CGFloat = duration > 0
+            ? CGFloat(min(max(currentTime / duration, 0), 1)) : 0
+        let bufferedFraction: CGFloat = duration > 0
+            ? CGFloat(min(max(bufferedPosition / duration, 0), 1)) : 0
+        let isRTL = store.settings.language.layoutDirection
+            == .rightToLeft
+        let anchor: Alignment = isRTL ? .trailing : .leading
+        return GeometryReader { geometry in
+            ZStack(alignment: anchor) {
+                Capsule()
+                    .fill(Color.white.opacity(0.25))
+                    .frame(height: 6)
+                Capsule()
+                    .fill(Color.white.opacity(0.45))
+                    .frame(width: geometry.size.width
+                           * bufferedFraction, height: 6)
+                Capsule()
+                    .fill(store.palette.accent)
+                    .frame(width: geometry.size.width * fraction,
+                           height: 6)
+                Circle()
+                    .fill(store.palette.accent)
+                    .frame(width: 16, height: 16)
+                    .offset(x: isRTL
+                            ? -(geometry.size.width * fraction) + 8
+                            : (geometry.size.width * fraction) - 8)
+            }
+            .frame(maxHeight: .infinity)
+        }
+        .frame(height: 16)
+        .environment(\.layoutDirection, .leftToRight)
+    }
+
     private var transportBar: some View {
         VStack(spacing: 18) {
             HStack(spacing: 20) {
                 Text(Self.formatTime(currentTime))
                     .font(.system(size: 24, design: .monospaced))
-                ProgressView(value: duration > 0 ? min(currentTime / duration, 1) : 0)
-                    .tint(store.palette.accent)
+                progressBar
                 Text(Self.formatTime(duration))
                     .font(.system(size: 24, design: .monospaced))
             }
             .foregroundColor(.white)
 
-            HStack(spacing: 28) {
+            HStack(spacing: 20) {
                 Button {
+                    onInteraction()
                     seek(by: -60)
-                } label: { Image(systemName: "gobackward.60") }
+                } label: {
+                    Image(systemName: "gobackward.60")
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                }
+                .focused($focusedControl, equals: 1)
                 Button {
+                    onInteraction()
                     seek(by: -10)
-                } label: { Image(systemName: "gobackward.10") }
+                } label: {
+                    Image(systemName: "gobackward.10")
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                }
+                .focused($focusedControl, equals: 2)
                 Button {
+                    onInteraction()
                     if isPlaying { engine?.pause() } else { engine?.play() }
                 } label: {
                     Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 44))
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 10)
                 }
+                .focused($focusedControl, equals: 3)
                 Button {
+                    onInteraction()
                     seek(by: 10)
-                } label: { Image(systemName: "goforward.10") }
+                } label: {
+                    Image(systemName: "goforward.10")
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                }
+                .focused($focusedControl, equals: 4)
                 Button {
+                    onInteraction()
                     seek(by: 60)
-                } label: { Image(systemName: "goforward.60") }
+                } label: {
+                    Image(systemName: "goforward.60")
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                }
+                .focused($focusedControl, equals: 5)
 
                 Spacer()
 
                 Button {
+                    onInteraction()
                     cycleAudioTrack()
                 } label: {
                     Label(trackLabel(audioTracks, activeID: activeAudioID,
                                      fallback: store.tr("الصوت", "Audio")),
                           systemImage: "speaker.wave.2.fill")
                         .lineLimit(1)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
                 }
                 .disabled(audioTracks.count < 2)
+                .focused($focusedControl, equals: 6)
 
                 Button {
+                    onInteraction()
                     cycleSubtitleTrack()
                 } label: {
                     Label(trackLabel(subtitleTracks, activeID: activeSubtitleID,
                                      fallback: store.tr("الترجمة", "Subtitles")),
                           systemImage: "captions.bubble.fill")
                         .lineLimit(1)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
                 }
                 .disabled(subtitleTracks.isEmpty)
+                .focused($focusedControl, equals: 7)
             }
             .font(.system(size: 30))
             .foregroundColor(.white)
+            // Item 21: scale + accent ring on focus, no white box.
+            .buttonStyle(WamdaFocusButtonStyle(
+                cornerRadius: 14, scale: 1.1))
         }
         .padding(28)
         .background(Color.black.opacity(

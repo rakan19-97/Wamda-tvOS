@@ -27,6 +27,18 @@ final class AppStore: ObservableObject {
     /// Mirror of the active profile's settings; writes flow back into it.
     @Published var settings: CustomizationSettings {
         didSet {
+            // Rating-source toggles invalidate the ratings cache
+            // immediately (item 33): a row cached while a source was
+            // off must not hide it for days after switching it on.
+            if oldValue.showIMDbRating != settings.showIMDbRating
+                || oldValue.showTraktRating != settings.showTraktRating
+                || oldValue.showTMDBRating != settings.showTMDBRating
+                || oldValue.showRottenTomatoesRating
+                    != settings.showRottenTomatoesRating
+                || oldValue.showMetacriticRating
+                    != settings.showMetacriticRating {
+                RatingsService.clearCache()
+            }
             guard !isSwitchingProfile else { return }
             if let index = profiles.firstIndex(where: { $0.id == activeProfileID }) {
                 // Avoid a persist loop: write through without re-triggering
@@ -55,6 +67,12 @@ final class AppStore: ObservableObject {
     @Published var isGuestMode = false
     /// Cinema mode session state (settings toggle seeds it).
     @Published var cinemaModeActive = false
+    /// Last user activity (focus move / tap / playback start) for
+    /// the screensaver idle timer. Views call `noteUserActivity()`;
+    /// RootView compares `idleSeconds` against
+    /// `settings.screensaverMinutes`. Updates are throttled so
+    /// focus churn does not republish constantly.
+    @Published private(set) var lastActivityAt = Date()
     /// One-shot navigation requests (onboarding "add add-on" button):
     /// RootView/SettingsView consume and clear these.
     @Published var requestedAppSection: String?
@@ -147,13 +165,31 @@ final class AppStore: ObservableObject {
     private let defaults = UserDefaults.standard
 
     private enum Keys {
+        // Stable keys — never rename: renaming orphans saved data.
         static let profiles = "wamda.profiles"
         static let activeProfileID = "wamda.activeProfileID"
         static let addons = "wamda.addons"
+        static let schemaVersion = "wamda.persistenceSchemaVersion"
+        // Last-good JSON backups in Documents (same container).
+        static let profilesBackup = "wamda-backup-profiles.json"
+        static let addonsBackup = "wamda-backup-addons.json"
     }
+    /// Current persistence schema; stamped on every flush.
+    static let persistenceSchemaVersion = 2
+    /// False until init finishes loading; persist() is a no-op
+    /// before that, so defaults can never overwrite stored data.
+    private var isPersistenceArmed = false
+    private var persistTask: Task<Void, Never>?
+    private var lastBackupHashes: [String: Int] = [:]
 
     init() {
-        let storedProfiles = Self.load([Profile].self, key: Keys.profiles) ?? []
+        // Item 16 load order: UserDefaults blob -> Documents
+        // last-good backup -> fresh default. A blob that exists but
+        // cannot decode is quarantined to Documents BEFORE anything
+        // can overwrite it, never silently replaced by defaults.
+        let storedProfiles = Self.loadWithBackup(
+            [Profile].self, key: Keys.profiles,
+            backupName: Keys.profilesBackup) ?? []
         var loadedProfiles = storedProfiles.isEmpty
             ? [Profile(name: "راكان")]
             : storedProfiles
@@ -177,8 +213,21 @@ final class AppStore: ObservableObject {
         self.profiles = loadedProfiles
         self.activeProfileID = active.id
         self.settings = active.settings
-        self.addons = Self.load([InstalledAddon].self, key: Keys.addons) ?? []
+        self.addons = (Self.loadWithBackup(
+            [InstalledAddon].self, key: Keys.addons,
+            backupName: Keys.addonsBackup) ?? [])
+            .filter { !$0.manifestURL.isEmpty }
         trakt.store = self
+        // Persistence arms only after a successful load; didSet
+        // during init/migration can never write defaults over the
+        // stored data (item 16).
+        isPersistenceArmed = true
+        // Home rows for every enabled add-on, every profile
+        // (item 18): rows used to be created only for the profile
+        // active at import time, so switching profile (or an
+        // add-on arriving via account sync) left Home rowless.
+        refreshCatalogRows()
+        lastActivityAt = Date()
     }
 
     var activeProfile: Profile {
@@ -198,6 +247,8 @@ final class AppStore: ObservableObject {
         activeProfileID = id
         settings = profile.settings
         isSwitchingProfile = false
+        refreshCatalogRows()
+        noteUserActivity()
         persist()
     }
 
@@ -832,34 +883,79 @@ final class AppStore: ObservableObject {
 
     func removeAddon(manifestURL: String) {
         addons.removeAll { $0.manifestURL == manifestURL }
-        settings.homeRows.removeAll { $0.addonManifestURL == manifestURL }
+        // Rows go from EVERY profile, not just the active one —
+        // dead rows in other profiles rendered as empty/missing
+        // Home sections (item 18).
+        mutateAllProfiles { profile in
+            profile.settings.homeRows.removeAll {
+                $0.addonManifestURL == manifestURL
+            }
+        }
     }
 
     func setAddonEnabled(manifestURL: String, enabled: Bool) {
         guard let index = addons.firstIndex(where: { $0.manifestURL == manifestURL }) else { return }
         addons[index].isEnabled = enabled
+        if enabled { refreshCatalogRows() }
+    }
+
+    /// Home rows for every enabled add-on catalog, in EVERY
+    /// profile (item 18). Called on launch, add-on import/enable,
+    /// and profile switch. Existing rows (order, hidden state) are
+    /// preserved; only missing rows are appended. Catalogs that
+    /// require an extra cannot load bare and are skipped.
+    func refreshCatalogRows() {
+        mutateAllProfiles { profile in
+            let configured = Set(profile.settings.homeRows.map(\.id))
+            for addon in enabledAddons {
+                for catalog in addon.manifest.catalogs ?? [] {
+                    let requiresExtra = catalog.extra?.contains {
+                        $0.isRequired == true
+                    } ?? false
+                    if requiresExtra { continue }
+                    let rowID = "catalog|\(addon.manifestURL)"
+                        + "|\(catalog.type)|\(catalog.id)"
+                    guard !configured.contains(rowID) else { continue }
+                    profile.settings.homeRows.append(HomeRowConfig(
+                        id: rowID,
+                        kind: .catalog,
+                        title: catalog.name ?? addon.manifest.name,
+                        addonManifestURL: addon.manifestURL,
+                        catalogType: catalog.type,
+                        catalogID: catalog.id))
+                }
+            }
+        }
+    }
+
+    /// Apply a mutation to all profiles and re-mirror the active
+    /// profile's settings. No-op publish when nothing changed.
+    private func mutateAllProfiles(
+        _ mutate: (inout Profile) -> Void) {
+        var updated = profiles
+        for index in updated.indices { mutate(&updated[index]) }
+        guard updated != profiles else { return }
+        profiles = updated
+        isSwitchingProfile = true
+        settings = activeProfile.settings
+        isSwitchingProfile = false
     }
 
     /// New add-ons get home rows for their catalogs (user can reorder/hide).
     private func ensureCatalogRows(for addon: InstalledAddon) {
-        for catalog in addon.manifest.catalogs ?? [] {
-            // Skip catalogs that require an extra: they cannot load
-            // bare on Home and would sit there as empty rows.
-            let requiresExtra = catalog.extra?.contains {
-                $0.isRequired == true
-            } ?? false
-            if requiresExtra { continue }
-            let rowID = "catalog|\(addon.manifestURL)|\(catalog.type)|\(catalog.id)"
-            guard !settings.homeRows.contains(where: { $0.id == rowID }) else { continue }
-            settings.homeRows.append(HomeRowConfig(
-                id: rowID,
-                kind: .catalog,
-                title: catalog.name ?? addon.manifest.name,
-                addonManifestURL: addon.manifestURL,
-                catalogType: catalog.type,
-                catalogID: catalog.id
-            ))
+        // Re-import with a changed manifest: drop this add-on's
+        // rows for catalogs that no longer exist (they rendered as
+        // permanently empty rows), then add any new ones.
+        let liveRowIDs = Set((addon.manifest.catalogs ?? []).map {
+            "catalog|\(addon.manifestURL)|\($0.type)|\($0.id)"
+        })
+        mutateAllProfiles { profile in
+            profile.settings.homeRows.removeAll {
+                $0.addonManifestURL == addon.manifestURL
+                    && !liveRowIDs.contains($0.id)
+            }
         }
+        refreshCatalogRows()
     }
 
     // MARK: Settings import / export
@@ -873,10 +969,50 @@ final class AppStore: ObservableObject {
         return text
     }
 
+    enum SettingsImportError: LocalizedError {
+        case empty
+        case notSettings
+        var errorDescription: String? {
+            switch self {
+            case .empty:
+                return "الملف فارغ — ما تم استيراد شيء وإعداداتك مثل ما هي."
+            case .notSettings:
+                return "هذا الملف ما يحتوي إعدادات Wamda صالحة — ما تم تغيير شيء."
+            }
+        }
+    }
+
+    /// Import settings JSON. Empty/invalid/non-settings payloads
+    /// are rejected WITHOUT touching current settings (item 9):
+    /// the tolerant decoder would otherwise turn `{}` into full
+    /// defaults and wipe the user's setup. A payload without
+    /// homeRows keeps the current rows (item 18).
     func importSettingsJSON(_ text: String) throws {
-        let decoded = try JSONDecoder().decode(
-            CustomizationSettings.self, from: Data(text.utf8))
+        let trimmed = text.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "{}", trimmed != "[]"
+        else { throw SettingsImportError.empty }
+        guard let object = try? JSONSerialization.jsonObject(
+                with: Data(trimmed.utf8)) as? [String: Any],
+              !object.isEmpty else {
+            throw SettingsImportError.notSettings
+        }
+        // Must look like Wamda settings, not any JSON object.
+        let knownKeys: Set<String> = [
+            "language", "theme", "accentHex", "navigationStyle",
+            "homeRows", "fontChoice", "textSizePercent",
+            "settingsSchemaVersion", "posterShape", "playerPreference"
+        ]
+        guard !knownKeys.isDisjoint(with: object.keys) else {
+            throw SettingsImportError.notSettings
+        }
+        var decoded = try JSONDecoder().decode(
+            CustomizationSettings.self, from: Data(trimmed.utf8))
+        if object["homeRows"] == nil {
+            decoded.homeRows = settings.homeRows
+        }
         settings = decoded
+        refreshCatalogRows()
     }
 
     /// Also write the export to Documents/wamda-settings.json so it can be
@@ -908,10 +1044,34 @@ final class AppStore: ObservableObject {
 
     private var lastTopShelfPublish: Date = .distantPast
 
+    /// Coalesced persistence (items 16/17): progress ticks mutate
+    /// profiles many times a minute; encoding the whole profile
+    /// graph + writing backups on every tick janked the main
+    /// thread. Writes coalesce over 0.4 s; `flushPersistence()`
+    /// forces an immediate write (app backgrounding, structural
+    /// changes). No-op until init armed persistence.
     private func persist() {
-        save(profiles, key: Keys.profiles)
+        guard isPersistenceArmed else { return }
+        persistTask?.cancel()
+        persistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled else { return }
+            self?.flushPersistence()
+        }
+    }
+
+    /// Write profiles/addons/active profile now, plus last-good
+    /// JSON backups in Documents. Safe to call any time.
+    func flushPersistence() {
+        guard isPersistenceArmed else { return }
+        persistTask?.cancel()
+        persistTask = nil
+        save(profiles, key: Keys.profiles,
+             backupName: Keys.profilesBackup)
         defaults.set(activeProfileID, forKey: Keys.activeProfileID)
-        save(addons, key: Keys.addons)
+        save(addons, key: Keys.addons, backupName: Keys.addonsBackup)
+        defaults.set(Self.persistenceSchemaVersion,
+                     forKey: Keys.schemaVersion)
         publishTopShelf()
     }
 
@@ -939,21 +1099,130 @@ final class AppStore: ObservableObject {
         TopShelfShared.publish(items: Array(items))
     }
 
-    private func save<T: Encodable>(_ value: T, key: String) {
-        if let data = try? JSONEncoder().encode(value) {
-            defaults.set(data, forKey: key)
+    private func save<T: Encodable>(_ value: T, key: String,
+                                    backupName: String) {
+        guard let data = try? JSONEncoder().encode(value) else {
+            return
         }
+        defaults.set(data, forKey: key)
+        // Last-good backup in Documents, written only when the
+        // blob actually changed.
+        let hash = data.hashValue
+        guard lastBackupHashes[backupName] != hash,
+              let url = Self.documentsURL(backupName) else { return }
+        lastBackupHashes[backupName] = hash
+        try? data.write(to: url, options: [.atomic])
     }
 
-    private static func load<T: Decodable>(_ type: T.Type, key: String) -> T? {
-        guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
-        return try? JSONDecoder().decode(type, from: data)
+    private static func documentsURL(_ name: String) -> URL? {
+        FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask
+        ).first?.appendingPathComponent(name)
+    }
+
+    /// Load a persisted blob: UserDefaults first (lossy for
+    /// arrays), then the Documents last-good backup. A blob that
+    /// exists but decodes neither way is quarantined to
+    /// Documents/wamda-quarantine-<key>.json so the raw bytes
+    /// survive for recovery instead of being overwritten by
+    /// defaults on the next persist (item 16).
+    private static func loadWithBackup<T: Decodable>(
+        _ type: T.Type, key: String, backupName: String) -> T? {
+        let stored = UserDefaults.standard.data(forKey: key)
+        if let stored, let decoded = decodeLossy(type, from: stored),
+           !isSuspiciouslyEmpty(decoded, storedData: stored) {
+            return decoded
+        }
+        if let url = documentsURL(backupName),
+           let backup = try? Data(contentsOf: url),
+           let decoded = decodeLossy(type, from: backup) {
+            // Restore the good copy into UserDefaults.
+            UserDefaults.standard.set(backup, forKey: key)
+            return decoded
+        }
+        if let stored, !stored.isEmpty,
+           let url = documentsURL(
+            "wamda-quarantine-\(key).json") {
+            try? stored.write(to: url, options: [.atomic])
+        }
+        return nil
+    }
+
+    /// An empty array decoded from a non-trivial blob means every
+    /// element failed lossy decoding — treat as corruption and
+    /// fall through to the backup, not as "user has nothing".
+    private static func isSuspiciouslyEmpty<T>(
+        _ decoded: T, storedData: Data) -> Bool {
+        guard storedData.count > 2 else { return false }
+        if let profiles = decoded as? [Profile] {
+            return profiles.isEmpty
+        }
+        if let addons = decoded as? [InstalledAddon] {
+            return addons.isEmpty
+        }
+        return false
+    }
+
+    /// Decode, dropping undecodable array elements instead of
+    /// failing the whole collection.
+    private static func decodeLossy<T: Decodable>(
+        _ type: T.Type, from data: Data) -> T? {
+        if let direct = try? JSONDecoder().decode(type, from: data) {
+            return direct
+        }
+        // [Profile] / [InstalledAddon] element-lossy fallback.
+        if type == [Profile].self,
+           let lossy = try? JSONDecoder().decode(
+            LossyArray<Profile>.self, from: data) {
+            return lossy.elements as? T
+        }
+        if type == [InstalledAddon].self,
+           let lossy = try? JSONDecoder().decode(
+            LossyArray<InstalledAddon>.self, from: data) {
+            return lossy.elements as? T
+        }
+        return nil
     }
 
     // MARK: Guest mode / server memory / smart skip learning
 
-    func enterGuestMode() { isGuestMode = true }
-    func exitGuestMode() { isGuestMode = false }
+    func enterGuestMode() {
+        isGuestMode = true
+        noteUserActivity()
+    }
+    /// Clean exit back to the profile (guest writes were blocked
+    /// throughout, so nothing needs rolling back).
+    func exitGuestMode() {
+        isGuestMode = false
+        noteUserActivity()
+    }
+    func toggleGuestMode() {
+        isGuestMode ? exitGuestMode() : enterGuestMode()
+    }
+
+    // MARK: Screensaver idle activity
+
+    /// Record user activity (focus move, tap, playback start).
+    /// Throttled to one publish per 5 s.
+    func noteUserActivity() {
+        let now = Date()
+        guard now.timeIntervalSince(lastActivityAt) > 5 else {
+            return
+        }
+        lastActivityAt = now
+    }
+    /// Alias with screensaver naming for RootView.
+    func resetIdleTimer() { noteUserActivity() }
+    var idleSeconds: TimeInterval {
+        Date().timeIntervalSince(lastActivityAt)
+    }
+    /// True when the screensaver should show: enabled, idle long
+    /// enough, and nothing playing.
+    var screensaverDue: Bool {
+        let minutes = settings.screensaverMinutes
+        return minutes > 0 && !isPlaybackActive
+            && idleSeconds >= Double(minutes) * 60
+    }
 
     func rememberServer(metaID: String, addonName: String,
                         info: StreamInfo, subtitleLanguage: String?) {

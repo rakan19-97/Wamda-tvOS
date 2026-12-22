@@ -11,7 +11,7 @@
 		<key>CFBundlePrimaryIcon</key>
 		<dict>
 			<key>CFBundleIconName</key>
-			<string>App Icon</string>
+			<string>AppIcon</string>
 		</dict>
 	</dict>
 	<key>CFBundleExecutable</key>
@@ -49,6 +49,7 @@
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>infuse</string>
+		<string>youtube</string>
 	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>

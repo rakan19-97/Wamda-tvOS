@@ -1,5 +1,53 @@
 import SwiftUI
 
+/// Tolerant field decoding (item 16): `decodeIfPresent` still THROWS
+/// when a key exists but its value no longer matches the type — e.g.
+/// an enum case renamed/removed between builds, or a field whose type
+/// changed. One such field used to fail the whole profile array,
+/// AppStore fell back to a fresh default profile, and the next
+/// persist() overwrote the user's real data permanently. Every
+/// persisted field now decodes through here: a bad field falls back
+/// to its default, everything else survives.
+extension KeyedDecodingContainer {
+    func tolerant<T: Decodable>(_ type: T.Type, forKey key: K,
+                                default fallback: T) -> T {
+        ((try? decodeIfPresent(type, forKey: key)) ?? nil) ?? fallback
+    }
+    func tolerantOptional<T: Decodable>(_ type: T.Type,
+                                        forKey key: K) -> T? {
+        ((try? decodeIfPresent(type, forKey: key)) ?? nil)
+    }
+    /// Lossy array: one undecodable element is dropped, the rest load.
+    func tolerantLossy<T: Decodable>(_ type: [T].Type, forKey key: K)
+        -> [T] {
+        (tolerantOptional(LossyArray<T>.self, forKey: key)?.elements) ?? []
+    }
+}
+
+/// Array wrapper that drops undecodable elements instead of failing.
+struct LossyArray<Element: Decodable>: Decodable {
+    var elements: [Element]
+    init(from decoder: Decoder) throws {
+        var container = try decoder.unkeyedContainer()
+        var result: [Element] = []
+        while !container.isAtEnd {
+            // Failable wrapper always advances the container, even
+            // when the element itself fails to decode.
+            if let element = try container
+                .decode(Failable<Element>.self).value {
+                result.append(element)
+            }
+        }
+        elements = result
+    }
+    private struct Failable<T: Decodable>: Decodable {
+        var value: T?
+        init(from decoder: Decoder) throws {
+            value = try? T(from: decoder)
+        }
+    }
+}
+
 // MARK: - Customization enums
 
 enum AppLanguage: String, Codable, CaseIterable, Identifiable {
@@ -493,12 +541,24 @@ struct MediaCollection: Codable, Identifiable, Hashable {
 // MARK: - The full customization settings model
 
 struct CustomizationSettings: Codable, Hashable {
+    /// Persisted schema version. Bump when a migration is added;
+    /// the decoder migrates older saves forward and never rejects
+    /// them (item 16).
+    var settingsSchemaVersion: Int = 2
+    /// One-time clean-poster migration: saves from before this flag
+    /// existed get poster badges + title-under-poster switched off
+    /// exactly once; after that the user's own toggles stick.
+    var cleanPosterMigrationApplied: Bool = true
+    /// One-time migration to the approved top-bar navigation
+    /// (2026-12-22): existing installs switch once; afterwards
+    /// the user's own choice in Appearance sticks.
+    var topBarMigrationApplied: Bool = true
     // Language & appearance
     var language: AppLanguage = .arabic
     var theme: AppTheme = .dark
     var accentHex: String = "#FFB43C"          // Wamda amber
     var backgroundHex: String? = nil           // nil = theme default
-    var navigationStyle: NavigationStyle = .sidebar
+    var navigationStyle: NavigationStyle = .topBar
     var posterShape: PosterShape = .portrait
     var posterSize: PosterSize = .standard
     var posterQuality: PosterQuality = .high
@@ -528,6 +588,21 @@ struct CustomizationSettings: Codable, Hashable {
 
     var textScale: CGFloat {
         CGFloat(min(max(textSizePercent, 30), 200)) / 100.0
+    }
+    /// The one helper views should use for text: the chosen named
+    /// font at `size` points scaled by the 30-200% text size.
+    /// `Text(...).font(settings.scaledFont(size: 30, weight: .bold))`
+    func scaledFont(size: CGFloat,
+                    weight: Font.Weight = .regular) -> Font {
+        fontChoice.font(size: size * textScale, weight: weight)
+    }
+    /// Scaled point size for layout that must grow with the text
+    /// (row heights, icon frames) without changing the font.
+    func scaledSize(_ size: CGFloat) -> CGFloat { size * textScale }
+    /// Subtitle font at a scaled size (subtitle font choice).
+    func scaledSubtitleFont(size: CGFloat,
+                            weight: Font.Weight = .semibold) -> Font {
+        subtitleFontChoice.font(size: size * textScale, weight: weight)
     }
     /// Nearest legacy step for a percent value.
     static func nearestTextSize(percent: Int) -> TextSizeChoice {
@@ -701,112 +776,143 @@ struct CustomizationSettings: Codable, Hashable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = CustomizationSettings()
-        language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? d.language
-        theme = try c.decodeIfPresent(AppTheme.self, forKey: .theme) ?? d.theme
-        accentHex = try c.decodeIfPresent(String.self, forKey: .accentHex) ?? d.accentHex
-        backgroundHex = try c.decodeIfPresent(String.self, forKey: .backgroundHex) ?? d.backgroundHex
-        navigationStyle = try c.decodeIfPresent(NavigationStyle.self, forKey: .navigationStyle) ?? d.navigationStyle
-        posterShape = try c.decodeIfPresent(PosterShape.self, forKey: .posterShape) ?? d.posterShape
-        posterSize = try c.decodeIfPresent(PosterSize.self, forKey: .posterSize) ?? d.posterSize
-        posterQuality = try c.decodeIfPresent(PosterQuality.self, forKey: .posterQuality) ?? d.posterQuality
-        detailArtworkMaxQuality = try c.decodeIfPresent(Bool.self, forKey: .detailArtworkMaxQuality) ?? d.detailArtworkMaxQuality
-        fontChoice = try c.decodeIfPresent(FontChoice.self, forKey: .fontChoice) ?? d.fontChoice
-        textSize = try c.decodeIfPresent(TextSizeChoice.self, forKey: .textSize) ?? d.textSize
+        language = c.tolerant(AppLanguage.self, forKey: .language, default: d.language)
+        theme = c.tolerant(AppTheme.self, forKey: .theme, default: d.theme)
+        accentHex = c.tolerant(String.self, forKey: .accentHex, default: d.accentHex)
+        backgroundHex = c.tolerant(String.self, forKey: .backgroundHex, default: d.backgroundHex)
+        navigationStyle = c.tolerant(NavigationStyle.self, forKey: .navigationStyle, default: d.navigationStyle)
+        posterShape = c.tolerant(PosterShape.self, forKey: .posterShape, default: d.posterShape)
+        posterSize = c.tolerant(PosterSize.self, forKey: .posterSize, default: d.posterSize)
+        posterQuality = c.tolerant(PosterQuality.self, forKey: .posterQuality, default: d.posterQuality)
+        detailArtworkMaxQuality = c.tolerant(Bool.self, forKey: .detailArtworkMaxQuality, default: d.detailArtworkMaxQuality)
+        fontChoice = c.tolerant(FontChoice.self, forKey: .fontChoice, default: d.fontChoice)
+        textSize = c.tolerant(TextSizeChoice.self, forKey: .textSize, default: d.textSize)
         // Percent migrates from the legacy 3-step size when absent.
         textSizePercent = min(max(
-            try c.decodeIfPresent(Int.self, forKey: .textSizePercent)
-                ?? Int((textSize.scale * 100).rounded()), 30), 200)
-        oledExtraBlack = try c.decodeIfPresent(Bool.self, forKey: .oledExtraBlack) ?? d.oledExtraBlack
-        oledBlackIntensity = try c.decodeIfPresent(Double.self, forKey: .oledBlackIntensity) ?? d.oledBlackIntensity
-        showPosterTitle = try c.decodeIfPresent(Bool.self, forKey: .showPosterTitle) ?? d.showPosterTitle
-        subtitleFontChoice = try c.decodeIfPresent(FontChoice.self, forKey: .subtitleFontChoice) ?? d.subtitleFontChoice
-        debridProvider = try c.decodeIfPresent(DebridProvider.self, forKey: .debridProvider) ?? d.debridProvider
-        debridAutoResolve = try c.decodeIfPresent(Bool.self, forKey: .debridAutoResolve) ?? d.debridAutoResolve
-        showRatingBadge = try c.decodeIfPresent(Bool.self, forKey: .showRatingBadge) ?? d.showRatingBadge
-        showYearBadge = try c.decodeIfPresent(Bool.self, forKey: .showYearBadge) ?? d.showYearBadge
-        showQualityBadge = try c.decodeIfPresent(Bool.self, forKey: .showQualityBadge) ?? d.showQualityBadge
-        showDurationBadge = try c.decodeIfPresent(Bool.self, forKey: .showDurationBadge) ?? d.showDurationBadge
-        showHeroBanner = try c.decodeIfPresent(Bool.self, forKey: .showHeroBanner) ?? d.showHeroBanner
-        homeRows = try c.decodeIfPresent([HomeRowConfig].self, forKey: .homeRows) ?? d.homeRows
-        detailLayout = try c.decodeIfPresent(DetailLayout.self, forKey: .detailLayout) ?? d.detailLayout
-        hideSpoilers = try c.decodeIfPresent(Bool.self, forKey: .hideSpoilers) ?? d.hideSpoilers
-        subtitleSize = try c.decodeIfPresent(TextSizeChoice.self, forKey: .subtitleSize) ?? d.subtitleSize
-        subtitleColorHex = try c.decodeIfPresent(String.self, forKey: .subtitleColorHex) ?? d.subtitleColorHex
-        subtitleBackground = try c.decodeIfPresent(Bool.self, forKey: .subtitleBackground) ?? d.subtitleBackground
-        subtitlePosition = try c.decodeIfPresent(SubtitlePosition.self, forKey: .subtitlePosition) ?? d.subtitlePosition
-        playerPreference = try c.decodeIfPresent(PlayerPreference.self, forKey: .playerPreference) ?? d.playerPreference
-        showSkipIntro = try c.decodeIfPresent(Bool.self, forKey: .showSkipIntro) ?? d.showSkipIntro
-        showNextEpisode = try c.decodeIfPresent(Bool.self, forKey: .showNextEpisode) ?? d.showNextEpisode
-        preferredQuality = try c.decodeIfPresent(QualityPreference.self, forKey: .preferredQuality) ?? d.preferredQuality
-        preferredAudioLanguage = try c.decodeIfPresent(String.self, forKey: .preferredAudioLanguage) ?? d.preferredAudioLanguage
-        preferredSubtitleLanguage = try c.decodeIfPresent(String.self, forKey: .preferredSubtitleLanguage) ?? d.preferredSubtitleLanguage
-        bufferSize = try c.decodeIfPresent(BufferSizeChoice.self, forKey: .bufferSize) ?? d.bufferSize
-        audioOutput = try c.decodeIfPresent(AudioOutputPreference.self, forKey: .audioOutput) ?? d.audioOutput
-        preferredAudioCodec = try c.decodeIfPresent(AudioCodecPreference.self, forKey: .preferredAudioCodec) ?? d.preferredAudioCodec
-        subtitleFormat = try c.decodeIfPresent(SubtitleFormatPreference.self, forKey: .subtitleFormat) ?? d.subtitleFormat
-        matchContentEnabled = try c.decodeIfPresent(Bool.self, forKey: .matchContentEnabled) ?? d.matchContentEnabled
-        panelPresentsDolbyVision = try c.decodeIfPresent(Bool.self, forKey: .panelPresentsDolbyVision) ?? d.panelPresentsDolbyVision
-        dialogueBoost = try c.decodeIfPresent(Bool.self, forKey: .dialogueBoost) ?? d.dialogueBoost
-        loudnessNormalization = try c.decodeIfPresent(Bool.self, forKey: .loudnessNormalization) ?? d.loudnessNormalization
-        activeProvider = try c.decodeIfPresent(AccountProvider.self, forKey: .activeProvider) ?? d.activeProvider
-        traktSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .traktSyncEnabled) ?? d.traktSyncEnabled
-        traktScrobbleEnabled = try c.decodeIfPresent(Bool.self, forKey: .traktScrobbleEnabled) ?? d.traktScrobbleEnabled
-        traktPullEnabled = try c.decodeIfPresent(Bool.self, forKey: .traktPullEnabled) ?? d.traktPullEnabled
-        traktPushWatchedEnabled = try c.decodeIfPresent(Bool.self, forKey: .traktPushWatchedEnabled) ?? d.traktPushWatchedEnabled
-        tmdbSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .tmdbSyncEnabled) ?? d.tmdbSyncEnabled
-        traktWatchlistEnabled = try c.decodeIfPresent(Bool.self, forKey: .traktWatchlistEnabled) ?? d.traktWatchlistEnabled
-        streamSortOrder = try c.decodeIfPresent(StreamSortOrder.self, forKey: .streamSortOrder) ?? d.streamSortOrder
-        preferRemuxStreams = try c.decodeIfPresent(Bool.self, forKey: .preferRemuxStreams) ?? d.preferRemuxStreams
-        preferDolbyVision = try c.decodeIfPresent(Bool.self, forKey: .preferDolbyVision) ?? d.preferDolbyVision
-        maxStreamSizeGB = try c.decodeIfPresent(Double.self, forKey: .maxStreamSizeGB) ?? d.maxStreamSizeGB
-        subtitleOffsetMs = try c.decodeIfPresent(Int.self, forKey: .subtitleOffsetMs) ?? d.subtitleOffsetMs
-        audioOffsetMs = try c.decodeIfPresent(Int.self, forKey: .audioOffsetMs) ?? d.audioOffsetMs
-        showPlaybackStats = try c.decodeIfPresent(Bool.self, forKey: .showPlaybackStats) ?? d.showPlaybackStats
-        defaultPlaybackSpeed = try c.decodeIfPresent(Double.self, forKey: .defaultPlaybackSpeed) ?? d.defaultPlaybackSpeed
-        episodeNotificationsEnabled = try c.decodeIfPresent(Bool.self, forKey: .episodeNotificationsEnabled) ?? d.episodeNotificationsEnabled
-        kidsMaxCertification = try c.decodeIfPresent(KidsMaxCertification.self, forKey: .kidsMaxCertification) ?? d.kidsMaxCertification
-        showIMDbRating = try c.decodeIfPresent(Bool.self, forKey: .showIMDbRating) ?? d.showIMDbRating
-        showTraktRating = try c.decodeIfPresent(Bool.self, forKey: .showTraktRating) ?? d.showTraktRating
-        showTMDBRating = try c.decodeIfPresent(Bool.self, forKey: .showTMDBRating) ?? d.showTMDBRating
-        showRottenTomatoesRating = try c.decodeIfPresent(Bool.self, forKey: .showRottenTomatoesRating) ?? d.showRottenTomatoesRating
-        showMetacriticRating = try c.decodeIfPresent(Bool.self, forKey: .showMetacriticRating) ?? d.showMetacriticRating
-        trailerAutoplayOnFocus = try c.decodeIfPresent(Bool.self, forKey: .trailerAutoplayOnFocus) ?? d.trailerAutoplayOnFocus
-        showClock = try c.decodeIfPresent(Bool.self, forKey: .showClock) ?? d.showClock
-        clockPosition = try c.decodeIfPresent(ClockPosition.self, forKey: .clockPosition) ?? d.clockPosition
-        posterFocusPreviewEnabled = try c.decodeIfPresent(Bool.self, forKey: .posterFocusPreviewEnabled) ?? d.posterFocusPreviewEnabled
+            c.tolerant(Int.self, forKey: .textSizePercent,
+                       default: Int((textSize.scale * 100).rounded())),
+            30), 200)
+        oledExtraBlack = c.tolerant(Bool.self, forKey: .oledExtraBlack, default: d.oledExtraBlack)
+        oledBlackIntensity = c.tolerant(Double.self, forKey: .oledBlackIntensity, default: d.oledBlackIntensity)
+        showPosterTitle = c.tolerant(Bool.self, forKey: .showPosterTitle, default: d.showPosterTitle)
+        subtitleFontChoice = c.tolerant(FontChoice.self, forKey: .subtitleFontChoice, default: d.subtitleFontChoice)
+        debridProvider = c.tolerant(DebridProvider.self, forKey: .debridProvider, default: d.debridProvider)
+        debridAutoResolve = c.tolerant(Bool.self, forKey: .debridAutoResolve, default: d.debridAutoResolve)
+        showRatingBadge = c.tolerant(Bool.self, forKey: .showRatingBadge, default: d.showRatingBadge)
+        showYearBadge = c.tolerant(Bool.self, forKey: .showYearBadge, default: d.showYearBadge)
+        showQualityBadge = c.tolerant(Bool.self, forKey: .showQualityBadge, default: d.showQualityBadge)
+        showDurationBadge = c.tolerant(Bool.self, forKey: .showDurationBadge, default: d.showDurationBadge)
+        showHeroBanner = c.tolerant(Bool.self, forKey: .showHeroBanner, default: d.showHeroBanner)
+        homeRows = c.contains(.homeRows)
+            ? c.tolerantLossy([HomeRowConfig].self, forKey: .homeRows)
+            : d.homeRows
+        detailLayout = c.tolerant(DetailLayout.self, forKey: .detailLayout, default: d.detailLayout)
+        hideSpoilers = c.tolerant(Bool.self, forKey: .hideSpoilers, default: d.hideSpoilers)
+        subtitleSize = c.tolerant(TextSizeChoice.self, forKey: .subtitleSize, default: d.subtitleSize)
+        subtitleColorHex = c.tolerant(String.self, forKey: .subtitleColorHex, default: d.subtitleColorHex)
+        subtitleBackground = c.tolerant(Bool.self, forKey: .subtitleBackground, default: d.subtitleBackground)
+        subtitlePosition = c.tolerant(SubtitlePosition.self, forKey: .subtitlePosition, default: d.subtitlePosition)
+        playerPreference = c.tolerant(PlayerPreference.self, forKey: .playerPreference, default: d.playerPreference)
+        showSkipIntro = c.tolerant(Bool.self, forKey: .showSkipIntro, default: d.showSkipIntro)
+        showNextEpisode = c.tolerant(Bool.self, forKey: .showNextEpisode, default: d.showNextEpisode)
+        preferredQuality = c.tolerant(QualityPreference.self, forKey: .preferredQuality, default: d.preferredQuality)
+        preferredAudioLanguage = c.tolerant(String.self, forKey: .preferredAudioLanguage, default: d.preferredAudioLanguage)
+        preferredSubtitleLanguage = c.tolerant(String.self, forKey: .preferredSubtitleLanguage, default: d.preferredSubtitleLanguage)
+        bufferSize = c.tolerant(BufferSizeChoice.self, forKey: .bufferSize, default: d.bufferSize)
+        audioOutput = c.tolerant(AudioOutputPreference.self, forKey: .audioOutput, default: d.audioOutput)
+        preferredAudioCodec = c.tolerant(AudioCodecPreference.self, forKey: .preferredAudioCodec, default: d.preferredAudioCodec)
+        subtitleFormat = c.tolerant(SubtitleFormatPreference.self, forKey: .subtitleFormat, default: d.subtitleFormat)
+        matchContentEnabled = c.tolerant(Bool.self, forKey: .matchContentEnabled, default: d.matchContentEnabled)
+        panelPresentsDolbyVision = c.tolerant(Bool.self, forKey: .panelPresentsDolbyVision, default: d.panelPresentsDolbyVision)
+        dialogueBoost = c.tolerant(Bool.self, forKey: .dialogueBoost, default: d.dialogueBoost)
+        loudnessNormalization = c.tolerant(Bool.self, forKey: .loudnessNormalization, default: d.loudnessNormalization)
+        activeProvider = c.tolerant(AccountProvider.self, forKey: .activeProvider, default: d.activeProvider)
+        traktSyncEnabled = c.tolerant(Bool.self, forKey: .traktSyncEnabled, default: d.traktSyncEnabled)
+        traktScrobbleEnabled = c.tolerant(Bool.self, forKey: .traktScrobbleEnabled, default: d.traktScrobbleEnabled)
+        traktPullEnabled = c.tolerant(Bool.self, forKey: .traktPullEnabled, default: d.traktPullEnabled)
+        traktPushWatchedEnabled = c.tolerant(Bool.self, forKey: .traktPushWatchedEnabled, default: d.traktPushWatchedEnabled)
+        tmdbSyncEnabled = c.tolerant(Bool.self, forKey: .tmdbSyncEnabled, default: d.tmdbSyncEnabled)
+        traktWatchlistEnabled = c.tolerant(Bool.self, forKey: .traktWatchlistEnabled, default: d.traktWatchlistEnabled)
+        streamSortOrder = c.tolerant(StreamSortOrder.self, forKey: .streamSortOrder, default: d.streamSortOrder)
+        preferRemuxStreams = c.tolerant(Bool.self, forKey: .preferRemuxStreams, default: d.preferRemuxStreams)
+        preferDolbyVision = c.tolerant(Bool.self, forKey: .preferDolbyVision, default: d.preferDolbyVision)
+        maxStreamSizeGB = c.tolerant(Double.self, forKey: .maxStreamSizeGB, default: d.maxStreamSizeGB)
+        subtitleOffsetMs = c.tolerant(Int.self, forKey: .subtitleOffsetMs, default: d.subtitleOffsetMs)
+        audioOffsetMs = c.tolerant(Int.self, forKey: .audioOffsetMs, default: d.audioOffsetMs)
+        showPlaybackStats = c.tolerant(Bool.self, forKey: .showPlaybackStats, default: d.showPlaybackStats)
+        defaultPlaybackSpeed = c.tolerant(Double.self, forKey: .defaultPlaybackSpeed, default: d.defaultPlaybackSpeed)
+        episodeNotificationsEnabled = c.tolerant(Bool.self, forKey: .episodeNotificationsEnabled, default: d.episodeNotificationsEnabled)
+        kidsMaxCertification = c.tolerant(KidsMaxCertification.self, forKey: .kidsMaxCertification, default: d.kidsMaxCertification)
+        showIMDbRating = c.tolerant(Bool.self, forKey: .showIMDbRating, default: d.showIMDbRating)
+        showTraktRating = c.tolerant(Bool.self, forKey: .showTraktRating, default: d.showTraktRating)
+        showTMDBRating = c.tolerant(Bool.self, forKey: .showTMDBRating, default: d.showTMDBRating)
+        showRottenTomatoesRating = c.tolerant(Bool.self, forKey: .showRottenTomatoesRating, default: d.showRottenTomatoesRating)
+        showMetacriticRating = c.tolerant(Bool.self, forKey: .showMetacriticRating, default: d.showMetacriticRating)
+        trailerAutoplayOnFocus = c.tolerant(Bool.self, forKey: .trailerAutoplayOnFocus, default: d.trailerAutoplayOnFocus)
+        showClock = c.tolerant(Bool.self, forKey: .showClock, default: d.showClock)
+        clockPosition = c.tolerant(ClockPosition.self, forKey: .clockPosition, default: d.clockPosition)
+        posterFocusPreviewEnabled = c.tolerant(Bool.self, forKey: .posterFocusPreviewEnabled, default: d.posterFocusPreviewEnabled)
         // Trailer preview delay migration: older saves only had the
         // two legacy bools — either switched off means .off,
         // otherwise the new default (3 s).
-        trailerPreviewDelay = try c.decodeIfPresent(
-            TrailerPreviewDelay.self, forKey: .trailerPreviewDelay)
-            ?? ((trailerAutoplayOnFocus && posterFocusPreviewEnabled)
+        trailerPreviewDelay = c.tolerant(
+            TrailerPreviewDelay.self, forKey: .trailerPreviewDelay,
+            default: (trailerAutoplayOnFocus && posterFocusPreviewEnabled)
                 ? d.trailerPreviewDelay : .off)
-        showSmartTopRatedRow = try c.decodeIfPresent(Bool.self, forKey: .showSmartTopRatedRow) ?? d.showSmartTopRatedRow
-        showSmartUnwatchedRow = try c.decodeIfPresent(Bool.self, forKey: .showSmartUnwatchedRow) ?? d.showSmartUnwatchedRow
-        showSmartNewThisWeekRow = try c.decodeIfPresent(Bool.self, forKey: .showSmartNewThisWeekRow) ?? d.showSmartNewThisWeekRow
-        screensaverMinutes = try c.decodeIfPresent(Int.self, forKey: .screensaverMinutes) ?? d.screensaverMinutes
-        autoThemeEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoThemeEnabled) ?? d.autoThemeEnabled
-        dayTheme = try c.decodeIfPresent(AppTheme.self, forKey: .dayTheme) ?? d.dayTheme
-        eveningTheme = try c.decodeIfPresent(AppTheme.self, forKey: .eveningTheme) ?? d.eveningTheme
-        dayThemeStartHour = try c.decodeIfPresent(Int.self, forKey: .dayThemeStartHour) ?? d.dayThemeStartHour
-        eveningThemeStartHour = try c.decodeIfPresent(Int.self, forKey: .eveningThemeStartHour) ?? d.eveningThemeStartHour
-        cinemaModeEnabled = try c.decodeIfPresent(Bool.self, forKey: .cinemaModeEnabled) ?? d.cinemaModeEnabled
-        smartSkipEnabled = try c.decodeIfPresent(Bool.self, forKey: .smartSkipEnabled) ?? d.smartSkipEnabled
-        smartSkipAutoApply = try c.decodeIfPresent(Bool.self, forKey: .smartSkipAutoApply) ?? d.smartSkipAutoApply
+        showSmartTopRatedRow = c.tolerant(Bool.self, forKey: .showSmartTopRatedRow, default: d.showSmartTopRatedRow)
+        showSmartUnwatchedRow = c.tolerant(Bool.self, forKey: .showSmartUnwatchedRow, default: d.showSmartUnwatchedRow)
+        showSmartNewThisWeekRow = c.tolerant(Bool.self, forKey: .showSmartNewThisWeekRow, default: d.showSmartNewThisWeekRow)
+        screensaverMinutes = c.tolerant(Int.self, forKey: .screensaverMinutes, default: d.screensaverMinutes)
+        autoThemeEnabled = c.tolerant(Bool.self, forKey: .autoThemeEnabled, default: d.autoThemeEnabled)
+        dayTheme = c.tolerant(AppTheme.self, forKey: .dayTheme, default: d.dayTheme)
+        eveningTheme = c.tolerant(AppTheme.self, forKey: .eveningTheme, default: d.eveningTheme)
+        dayThemeStartHour = c.tolerant(Int.self, forKey: .dayThemeStartHour, default: d.dayThemeStartHour)
+        eveningThemeStartHour = c.tolerant(Int.self, forKey: .eveningThemeStartHour, default: d.eveningThemeStartHour)
+        cinemaModeEnabled = c.tolerant(Bool.self, forKey: .cinemaModeEnabled, default: d.cinemaModeEnabled)
+        smartSkipEnabled = c.tolerant(Bool.self, forKey: .smartSkipEnabled, default: d.smartSkipEnabled)
+        smartSkipAutoApply = c.tolerant(Bool.self, forKey: .smartSkipAutoApply, default: d.smartSkipAutoApply)
         // Per-segment skip migration: older saves only had
         // showSkipIntro + smartSkipAutoApply.
-        skipIntroEnabled = try c.decodeIfPresent(Bool.self, forKey: .skipIntroEnabled) ?? showSkipIntro
-        skipRecapEnabled = try c.decodeIfPresent(Bool.self, forKey: .skipRecapEnabled) ?? d.skipRecapEnabled
-        skipOutroEnabled = try c.decodeIfPresent(Bool.self, forKey: .skipOutroEnabled) ?? d.skipOutroEnabled
+        skipIntroEnabled = c.tolerant(Bool.self, forKey: .skipIntroEnabled, default: showSkipIntro)
+        skipRecapEnabled = c.tolerant(Bool.self, forKey: .skipRecapEnabled, default: d.skipRecapEnabled)
+        skipOutroEnabled = c.tolerant(Bool.self, forKey: .skipOutroEnabled, default: d.skipOutroEnabled)
         let legacyMode: SkipSegmentMode = smartSkipAutoApply ? .automatic : .manual
-        skipIntroMode = try c.decodeIfPresent(SkipSegmentMode.self, forKey: .skipIntroMode) ?? legacyMode
-        skipRecapMode = try c.decodeIfPresent(SkipSegmentMode.self, forKey: .skipRecapMode) ?? legacyMode
-        skipOutroMode = try c.decodeIfPresent(SkipSegmentMode.self, forKey: .skipOutroMode) ?? legacyMode
-        autoMinQualityRank = try c.decodeIfPresent(Int.self, forKey: .autoMinQualityRank) ?? d.autoMinQualityRank
-        autoMaxQualityRank = try c.decodeIfPresent(Int.self, forKey: .autoMaxQualityRank) ?? d.autoMaxQualityRank
-        autoOnly4KRemux = try c.decodeIfPresent(Bool.self, forKey: .autoOnly4KRemux) ?? d.autoOnly4KRemux
-        autoExcludeLowQuality = try c.decodeIfPresent(Bool.self, forKey: .autoExcludeLowQuality) ?? d.autoExcludeLowQuality
-        autoPreferredHDR = try c.decodeIfPresent(AutoHDRPreference.self, forKey: .autoPreferredHDR) ?? d.autoPreferredHDR
+        skipIntroMode = c.tolerant(SkipSegmentMode.self, forKey: .skipIntroMode, default: legacyMode)
+        skipRecapMode = c.tolerant(SkipSegmentMode.self, forKey: .skipRecapMode, default: legacyMode)
+        skipOutroMode = c.tolerant(SkipSegmentMode.self, forKey: .skipOutroMode, default: legacyMode)
+        autoMinQualityRank = c.tolerant(Int.self, forKey: .autoMinQualityRank, default: d.autoMinQualityRank)
+        autoMaxQualityRank = c.tolerant(Int.self, forKey: .autoMaxQualityRank, default: d.autoMaxQualityRank)
+        autoOnly4KRemux = c.tolerant(Bool.self, forKey: .autoOnly4KRemux, default: d.autoOnly4KRemux)
+        autoExcludeLowQuality = c.tolerant(Bool.self, forKey: .autoExcludeLowQuality, default: d.autoExcludeLowQuality)
+        autoPreferredHDR = c.tolerant(AutoHDRPreference.self, forKey: .autoPreferredHDR, default: d.autoPreferredHDR)
+        // Schema migration (item 16): older saves have no version
+        // key. They load through the tolerant fields above and are
+        // stamped current; they are never rejected or reset.
+        settingsSchemaVersion = 2
+        // Clean-poster one-time migration: a save without the flag
+        // predates clean posters, so badges/title-under-poster go
+        // off once. Newer saves carry the flag and keep whatever
+        // the user chose afterwards.
+        let cleanApplied = c.tolerant(
+            Bool.self, forKey: .cleanPosterMigrationApplied,
+            default: false)
+        if !cleanApplied {
+            showPosterTitle = false
+            showRatingBadge = false
+            showYearBadge = false
+            showQualityBadge = false
+            showDurationBadge = false
+        }
+        cleanPosterMigrationApplied = true
+        // Top-bar one-time migration (approved 2026-12-22): saves
+        // without the flag switch to the top bar once.
+        let topBarApplied = c.tolerant(
+            Bool.self, forKey: .topBarMigrationApplied,
+            default: false)
+        if !topBarApplied {
+            navigationStyle = .topBar
+        }
+        topBarMigrationApplied = true
     }
 }
 
@@ -1021,14 +1127,14 @@ struct SkipMarks: Codable, Hashable {
     /// counts existed still load.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        recapEndSeconds = try c.decodeIfPresent(Double.self, forKey: .recapEndSeconds)
-        introEndSeconds = try c.decodeIfPresent(Double.self, forKey: .introEndSeconds)
-        outroStartBeforeEndSeconds = try c.decodeIfPresent(
+        recapEndSeconds = c.tolerantOptional(Double.self, forKey: .recapEndSeconds)
+        introEndSeconds = c.tolerantOptional(Double.self, forKey: .introEndSeconds)
+        outroStartBeforeEndSeconds = c.tolerantOptional(
             Double.self, forKey: .outroStartBeforeEndSeconds)
-        samples = try c.decodeIfPresent(Int.self, forKey: .samples) ?? 0
-        recapSamples = try c.decodeIfPresent(Int.self, forKey: .recapSamples) ?? 0
-        introSamples = try c.decodeIfPresent(Int.self, forKey: .introSamples) ?? samples
-        outroSamples = try c.decodeIfPresent(Int.self, forKey: .outroSamples) ?? 0
+        samples = c.tolerant(Int.self, forKey: .samples, default: 0)
+        recapSamples = c.tolerant(Int.self, forKey: .recapSamples, default: 0)
+        introSamples = c.tolerant(Int.self, forKey: .introSamples, default: samples)
+        outroSamples = c.tolerant(Int.self, forKey: .outroSamples, default: 0)
     }
 }
 
@@ -1100,11 +1206,11 @@ struct Profile: Codable, Identifiable, Hashable {
     /// back to the first avatar and AppStore re-assigns duplicates.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "ملف"
-        avatarSymbol = try c.decodeIfPresent(String.self, forKey: .avatarSymbol)
-            ?? "person.crop.circle.fill"
-        if let stored = try c.decodeIfPresent(String.self, forKey: .avatarID),
+        id = c.tolerant(String.self, forKey: .id, default: UUID().uuidString)
+        name = c.tolerant(String.self, forKey: .name, default: "ملف")
+        avatarSymbol = c.tolerant(String.self, forKey: .avatarSymbol,
+                                  default: "person.crop.circle.fill")
+        if let stored = c.tolerantOptional(String.self, forKey: .avatarID),
            ProfileAvatars.all.contains(where: { $0.id == stored })
             || ProfileAvatars.legacyIDsInOrder.contains(stored) {
             avatarID = ProfileAvatars.migratedAvatar(id: stored).id
@@ -1114,22 +1220,22 @@ struct Profile: Codable, Identifiable, Hashable {
         } else {
             avatarID = ProfileAvatars.all[0].id
         }
-        settings = try c.decodeIfPresent(CustomizationSettings.self, forKey: .settings)
-            ?? CustomizationSettings()
-        library = try c.decodeIfPresent([MediaCollection.Item].self, forKey: .library) ?? []
-        collections = try c.decodeIfPresent([MediaCollection].self, forKey: .collections) ?? []
-        watchedVideoIDs = try c.decodeIfPresent([String].self, forKey: .watchedVideoIDs) ?? []
-        progress = try c.decodeIfPresent([String: Double].self, forKey: .progress) ?? [:]
-        progressUpdatedAt = try c.decodeIfPresent([String: Double].self, forKey: .progressUpdatedAt) ?? [:]
-        continueItems = try c.decodeIfPresent([ContinueItem].self, forKey: .continueItems) ?? []
-        watchlist = try c.decodeIfPresent([MediaCollection.Item].self, forKey: .watchlist) ?? []
-        watchlistSyncedIDs = try c.decodeIfPresent([String].self, forKey: .watchlistSyncedIDs) ?? []
-        watchHistory = try c.decodeIfPresent([WatchEvent].self, forKey: .watchHistory) ?? []
-        subtitleOffsetsMs = try c.decodeIfPresent([String: Int].self, forKey: .subtitleOffsetsMs) ?? [:]
-        audioOffsetsMs = try c.decodeIfPresent([String: Int].self, forKey: .audioOffsetsMs) ?? [:]
-        isKidsProfile = try c.decodeIfPresent(Bool.self, forKey: .isKidsProfile) ?? false
-        personalRatings = try c.decodeIfPresent([String: Int].self, forKey: .personalRatings) ?? [:]
-        if let saved = try c.decodeIfPresent(
+        settings = c.tolerant(CustomizationSettings.self, forKey: .settings,
+                              default: CustomizationSettings())
+        library = c.tolerantLossy([MediaCollection.Item].self, forKey: .library)
+        collections = c.tolerantLossy([MediaCollection].self, forKey: .collections)
+        watchedVideoIDs = c.tolerant([String].self, forKey: .watchedVideoIDs, default: [])
+        progress = c.tolerant([String: Double].self, forKey: .progress, default: [:])
+        progressUpdatedAt = c.tolerant([String: Double].self, forKey: .progressUpdatedAt, default: [:])
+        continueItems = c.tolerantLossy([ContinueItem].self, forKey: .continueItems)
+        watchlist = c.tolerantLossy([MediaCollection.Item].self, forKey: .watchlist)
+        watchlistSyncedIDs = c.tolerant([String].self, forKey: .watchlistSyncedIDs, default: [])
+        watchHistory = c.tolerantLossy([WatchEvent].self, forKey: .watchHistory)
+        subtitleOffsetsMs = c.tolerant([String: Int].self, forKey: .subtitleOffsetsMs, default: [:])
+        audioOffsetsMs = c.tolerant([String: Int].self, forKey: .audioOffsetsMs, default: [:])
+        isKidsProfile = c.tolerant(Bool.self, forKey: .isKidsProfile, default: false)
+        personalRatings = c.tolerant([String: Int].self, forKey: .personalRatings, default: [:])
+        if let saved = c.tolerantOptional(
             [String: PersonalVerdict].self, forKey: .verdicts) {
             verdicts = saved
         } else {
@@ -1138,8 +1244,8 @@ struct Profile: Codable, Identifiable, Hashable {
                 PersonalVerdict(stars: $0)
             }
         }
-        serverMemory = try c.decodeIfPresent([String: ServerMemory].self, forKey: .serverMemory) ?? [:]
-        skipMarks = try c.decodeIfPresent([String: SkipMarks].self, forKey: .skipMarks) ?? [:]
+        serverMemory = c.tolerant([String: ServerMemory].self, forKey: .serverMemory, default: [:])
+        skipMarks = c.tolerant([String: SkipMarks].self, forKey: .skipMarks, default: [:])
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1168,6 +1274,208 @@ struct Profile: Codable, Identifiable, Hashable {
     }
 }
 
+// MARK: - Tolerant Codable for nested persisted structs (item 16)
+//
+// Synthesized Decodable ignores property defaults: a non-optional
+// field added in a newer build (isHidden, updatedAt, …) makes every
+// older save throw, which used to cascade into a full data reset.
+// These explicit implementations default every missing/bad field.
+// They live in extensions so memberwise initializers stay available.
+
+extension HomeRowConfig {
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, title, isHidden, addonManifestURL
+        case catalogType, catalogID, collectionID
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.tolerant(String.self, forKey: .id, default: "")
+        // Unknown kind (newer build): throw so the lossy array drops
+        // just this row instead of inventing a wrong row type.
+        guard let decodedKind = c.tolerantOptional(
+            Kind.self, forKey: .kind) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .kind, in: c,
+                debugDescription: "Unknown home row kind")
+        }
+        kind = decodedKind
+        title = c.tolerant(String.self, forKey: .title, default: "")
+        isHidden = c.tolerant(Bool.self, forKey: .isHidden,
+                              default: false)
+        addonManifestURL = c.tolerantOptional(
+            String.self, forKey: .addonManifestURL)
+        catalogType = c.tolerantOptional(String.self,
+                                         forKey: .catalogType)
+        catalogID = c.tolerantOptional(String.self, forKey: .catalogID)
+        collectionID = c.tolerantOptional(String.self,
+                                          forKey: .collectionID)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(title, forKey: .title)
+        try c.encode(isHidden, forKey: .isHidden)
+        try c.encodeIfPresent(addonManifestURL,
+                              forKey: .addonManifestURL)
+        try c.encodeIfPresent(catalogType, forKey: .catalogType)
+        try c.encodeIfPresent(catalogID, forKey: .catalogID)
+        try c.encodeIfPresent(collectionID, forKey: .collectionID)
+    }
+}
+
+extension MediaCollection {
+    private enum CodingKeys: String, CodingKey { case id, name, items }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.tolerant(String.self, forKey: .id,
+                        default: UUID().uuidString)
+        name = c.tolerant(String.self, forKey: .name, default: "")
+        items = c.tolerantLossy([Item].self, forKey: .items)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(items, forKey: .items)
+    }
+}
+
+extension MediaCollection.Item {
+    private enum CodingKeys: String, CodingKey {
+        case metaID, type, name, poster, addedAt, year, rating
+        case background, overview, genres, runtimeMinutes
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        metaID = c.tolerant(String.self, forKey: .metaID, default: "")
+        type = c.tolerant(String.self, forKey: .type, default: "movie")
+        name = c.tolerant(String.self, forKey: .name, default: "")
+        poster = c.tolerantOptional(String.self, forKey: .poster)
+        addedAt = c.tolerantOptional(Double.self, forKey: .addedAt)
+        year = c.tolerantOptional(Int.self, forKey: .year)
+        rating = c.tolerantOptional(Double.self, forKey: .rating)
+        background = c.tolerantOptional(String.self,
+                                        forKey: .background)
+        overview = c.tolerantOptional(String.self, forKey: .overview)
+        genres = c.tolerantOptional([String].self, forKey: .genres)
+        runtimeMinutes = c.tolerantOptional(Int.self,
+                                            forKey: .runtimeMinutes)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(metaID, forKey: .metaID)
+        try c.encode(type, forKey: .type)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(poster, forKey: .poster)
+        try c.encodeIfPresent(addedAt, forKey: .addedAt)
+        try c.encodeIfPresent(year, forKey: .year)
+        try c.encodeIfPresent(rating, forKey: .rating)
+        try c.encodeIfPresent(background, forKey: .background)
+        try c.encodeIfPresent(overview, forKey: .overview)
+        try c.encodeIfPresent(genres, forKey: .genres)
+        try c.encodeIfPresent(runtimeMinutes, forKey: .runtimeMinutes)
+    }
+}
+
+extension ContinueItem {
+    private enum CodingKeys: String, CodingKey {
+        case videoID, metaID, type, name, poster, progress, updatedAt
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        videoID = c.tolerant(String.self, forKey: .videoID, default: "")
+        metaID = c.tolerant(String.self, forKey: .metaID,
+                            default: videoID)
+        type = c.tolerant(String.self, forKey: .type, default: "movie")
+        name = c.tolerant(String.self, forKey: .name, default: "")
+        poster = c.tolerantOptional(String.self, forKey: .poster)
+        progress = c.tolerant(Double.self, forKey: .progress,
+                              default: 0)
+        updatedAt = c.tolerant(Double.self, forKey: .updatedAt,
+                               default: 0)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(videoID, forKey: .videoID)
+        try c.encode(metaID, forKey: .metaID)
+        try c.encode(type, forKey: .type)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(poster, forKey: .poster)
+        try c.encode(progress, forKey: .progress)
+        try c.encode(updatedAt, forKey: .updatedAt)
+    }
+}
+
+extension WatchEvent {
+    private enum CodingKeys: String, CodingKey {
+        case id, videoID, metaID, type, name, genres, seconds
+        case completed, date
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.tolerant(String.self, forKey: .id,
+                        default: UUID().uuidString)
+        videoID = c.tolerant(String.self, forKey: .videoID, default: "")
+        metaID = c.tolerant(String.self, forKey: .metaID,
+                            default: videoID)
+        type = c.tolerant(String.self, forKey: .type, default: "movie")
+        name = c.tolerant(String.self, forKey: .name, default: "")
+        genres = c.tolerant([String].self, forKey: .genres, default: [])
+        seconds = c.tolerant(Double.self, forKey: .seconds, default: 0)
+        completed = c.tolerant(Bool.self, forKey: .completed,
+                               default: false)
+        date = c.tolerant(Double.self, forKey: .date, default: 0)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(videoID, forKey: .videoID)
+        try c.encode(metaID, forKey: .metaID)
+        try c.encode(type, forKey: .type)
+        try c.encode(name, forKey: .name)
+        try c.encode(genres, forKey: .genres)
+        try c.encode(seconds, forKey: .seconds)
+        try c.encode(completed, forKey: .completed)
+        try c.encode(date, forKey: .date)
+    }
+}
+
+extension ServerMemory {
+    private enum CodingKeys: String, CodingKey {
+        case signature, addonName, audioLabel, subtitleLanguage
+        case subtitleURL, subtitleLabel, updatedAt
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        signature = c.tolerant(String.self, forKey: .signature,
+                               default: "")
+        addonName = c.tolerant(String.self, forKey: .addonName,
+                               default: "")
+        audioLabel = c.tolerantOptional(String.self,
+                                        forKey: .audioLabel)
+        subtitleLanguage = c.tolerantOptional(
+            String.self, forKey: .subtitleLanguage)
+        subtitleURL = c.tolerantOptional(String.self,
+                                         forKey: .subtitleURL)
+        subtitleLabel = c.tolerantOptional(String.self,
+                                           forKey: .subtitleLabel)
+        updatedAt = c.tolerant(Double.self, forKey: .updatedAt,
+                               default: 0)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(signature, forKey: .signature)
+        try c.encode(addonName, forKey: .addonName)
+        try c.encodeIfPresent(audioLabel, forKey: .audioLabel)
+        try c.encodeIfPresent(subtitleLanguage,
+                              forKey: .subtitleLanguage)
+        try c.encodeIfPresent(subtitleURL, forKey: .subtitleURL)
+        try c.encodeIfPresent(subtitleLabel, forKey: .subtitleLabel)
+        try c.encode(updatedAt, forKey: .updatedAt)
+    }
+}
+
 // MARK: - Theme palette
 
 struct ThemePalette {
@@ -1190,9 +1498,14 @@ struct ThemePalette {
     var focusRingColor: Color
     var focusGlowColor: Color
     var focusTextColor: Color
-    /// Fill behind a focused row: surface + slight accent wash,
-    /// never a solid accent block (that flipped text colour).
+    /// Fill behind a focused row: a NEUTRAL light wash. The accent
+    /// is cursor-only (ring + glow); it never tints fills or text,
+    /// so changing the accent cannot hurt text contrast.
     var focusFillColor: Color
+    /// Cursor colour aliases — the ONLY places the accent belongs.
+    /// Views must not use `accent` for text or fills.
+    var cursorColor: Color { focusRingColor }
+    var cursorGlowColor: Color { focusGlowColor }
 
     init(settings: CustomizationSettings) {
         let theme = settings.effectiveTheme()
@@ -1234,10 +1547,9 @@ struct ThemePalette {
             surface = Color(red: 0.24, green: 0.15, blue: 0.10)
             secondaryText = Color.white.opacity(0.80)
         }
-        // Glass/cinematic surfaces carry a hint of the accent via
-        // focusFillColor and gradients; the base surface stays a
-        // readable neutral so text contrast never depends on accent.
-        focusFillColor = accent.opacity(0.18)
+        // Accent is cursor-only: ring + glow. The focus fill is a
+        // neutral wash so text contrast never depends on accent.
+        focusFillColor = Color.white.opacity(0.14)
         if let hex = settings.backgroundHex, let custom = Color(hex: hex) {
             background = custom
             backgroundGradient = [custom, custom]

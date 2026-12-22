@@ -19,7 +19,8 @@ import Foundation
 //   POST /torrents/createtorrent    (multipart magnet, seed,
 //                                    allow_zip, add_only_if_cached)
 //   GET  /torrents/mylist?id=
-//   GET  /torrents/requestdl?token=&torrent_id=&file_id= -> data URL
+//   GET  /torrents/requestdl?torrent_id=&file_id= -> data URL
+//        (key in Authorization header only, never the query)
 //   Envelope: {success, error, detail, data}
 //
 // Wired in DetailView.debridResolved: playing an infoHash stream
@@ -37,6 +38,10 @@ enum DebridError: LocalizedError, Sendable {
     case server(String)
     case network(String)
     case noProvider
+    /// Torrent is not cached at the provider; adding it starts a
+    /// download there and can take a long time. The UI should warn
+    /// and ask, then retry `resolve(..., allowUncachedAdd: true)`.
+    case uncachedNeedsConfirmation(DebridProvider)
 
     var errorDescription: String? {
         switch self {
@@ -54,6 +59,8 @@ enum DebridError: LocalizedError, Sendable {
             return "تعذر الاتصال بخدمة Debrid. تأكد من الإنترنت وحاول مرة ثانية. (\(message))"
         case .noProvider:
             return "ما اخترت خدمة Debrid بعد. اختر Real-Debrid أو TorBox من الإعدادات ← الحسابات."
+        case .uncachedNeedsConfirmation(let provider):
+            return "هذا الرابط غير مخزّن عند \(provider.label) بعد. إضافته بتبدأ تحميل التورنت عندهم وقد ياخذ وقت طويل قبل ما يشتغل. جرّب رابطًا مخزّنًا (⚡) أو أكّد الإضافة."
         }
     }
 }
@@ -114,18 +121,34 @@ enum DebridService {
     /// Resolve an infoHash stream to a direct playable URL.
     /// Polls briefly for cached/downloaded state; throws a clear
     /// Arabic error when the torrent is not cached yet.
+    /// True when `error` is the uncached-add confirmation state:
+    /// show a warning, and on user confirm retry with
+    /// `allowUncachedAdd: true`.
+    static func isUncachedConfirmation(_ error: Error) -> Bool {
+        if case DebridError.uncachedNeedsConfirmation = error {
+            return true
+        }
+        return false
+    }
+
     static func resolve(provider: DebridProvider,
                         infoHash: String,
-                        fileIdx: Int?) async throws -> URL {
+                        fileIdx: Int?,
+                        allowUncachedAdd: Bool = false)
+        async throws -> URL {
         let hash = infoHash.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !hash.isEmpty else {
             throw DebridError.server("رابط بدون infoHash")
         }
         switch provider {
         case .realDebrid:
-            return try await RealDebrid.resolve(infoHash: hash, fileIdx: fileIdx)
+            return try await RealDebrid.resolve(
+                infoHash: hash, fileIdx: fileIdx,
+                allowUncachedAdd: allowUncachedAdd)
         case .torBox:
-            return try await TorBox.resolve(infoHash: hash, fileIdx: fileIdx)
+            return try await TorBox.resolve(
+                infoHash: hash, fileIdx: fileIdx,
+                allowUncachedAdd: allowUncachedAdd)
         case .none:
             throw DebridError.noProvider
         }
@@ -135,9 +158,12 @@ enum DebridService {
     /// is the caller's decision; this only checks the provider).
     static func resolve(settings: CustomizationSettings,
                         infoHash: String,
-                        fileIdx: Int?) async throws -> URL {
+                        fileIdx: Int?,
+                        allowUncachedAdd: Bool = false)
+        async throws -> URL {
         try await resolve(provider: settings.debridProvider,
-                          infoHash: infoHash, fileIdx: fileIdx)
+                          infoHash: infoHash, fileIdx: fileIdx,
+                          allowUncachedAdd: allowUncachedAdd)
     }
 
     static func magnet(infoHash: String) -> String {
@@ -247,8 +273,12 @@ private enum RealDebrid {
         return "متصل: \(username) — حساب مجاني (روابط التورنت تحتاج Premium عادة)"
     }
 
-    static func resolve(infoHash: String, fileIdx: Int?) async throws -> URL {
+    static func resolve(infoHash: String, fileIdx: Int?,
+                        allowUncachedAdd: Bool) async throws -> URL {
         let key = try DebridService.apiKey(for: .realDebrid)
+        if !allowUncachedAdd {
+            try await requireCached(infoHash: infoHash, key: key)
+        }
         let added = try await DebridService.request(
             "\(base)/torrents/addMagnet", method: "POST", bearer: key,
             form: ["magnet": DebridService.magnet(infoHash: infoHash)],
@@ -315,6 +345,41 @@ private enum RealDebrid {
     }
 }
 
+extension RealDebrid {
+    /// Best-effort cache check via instantAvailability. A
+    /// positively-empty answer means not cached -> confirmation
+    /// state BEFORE addMagnet starts anything. Endpoint errors /
+    /// unexpected payloads are treated as "unknown" and playback
+    /// proceeds (the endpoint has been unreliable historically;
+    /// blocking on it would break cached playback).
+    static func requireCached(infoHash: String, key: String)
+        async throws {
+        let json: [String: Any]
+        do {
+            json = try await DebridService.request(
+                "\(base)/torrents/instantAvailability/\(infoHash)",
+                bearer: key, provider: .realDebrid)
+        } catch DebridError.invalidKey {
+            throw DebridError.invalidKey(.realDebrid)
+        } catch {
+            return
+        }
+        if json.isEmpty {
+            throw DebridError.uncachedNeedsConfirmation(.realDebrid)
+        }
+        // Shape: { "<hash>": { "rd": [ {...} ] } } when cached.
+        if let entry = json[infoHash.lowercased()] as? [String: Any]
+            ?? json[infoHash] as? [String: Any] {
+            let rd = entry["rd"] as? [Any] ?? []
+            if rd.isEmpty {
+                throw DebridError.uncachedNeedsConfirmation(
+                    .realDebrid)
+            }
+        }
+        // Any other non-empty shape: unknown, proceed.
+    }
+}
+
 // MARK: - TorBox
 
 private enum TorBox {
@@ -344,18 +409,38 @@ private enum TorBox {
             : "متصل: \(email) — خطة مجانية"
     }
 
-    static func resolve(infoHash: String, fileIdx: Int?) async throws -> URL {
+    static func resolve(infoHash: String, fileIdx: Int?,
+                        allowUncachedAdd: Bool) async throws -> URL {
         let key = try DebridService.apiKey(for: .torBox)
-        let created = try await DebridService.request(
-            "\(base)/torrents/createtorrent", method: "POST", bearer: key,
-            multipart: [
-                "magnet": DebridService.magnet(infoHash: infoHash),
-                "seed": "1",
-                "allow_zip": "false",
-                "add_only_if_cached": "false"
-            ],
-            provider: .torBox)
-        let createdData = try unwrap(created) as? [String: Any]
+        let created: [String: Any]
+        do {
+            created = try await DebridService.request(
+                "\(base)/torrents/createtorrent", method: "POST",
+                bearer: key,
+                multipart: [
+                    "magnet": DebridService.magnet(
+                        infoHash: infoHash),
+                    "seed": "1",
+                    "allow_zip": "false",
+                    // Cached-only unless the user confirmed adding
+                    // an uncached torrent (warning state).
+                    "add_only_if_cached":
+                        allowUncachedAdd ? "false" : "true"
+                ],
+                provider: .torBox)
+        } catch DebridError.server(let detail)
+            where !allowUncachedAdd
+                && detail.lowercased().contains("cach") {
+            throw DebridError.uncachedNeedsConfirmation(.torBox)
+        }
+        let createdData: [String: Any]?
+        do {
+            createdData = try unwrap(created) as? [String: Any]
+        } catch DebridError.server(let detail)
+            where !allowUncachedAdd
+                && detail.lowercased().contains("cach") {
+            throw DebridError.uncachedNeedsConfirmation(.torBox)
+        }
         guard let torrentID = DebridService.intValue(
             createdData?["torrent_id"] ?? createdData?["id"]) else {
             throw DebridError.server("تعذر إضافة التورنت إلى TorBox")
@@ -404,10 +489,11 @@ private enum TorBox {
         guard let fileID = DebridService.intValue(chosen["id"]) else {
             throw DebridError.server("ملف بدون معرّف")
         }
-        let token = DebridService.escape(key)
+        // Key travels in the Authorization header only — never in
+        // the URL query, where it would land in logs/history.
         let dl = try await DebridService.request(
-            "\(base)/torrents/requestdl?token=\(token)"
-                + "&torrent_id=\(torrentID)&file_id=\(fileID)",
+            "\(base)/torrents/requestdl"
+                + "?torrent_id=\(torrentID)&file_id=\(fileID)",
             bearer: key, provider: .torBox)
         guard let link = try unwrap(dl) as? String,
               let url = URL(string: link) else {

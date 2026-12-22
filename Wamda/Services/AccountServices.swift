@@ -5,10 +5,20 @@ import Security
 
 /// Minimal Keychain wrapper for secrets (account tokens, Trakt/TMDB tokens).
 /// Secrets are never stored in code, UserDefaults, or exported settings.
+///
+/// Signing note (item 16): no explicit access group is set, so items
+/// live in the default group `<TeamID>.<bundleID>`. If Signulous
+/// re-signs with a different team or bundle ID, previously saved
+/// keys become inaccessible and accounts look disconnected — that
+/// is an identity change, not data the app can recover. Keeping
+/// the same bundle ID + certificate across updates avoids it.
 enum KeychainStore {
     private static let service = "com.rakan.wamda"
 
-    static func save(_ value: String, for key: String) {
+    /// Returns false when the Keychain rejected the write (e.g.
+    /// stripped entitlements) instead of failing silently.
+    @discardableResult
+    static func save(_ value: String, for key: String) -> Bool {
         let data = Data(value.utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -19,7 +29,7 @@ enum KeychainStore {
         var add = query
         add[kSecValueData as String] = data
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        SecItemAdd(add as CFDictionary, nil)
+        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
     }
 
     static func load(_ key: String) -> String? {

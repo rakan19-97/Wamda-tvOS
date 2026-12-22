@@ -15,6 +15,8 @@ import SwiftUI
 /// previously loaded items instead of blanking the row.
 struct HomeView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.wamdaLeadingChromeInset)
+    private var leadingChromeInset
     @State private var rowItems: [String: [MetaPreview]] = [:]
     @State private var isLoadingCatalogs = false
     @State private var catalogsLoadedOnce = false
@@ -30,11 +32,20 @@ struct HomeView: View {
     @State private var showTonight = false
     // Hero rotation
     @State private var heroIndex = 0
-    /// Focus anywhere in the hero actions pauses rotation so the
-    /// title never changes under the user's cursor, and resting
-    /// there starts the muted trailer preview (same delay as
-    /// poster focus).
-    @FocusState private var heroActionsFocused: Bool
+    /// Bumped on manual left/right banner moves so the rotation
+    /// timer restarts from zero afterwards.
+    @State private var heroManualToken = 0
+    /// Catalog rows rebuilt directly from enabled add-ons when
+    /// the configured/synthesized rows yield nothing (item 18:
+    /// Home showed «ما وصل محتوى» despite installed add-ons).
+    @State private var fallbackCatalogRows: [HomeRowConfig] = []
+    @State private var reloadToken = 0
+    @State private var lastCatalogAttempt = Date.distantPast
+    /// Focus on the hero banner pauses rotation so the title
+    /// never changes under the user's cursor (left/right moves
+    /// it manually instead), and resting there starts the muted
+    /// trailer preview (same delay as poster focus).
+    @FocusState private var heroFocused: Bool
     /// Tonight button focus (pauses rotation, no preview).
     @FocusState private var tonightFocused: Bool
 
@@ -62,6 +73,13 @@ struct HomeView: View {
                 rows.insert(contentsOf: synthesized, at: 0)
             }
         }
+        // Fallback catalog rows (rebuilt from add-ons when the
+        // configured rows produced nothing) join after the
+        // configured/synthesized ones, de-duplicated by id.
+        let knownIDs = Set(rows.map(\.id))
+        rows.append(contentsOf: fallbackCatalogRows.filter {
+            !knownIDs.contains($0.id)
+        })
         let filtered = rows.filter { row in
             switch row.kind {
             case .smartTopRated:
@@ -81,14 +99,21 @@ struct HomeView: View {
         }
     }
 
-    /// 5–10 hero candidates from the loaded catalog rows (backdrop
-    /// preferred), falling back to recommendations / any row item.
+    /// 5-10 hero candidates, round-robin across the loaded
+    /// catalog rows (backdrop preferred) so rotation is not just
+    /// the first row's first ten titles.
     private var heroCandidates: [MetaPreview] {
         var seen = Set<String>()
         var withBackdrop: [MetaPreview] = []
         var rest: [MetaPreview] = []
-        for row in visibleRows where row.kind == .catalog {
-            for item in rowItems[row.id] ?? [] {
+        let catalogRows = visibleRows.filter { $0.kind == .catalog }
+        let maxDepth = catalogRows
+            .map { rowItems[$0.id]?.count ?? 0 }.max() ?? 0
+        for depth in 0..<maxDepth {
+            for row in catalogRows {
+                guard let items = rowItems[row.id],
+                      depth < items.count else { continue }
+                let item = items[depth]
                 guard seen.insert(item.id).inserted else { continue }
                 if item.background != nil {
                     withBackdrop.append(item)
@@ -96,6 +121,7 @@ struct HomeView: View {
                     rest.append(item)
                 }
             }
+            if withBackdrop.count >= 10 { break }
         }
         for item in recommendations
         where seen.insert(item.id).inserted {
@@ -118,7 +144,7 @@ struct HomeView: View {
     }
 
     private var rotationPaused: Bool {
-        focusedItem != nil || heroActionsFocused || tonightFocused
+        focusedItem != nil || heroFocused || tonightFocused
             || previewTrailer != nil || heroCandidates.count < 2
             || !store.settings.showHeroBanner
     }
@@ -133,10 +159,27 @@ struct HomeView: View {
             + "|\(profile.collections.count)"
     }
 
+    /// Reload catalogs when add-ons are added/removed/ENABLED
+    /// or DISABLED (the old signature only watched manifest
+    /// URLs, so toggling an add-on never regenerated Home
+    /// rows), when the row configuration changes, on profile
+    /// switch, and on explicit retry.
+    private var catalogLoadSignature: String {
+        store.addons.map {
+            "\($0.manifestURL):\($0.isEnabled ? 1 : 0)"
+        }.joined(separator: ",")
+            + "|\(store.activeProfileID)|\(reloadToken)|"
+            + store.settings.homeRows.map {
+                "\($0.id):\($0.isHidden ? 1 : 0)"
+            }.joined(separator: ",")
+    }
+
     var body: some View {
         Group {
             if store.enabledAddons.isEmpty {
                 onboardingCard
+                    .padding(.leading, leadingChromeInset)
+                    .padding(.top, 60)
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 44) {
@@ -147,9 +190,13 @@ struct HomeView: View {
                         tonightButton
                         if let loadError {
                             Text(loadError)
+                                .font(WamdaTypography.font(
+                                    store.settings, size: 25))
                                 .foregroundColor(.red)
                                 .lineLimit(3)
-                                .padding(.horizontal, 60)
+                                .padding(.leading,
+                                         60 + leadingChromeInset)
+                                .padding(.trailing, 60)
                         }
                         ForEach(visibleRows) { row in
                             let items = store.kidsFiltered(
@@ -180,32 +227,116 @@ struct HomeView: View {
                         } else if catalogsLoadedOnce
                             && rowItems.values.allSatisfy({ $0.isEmpty })
                             && recommendations.isEmpty {
-                            Text(store.tr(
-                                "ما وصل محتوى من إضافاتك بعد. تأكد أن الإضافة مفعّلة، أو جرّب تحديثها من قسم الإضافات.",
-                                "No content arrived from your add-ons yet. Check the add-on is enabled, or refresh it in the Add-ons section."))
-                                .font(.system(size: 28))
-                                .foregroundColor(
-                                    store.palette.secondaryText)
-                                .padding(.horizontal, 60)
+                            // Add-ons exist but no catalog content
+                            // arrived (item 18): say so AND offer
+                            // a focusable retry that rebuilds the
+                            // rows from the enabled add-ons, plus
+                            // a jump to add-on management.
+                            VStack(alignment: .leading, spacing: 28) {
+                                Text(store.tr(
+                                    "ما وصل محتوى من إضافاتك بعد. تأكد أن الإضافة مفعّلة، أو جرّب تحديثها من قسم الإضافات.",
+                                    "No content arrived from your add-ons yet. Check the add-on is enabled, or refresh it in the Add-ons section."))
+                                    .font(WamdaTypography.font(
+                                        store.settings, size: 28))
+                                    .foregroundColor(
+                                        store.palette.secondaryText)
+                                    .lineLimit(4)
+                                    .fixedSize(horizontal: false,
+                                               vertical: true)
+                                HStack(spacing: 24) {
+                                    Button {
+                                        reloadToken += 1
+                                    } label: {
+                                        Label(store.tr(
+                                            "إعادة المحاولة", "Retry"),
+                                            systemImage:
+                                                "arrow.clockwise")
+                                            .font(WamdaTypography.font(
+                                                store.settings,
+                                                size: 28,
+                                                weight: .bold))
+                                            .foregroundColor(
+                                                store.palette
+                                                    .primaryText)
+                                            .lineLimit(1)
+                                            .padding(.horizontal, 34)
+                                            .padding(.vertical, 16)
+                                            .background(
+                                                store.palette.surface)
+                                            .cornerRadius(16)
+                                    }
+                                    .buttonStyle(WamdaFocusButtonStyle(
+                                        cornerRadius: 16, scale: 1.06))
+                                    Button {
+                                        store.requestedSettingsSection
+                                            = "addons"
+                                        store.requestedAppSection
+                                            = "settings"
+                                    } label: {
+                                        Label(store.tr(
+                                            "قسم الإضافات", "Add-ons"),
+                                            systemImage:
+                                                "puzzlepiece.extension.fill")
+                                            .font(WamdaTypography.font(
+                                                store.settings,
+                                                size: 28,
+                                                weight: .bold))
+                                            .foregroundColor(
+                                                store.palette
+                                                    .primaryText)
+                                            .lineLimit(1)
+                                            .padding(.horizontal, 34)
+                                            .padding(.vertical, 16)
+                                            .background(
+                                                store.palette.surface)
+                                            .cornerRadius(16)
+                                    }
+                                    .buttonStyle(WamdaFocusButtonStyle(
+                                        cornerRadius: 16, scale: 1.06))
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                            .padding(.leading, 60 + leadingChromeInset)
+                            .padding(.trailing, 60)
+                            .focusSection()
                         }
                     }
+                    // No hero (still loading / banner off): keep
+                    // the Tonight pill clear of the top chrome.
+                    .padding(.top, store.settings.showHeroBanner
+                             && displayedHero != nil ? 0 : 170)
                     .padding(.bottom, 60)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                // Banner artwork runs edge-to-edge under the
+                // chrome; rows/text carry their own insets.
+                .ignoresSafeArea()
                 .focusSection()
             }
         }
-        .task(id: store.addons.map(\.manifestURL).joined(separator: ",")
-              + "|\(store.activeProfileID)") {
+        .task(id: catalogLoadSignature) {
             loadLocalRows()
             await loadCatalogRows()
+        }
+        .onAppear {
+            // Returning to Home with add-ons installed but no
+            // catalog content (item 18): regenerate the rows
+            // instead of sitting on the empty message forever.
+            // Throttled so detail-page returns don't refetch.
+            if catalogsLoadedOnce, !store.enabledAddons.isEmpty,
+               rowItems.values.allSatisfy({ $0.isEmpty }),
+               Date().timeIntervalSince(lastCatalogAttempt) > 30 {
+                reloadToken += 1
+            }
         }
         .task(id: localRowsSignature) {
             loadLocalRows()
         }
-        .task(id: rotationPaused) {
+        .task(id: "\(rotationPaused)|\(heroManualToken)") {
             // Rotate the hero every ~6 seconds; the task restarts
-            // (paused) whenever focus enters the hero/posters.
+            // (paused) whenever focus enters the hero/posters,
+            // and the timer resets after a manual left/right
+            // banner move.
             guard !rotationPaused else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 6_000_000_000)
@@ -219,8 +350,8 @@ struct HomeView: View {
             TonightView().environmentObject(store)
         }
         .onDisappear { stopPreview() }
-        .onChange(of: heroActionsFocused) { _, focused in
-            // Resting on the hero actions previews the displayed
+        .onChange(of: heroFocused) { _, focused in
+            // Resting on the hero banner previews the displayed
             // hero's trailer; leaving stops it. (Poster focus is
             // handled by handlePosterFocus and wins while active.)
             if focused {
@@ -240,155 +371,254 @@ struct HomeView: View {
         }
     }
 
+    /// «وش أشوف الليلة؟» — centered glass pill with a clearly
+    /// visible focus ring + scale (item 8).
     private var tonightButton: some View {
-        HStack(spacing: 24) {
+        HStack(spacing: 0) {
+            Spacer(minLength: 0)
             Button {
                 showTonight = true
             } label: {
                 Label(store.tr("وش أشوف الليلة؟", "What Tonight?"),
                       systemImage: "moon.stars.fill")
-                    .font(.system(size: 30, weight: .bold))
+                    .font(WamdaTypography.font(
+                        store.settings, size: 30, weight: .bold))
+                    .foregroundColor(store.palette.primaryText)
                     .lineLimit(1)
-                    .padding(.horizontal, 30)
-                    .padding(.vertical, 16)
-                    .background(store.palette.surface)
-                    .cornerRadius(16)
+                    .padding(.horizontal, 38)
+                    .padding(.vertical, 18)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(.ultraThinMaterial.opacity(0.72)))
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .stroke(Color.white.opacity(0.28),
+                                    lineWidth: 1.5))
             }
-            .buttonStyle(WamdaFocusButtonStyle(cornerRadius: 16,
-                                               scale: 1.03))
-            .foregroundColor(store.palette.accent)
+            .buttonStyle(WamdaFocusButtonStyle(
+                cornerRadius: 40, scale: 1.07))
             .focused($tonightFocused)
-            Spacer()
+            Spacer(minLength: 0)
         }
+        .padding(.leading, leadingChromeInset)
         .padding(.horizontal, 60)
     }
 
-    /// Full-screen hero: backdrop is edge-to-edge and full height
-    /// (1080pt first screen; rows live below on scroll),
-    /// title/meta/actions overlaid on a bottom gradient. The
-    /// backdrop and text crossfade when rotation or poster focus
-    /// changes the title; the actions are the focus targets (no
-    /// whole-hero zoom).
+    /// Full-screen hero: backdrop edge-to-edge under the chrome
+    /// (full 1080pt first screen; rows below on scroll), title /
+    /// meta / synopsis overlaid on a bottom gradient. The whole
+    /// banner is ONE focusable link: Select opens the title,
+    /// left/right switches banner title manually (rotation
+    /// pauses while focused and its timer resets on a manual
+    /// move), up hands focus to the chrome, down to «وش أشوف
+    /// الليلة». Long-press toggles قائمتي.
     private func heroBanner(_ meta: MetaPreview) -> some View {
-        ZStack(alignment: .bottomLeading) {
-            PosterImage(urlString: meta.background ?? meta.poster,
-                        title: meta.name, kind: .backdrop,
-                        fallbackURLString: meta.poster,
-                        qualityOverride: .uhd4k,
-                        maxPixelSize: 2560)
-                .frame(maxWidth: .infinity)
-                .frame(height: 1080)
-                .id(meta.id)
-                .transition(.opacity)
-            if previewItem?.id == meta.id,
-               let trailer = previewTrailer,
-               let url = trailer.url.flatMap(URL.init(string:)) {
-                TrailerPreviewView(url: url,
-                                   headers: trailer.requestHeaders)
+        NavigationLink(value: meta) {
+            ZStack(alignment: .bottomLeading) {
+                PosterImage(urlString: meta.background ?? meta.poster,
+                            title: meta.name, kind: .backdrop,
+                            fallbackURLString: meta.poster,
+                            qualityOverride: .uhd4k,
+                            maxPixelSize: 2560)
                     .frame(maxWidth: .infinity)
                     .frame(height: 1080)
+                    .id(meta.id)
                     .transition(.opacity)
-            }
-            LinearGradient(
-                colors: [.clear,
-                         store.palette.background.opacity(0.55),
-                         store.palette.background],
-                startPoint: .center, endPoint: .bottom)
-                .frame(height: 1080)
-                .allowsHitTesting(false)
-            VStack(alignment: .leading, spacing: 16) {
-                Text(meta.name)
-                    .font(.system(size: 76, weight: .bold,
-                                  design: store.settings.fontChoice.design))
-                    .foregroundColor(.white)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: 1300, alignment: .leading)
-                HStack(spacing: 14) {
-                    Text(meta.type == "series"
-                         ? store.tr("مسلسل", "Series")
-                         : store.tr("فيلم", "Movie"))
-                    if let year = meta.displayYear {
-                        Text("• " + year)
-                    }
-                    if let runtime = meta.runtime {
-                        Text("• " + runtime)
-                    }
-                    if let genres = meta.genres, !genres.isEmpty {
-                        Text("• " + genres.prefix(3)
-                            .joined(separator: "، "))
-                            .lineLimit(1)
-                    }
+                if previewItem?.id == meta.id,
+                   let trailer = previewTrailer,
+                   let url = trailer.url.flatMap(URL.init(string:)) {
+                    TrailerPreviewView(url: url,
+                                       headers: trailer.requestHeaders)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 1080)
+                        .transition(.opacity)
                 }
-                .font(.system(size: 28, weight: .semibold))
-                .foregroundColor(.white.opacity(0.92))
-                .lineLimit(1)
-                if let rating = meta.imdbRating {
-                    RatingsChipsRow(ratings: [TitleRating(
-                        source: .imdb,
-                        display: String(format: "%.1f/10",
-                                        rating.value))])
-                }
-                if let description = meta.description,
-                   !description.isEmpty {
-                    Text(description)
-                        .font(.system(size: 28))
-                        .lineLimit(3)
-                        .foregroundColor(Color.white.opacity(0.85))
-                        .frame(maxWidth: 1150, alignment: .leading)
-                }
-                HStack(spacing: 24) {
-                    NavigationLink(value: meta) {
+                LinearGradient(
+                    colors: [.clear,
+                             store.palette.background.opacity(0.55),
+                             store.palette.background],
+                    startPoint: .center, endPoint: .bottom)
+                    .frame(height: 1080)
+                    .allowsHitTesting(false)
+                VStack(alignment: .leading, spacing: 16) {
+                    Text(meta.name)
+                        .font(WamdaTypography.displayFont(
+                            store.settings, size: 76, weight: .bold))
+                        .foregroundColor(.white)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.7)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: 1300, alignment: .leading)
+                    HStack(spacing: 14) {
+                        Text(meta.type == "series"
+                             ? store.tr("مسلسل", "Series")
+                             : store.tr("فيلم", "Movie"))
+                        if let year = meta.displayYear {
+                            Text("• " + year)
+                        }
+                        if let runtime = meta.runtime {
+                            Text("• " + runtime)
+                        }
+                        if let genres = meta.genres, !genres.isEmpty {
+                            Text("• " + genres.prefix(3)
+                                .joined(separator: "، "))
+                                .lineLimit(1)
+                        }
+                    }
+                    .font(WamdaTypography.font(
+                        store.settings, size: 28, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.92))
+                    .lineLimit(1)
+                    if let rating = meta.imdbRating {
+                        RatingsChipsRow(ratings: [TitleRating(
+                            source: .imdb,
+                            display: String(format: "%.1f/10",
+                                            rating.value))])
+                    }
+                    if let description = meta.description,
+                       !description.isEmpty {
+                        Text(description)
+                            .font(WamdaTypography.font(
+                                store.settings, size: 28))
+                            .lineLimit(3)
+                            .foregroundColor(
+                                Color.white.opacity(0.88))
+                            .frame(maxWidth: 1150,
+                                   alignment: .leading)
+                    }
+                    HStack(spacing: 24) {
                         Label(store.tr("التفاصيل والتشغيل",
                                        "Details & Play"),
                               systemImage: "play.fill")
-                            .font(.system(size: 31, weight: .bold))
-                            .lineLimit(1)
-                            .foregroundColor(.black)
-                            .padding(.horizontal, 38)
-                            .padding(.vertical, 18)
-                            .background(store.palette.accent)
-                            .cornerRadius(16)
-                    }
-                    .buttonStyle(WamdaFocusButtonStyle(
-                        cornerRadius: 16, scale: 1.03))
-                    .focused($heroActionsFocused)
-                    Button {
-                        store.toggleMyList(MediaCollection.Item(
-                            metaID: meta.id, type: meta.type,
-                            name: meta.name, poster: meta.poster,
-                            year: meta.year?.value,
-                            rating: meta.imdbRating?.value))
-                        loadLocalRows()
-                    } label: {
-                        Label(store.isInMyList(metaID: meta.id)
-                              ? store.tr("في قائمتي", "In My List")
-                              : store.tr("أضف لقائمتي", "Add to My List"),
-                              systemImage: store.isInMyList(metaID: meta.id)
-                              ? "bookmark.fill" : "bookmark")
-                            .font(.system(size: 31, weight: .bold))
-                            .lineLimit(1)
+                            .font(WamdaTypography.font(
+                                store.settings, size: 31,
+                                weight: .bold))
                             .foregroundColor(.white)
+                            .lineLimit(1)
                             .padding(.horizontal, 38)
                             .padding(.vertical, 18)
-                            .background(.ultraThinMaterial)
-                            .cornerRadius(16)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(.ultraThinMaterial
+                                        .opacity(0.8)))
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .stroke(Color.white.opacity(0.35),
+                                            lineWidth: 1.5))
+                        if store.isInMyList(metaID: meta.id) {
+                            Label(store.tr("في قائمتي", "In My List"),
+                                  systemImage: "bookmark.fill")
+                                .font(WamdaTypography.font(
+                                    store.settings, size: 28,
+                                    weight: .semibold))
+                                .foregroundColor(
+                                    Color.white.opacity(0.9))
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                        // Manual-control hint + position dots.
+                        if heroCandidates.count > 1 {
+                            HStack(spacing: 10) {
+                                Image(systemName:
+                                    "chevron.left.chevron.right")
+                                    .font(.system(size: 22,
+                                                  weight: .semibold))
+                                ForEach(heroCandidates.indices,
+                                        id: \.self) { index in
+                                    Circle()
+                                        .fill(index == currentHeroIndex
+                                              ? Color.white
+                                              : Color.white
+                                                .opacity(0.35))
+                                        .frame(width: 10, height: 10)
+                                }
+                            }
+                            .foregroundColor(
+                                Color.white.opacity(0.85))
+                            .padding(.trailing, 8)
+                        }
                     }
-                    .buttonStyle(WamdaFocusButtonStyle(
-                        cornerRadius: 16, scale: 1.03))
-                    .focused($heroActionsFocused)
-                    Spacer()
+                    .padding(.top, 8)
                 }
-                .padding(.top, 8)
+                .padding(.leading, 60 + leadingChromeInset)
+                .padding(.trailing, 60)
+                .padding(.bottom, 44)
+                .id(meta.id)
+                .transition(.opacity)
             }
-            .padding(.horizontal, 60)
-            .padding(.bottom, 44)
-            .id(meta.id)
-            .transition(.opacity)
+            .frame(maxWidth: .infinity)
+            .animation(.easeInOut(duration: 0.8), value: meta.id)
         }
-        .frame(maxWidth: .infinity)
-        .animation(.easeInOut(duration: 0.8), value: meta.id)
+        .buttonStyle(WamdaFocusButtonStyle(cornerRadius: 0,
+                                           scale: 1.0,
+                                           ringInset: 8))
+        .focused($heroFocused)
         .focusSection()
+        .onMoveCommand { direction in
+            handleHeroMove(direction)
+        }
+        .contextMenu {
+            Button {
+                store.toggleMyList(MediaCollection.Item(
+                    metaID: meta.id, type: meta.type,
+                    name: meta.name, poster: meta.poster,
+                    year: meta.year?.value,
+                    rating: meta.imdbRating?.value))
+                loadLocalRows()
+            } label: {
+                Label(
+                    store.isInMyList(metaID: meta.id)
+                        ? store.tr("إزالة من قائمتي",
+                                   "Remove from My List")
+                        : store.tr("أضف لقائمتي", "Add to My List"),
+                    systemImage: store.isInMyList(metaID: meta.id)
+                        ? "bookmark.slash" : "bookmark")
+            }
+        }
+    }
+
+    private var currentHeroIndex: Int {
+        let candidates = heroCandidates
+        guard !candidates.isEmpty else { return 0 }
+        if let displayed = displayedHero,
+           let index = candidates.firstIndex(
+            where: { $0.id == displayed.id }) {
+            return index
+        }
+        return heroIndex % candidates.count
+    }
+
+    /// Remote control of the banner while it holds focus:
+    /// left/right = previous/next title (mirrored in RTL, where
+    /// "next" is leftwards), up = chrome, down = Tonight pill.
+    /// A manual move pauses auto-rotation (banner is focused)
+    /// and resets its timer for when focus leaves.
+    private func handleHeroMove(_ direction: MoveCommandDirection) {
+        switch direction {
+        case .left, .right:
+            let candidates = heroCandidates
+            guard candidates.count > 1 else { return }
+            let isRTL = store.settings.language.layoutDirection
+                == .rightToLeft
+            let forward = (direction == .left) == isRTL
+            let next = (currentHeroIndex
+                + (forward ? 1 : candidates.count - 1))
+                % candidates.count
+            stopPreview()
+            focusedItem = nil
+            withAnimation(.easeInOut(duration: 0.5)) {
+                heroIndex = next
+            }
+            heroManualToken += 1
+            schedulePreview(for: candidates[next])
+        case .up:
+            NotificationCenter.default.post(
+                name: .wamdaFocusChrome, object: nil)
+        case .down:
+            tonightFocused = true
+        @unknown default:
+            break
+        }
     }
 
     /// First-run welcome: Wamda ships empty (Origin-style), so the
@@ -399,25 +629,25 @@ struct HomeView: View {
         VStack(spacing: 36) {
             ZStack {
                 Circle()
-                    .fill(store.palette.accent.opacity(0.18))
+                    .fill(store.palette.surface)
                     .frame(width: 170, height: 170)
                 Image(systemName: "film")
                     .font(.system(size: 84, weight: .semibold))
-                    .foregroundColor(store.palette.accent)
+                    .foregroundColor(store.palette.secondaryText)
             }
             VStack(spacing: 14) {
                 Text(store.tr("أهلًا بك في Wamda",
                               "Welcome to Wamda"))
-                    .font(.system(size: 60, weight: .bold,
-                                  design: store.settings
-                                      .fontChoice.design))
+                    .font(WamdaTypography.displayFont(
+                        store.settings, size: 60, weight: .bold))
                     .foregroundColor(store.palette.primaryText)
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
                 Text(store.tr(
                     "Wamda يجي فارغ بدون أي محتوى أو مصادر — مثل Stremio Origin. المحتوى يجي من إضافاتك أنت، وبمجرد ما تضيف إضافة بتظهر كتالوجاتها وأفلامها ومسلسلاتها هنا.",
                     "Wamda ships empty with no content or sources — like Stremio Origin. Content comes from your own add-ons; once you add one, its catalogs, movies and shows appear here."))
-                    .font(.system(size: 30))
+                    .font(WamdaTypography.font(store.settings,
+                                               size: 30))
                     .foregroundColor(store.palette.secondaryText)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 1250)
@@ -439,13 +669,17 @@ struct HomeView: View {
             } label: {
                 Label(store.tr("إضافة إضافة", "Add an Add-on"),
                       systemImage: "puzzlepiece.extension.fill")
-                    .font(.system(size: 34, weight: .bold))
+                    .font(WamdaTypography.font(
+                        store.settings, size: 34, weight: .bold))
+                    .foregroundColor(store.palette.primaryText)
                     .lineLimit(1)
                     .padding(.horizontal, 48)
                     .padding(.vertical, 22)
+                    .background(store.palette.surface)
+                    .cornerRadius(18)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(store.palette.accent)
+            .buttonStyle(WamdaFocusButtonStyle(cornerRadius: 18,
+                                               scale: 1.06))
             Text("https://…/manifest.json")
                 .font(.system(size: 24, design: .monospaced))
                 .foregroundColor(store.palette.secondaryText)
@@ -458,9 +692,9 @@ struct HomeView: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 36,
                                      style: .continuous)
-                        .stroke(store.palette.accent.opacity(0.35),
+                        .stroke(Color.white.opacity(0.14),
                                 lineWidth: 2)))
-        .shadow(color: store.palette.accent.opacity(0.25),
+        .shadow(color: Color.black.opacity(0.4),
                 radius: 40, y: 16)
         .padding(.horizontal, 120)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -471,12 +705,14 @@ struct HomeView: View {
                                 _ text: String) -> some View {
         HStack(spacing: 20) {
             Text("\(number)")
-                .font(.system(size: 28, weight: .bold))
-                .foregroundColor(.black)
+                .font(WamdaTypography.font(
+                    store.settings, size: 28, weight: .bold))
+                .foregroundColor(store.palette.primaryText)
                 .frame(width: 52, height: 52)
-                .background(Circle().fill(store.palette.accent))
+                .background(Circle().fill(store.palette.surface))
             Text(text)
-                .font(.system(size: 30))
+                .font(WamdaTypography.font(store.settings,
+                                           size: 30))
                 .foregroundColor(store.palette.primaryText)
                 .lineLimit(2)
         }
@@ -673,46 +909,152 @@ struct HomeView: View {
         }
     }
 
-    /// Catalog rows from add-ons. Publishes each row as it arrives
-    /// (no all-or-nothing freeze), keeps previously loaded items on
-    /// error, and shares the loaded items with the screensaver.
+    /// One catalog fetch: a configured/synthesized/fallback row
+    /// resolved against an enabled add-on.
+    private struct CatalogJob {
+        var row: HomeRowConfig
+        var addon: InstalledAddon
+        var type: String
+        var catalogID: String
+    }
+
+    /// Catalog rows from add-ons. Fetches run concurrently (one
+    /// slow add-on no longer blocks every row), each row
+    /// publishes as it arrives, a failed fetch keeps previously
+    /// loaded items, and loaded items are shared with the
+    /// screensaver.
+    ///
+    /// Item 18 («ما وصل محتوى من إضافاتك بعد» despite add-ons):
+    /// if the configured/synthesized rows resolve to nothing or
+    /// all come back empty while enabled add-ons DO declare
+    /// catalogs, rows are rebuilt directly from those add-ons
+    /// (`fallbackCatalogRows`) and fetched — Home regenerates
+    /// from the enabled add-ons on appear/refresh/retry, not
+    /// only at manual import time.
     private func loadCatalogRows() async {
         // No in-flight guard: the .task(id:) caller cancels the
-        // previous load when add-ons change, and the loop below
-        // checks cancellation per row — a guard here would swallow
-        // the reload for a newly added add-on.
+        // previous load when add-ons change, and the fetch loop
+        // checks cancellation per row — a guard here would
+        // swallow the reload for a newly added add-on.
         guard !store.enabledAddons.isEmpty else { return }
         isLoadingCatalogs = true
+        lastCatalogAttempt = Date()
         defer {
             isLoadingCatalogs = false
             catalogsLoadedOnce = true
         }
         loadError = nil
 
-        let client = AddonClient()
-        for row in visibleRows where row.kind == .catalog {
-            guard !Task.isCancelled else { return }
+        let configuredJobs = catalogJobs(
+            for: visibleRows.filter { $0.kind == .catalog })
+        await fetchCatalogJobs(configuredJobs)
+        guard !Task.isCancelled else { return }
+
+        let catalogItemsEmpty = visibleRows
+            .filter { $0.kind == .catalog }
+            .allSatisfy { (rowItems[$0.id] ?? []).isEmpty }
+        if catalogItemsEmpty {
+            let directRows = directCatalogRows()
+            let directJobs = catalogJobs(for: directRows)
+            if !directJobs.isEmpty {
+                fallbackCatalogRows = directRows
+                await fetchCatalogJobs(directJobs)
+                guard !Task.isCancelled else { return }
+            }
+        }
+        publishCatalogItems()
+    }
+
+    /// Rows for every bare-loadable catalog of every enabled
+    /// add-on, keyed exactly like `synthesizedCatalogRows` so
+    /// they de-duplicate against configured rows.
+    private func directCatalogRows() -> [HomeRowConfig] {
+        var rows: [HomeRowConfig] = []
+        for addon in store.enabledAddons {
+            for catalog in addon.manifest.catalogs ?? [] {
+                let requiresExtra = catalog.extra?.contains {
+                    $0.isRequired == true
+                } ?? false
+                if requiresExtra { continue }
+                rows.append(HomeRowConfig(
+                    id: "catalog|\(addon.manifestURL)"
+                        + "|\(catalog.type)|\(catalog.id)",
+                    kind: .catalog,
+                    title: catalog.name ?? addon.manifest.name,
+                    addonManifestURL: addon.manifestURL,
+                    catalogType: catalog.type,
+                    catalogID: catalog.id))
+            }
+        }
+        return rows
+    }
+
+    private func catalogJobs(
+        for rows: [HomeRowConfig]) -> [CatalogJob] {
+        rows.compactMap { row in
             guard let manifestURL = row.addonManifestURL,
                   let type = row.catalogType,
                   let catalogID = row.catalogID,
                   let addon = store.enabledAddons.first(
-                    where: { $0.manifestURL == manifestURL }) else {
-                continue
-            }
-            do {
-                let items = try await client.catalog(
-                    addon: addon, type: type, catalogID: catalogID)
-                // Cap per-row items: huge catalogs cost memory and
-                // focus time; Discover shows the full catalog.
-                rowItems[row.id] = Array(items.prefix(60))
-            } catch {
-                // Keep whatever was already loaded for this row.
-                if rowItems[row.id] == nil {
-                    rowItems[row.id] = []
+                    where: { $0.manifestURL == manifestURL })
+            else { return nil }
+            return CatalogJob(row: row, addon: addon,
+                              type: type, catalogID: catalogID)
+        }
+    }
+
+    /// Fetch up to 4 catalogs at a time; publish each row as it
+    /// lands. Errors keep whatever the row already had and only
+    /// surface when nothing at all loaded.
+    private func fetchCatalogJobs(_ jobs: [CatalogJob]) async {
+        guard !jobs.isEmpty else { return }
+        let client = AddonClient()
+        var firstError: String?
+        await withTaskGroup(
+            of: (String, [MetaPreview]?, String?).self) { group in
+            var iterator = jobs.makeIterator()
+            func enqueueNext() {
+                guard let job = iterator.next() else { return }
+                group.addTask {
+                    do {
+                        let items = try await client.catalog(
+                            addon: job.addon, type: job.type,
+                            catalogID: job.catalogID)
+                        // Cap per-row items: huge catalogs cost
+                        // memory and focus time; Discover shows
+                        // the full catalog.
+                        return (job.row.id,
+                                Array(items.prefix(60)), nil)
+                    } catch {
+                        return (job.row.id, nil,
+                                error.localizedDescription)
+                    }
                 }
-                loadError = error.localizedDescription
             }
-            publishCatalogItems()
+            for _ in 0..<min(4, jobs.count) { enqueueNext() }
+            for await (rowID, items, error) in group {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
+                if let items {
+                    if !items.isEmpty
+                        || (rowItems[rowID] ?? []).isEmpty {
+                        rowItems[rowID] = items
+                    }
+                } else {
+                    if rowItems[rowID] == nil {
+                        rowItems[rowID] = []
+                    }
+                    if firstError == nil { firstError = error }
+                }
+                publishCatalogItems()
+                enqueueNext()
+            }
+        }
+        if let firstError,
+           rowItems.values.allSatisfy({ $0.isEmpty }) {
+            loadError = firstError
         }
     }
 

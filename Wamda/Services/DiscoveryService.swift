@@ -85,7 +85,8 @@ enum DiscoveryService {
         let kind = detail.type == "series" ? "tv" : "movie"
         for endpoint in ["recommendations", "similar"] {
             guard let json = await tmdbGET(
-                path: "/\(kind)/\(tmdbID)/\(endpoint)", token: token),
+                path: "/\(kind)/\(tmdbID)/\(endpoint)", token: token,
+                language: "ar-SA"),
                   let results = json["results"] as? [[String: Any]],
                   !results.isEmpty else { continue }
             let items = results.compactMap {
@@ -104,27 +105,41 @@ enum DiscoveryService {
         let wanted = Set((detail.genres ?? []).map { $0.lowercased() })
         guard !wanted.isEmpty else { return [] }
         let client = AddonClient()
-        var found: [MetaPreview] = []
-        var seen: Set<String> = [detail.id]
-        var catalogsChecked = 0
+        var jobs: [(InstalledAddon, AddonCatalog)] = []
         for addon in store.enabledAddons {
             for catalog in addon.manifest.catalogs ?? []
             where catalog.type == detail.type {
                 if catalog.extra?.contains(
                     where: { $0.isRequired == true }) == true { continue }
-                catalogsChecked += 1
-                if catalogsChecked > 6 { return found }
-                guard let items = try? await client.catalog(
-                    addon: addon, type: catalog.type,
-                    catalogID: catalog.id) else { continue }
-                for item in items {
-                    let genres = Set((item.genres ?? [])
-                        .map { $0.lowercased() })
-                    guard !genres.isDisjoint(with: wanted),
-                          seen.insert(item.id).inserted else { continue }
-                    found.append(item)
-                    if found.count >= 20 { return found }
+                jobs.append((addon, catalog))
+                if jobs.count >= 6 { break }
+            }
+            if jobs.count >= 6 { break }
+        }
+        let perCatalog = await withTaskGroup(
+            of: [MetaPreview].self
+        ) { group in
+            for (addon, catalog) in jobs {
+                group.addTask {
+                    (try? await client.catalog(
+                        addon: addon, type: catalog.type,
+                        catalogID: catalog.id)) ?? []
                 }
+            }
+            var collected: [[MetaPreview]] = []
+            for await items in group { collected.append(items) }
+            return collected
+        }
+        var found: [MetaPreview] = []
+        var seen: Set<String> = [detail.id]
+        for items in perCatalog {
+            for item in items {
+                let genres = Set((item.genres ?? [])
+                    .map { $0.lowercased() })
+                guard !genres.isDisjoint(with: wanted),
+                      seen.insert(item.id).inserted else { continue }
+                found.append(item)
+                if found.count >= 20 { return found }
             }
         }
         return found
@@ -138,7 +153,8 @@ enum DiscoveryService {
         if let personID = person.tmdbPersonID,
            let token = tmdbToken(),
            let json = await tmdbGET(
-            path: "/person/\(personID)/combined_credits", token: token) {
+            path: "/person/\(personID)/combined_credits", token: token,
+            language: "ar-SA") {
             var seen = Set<String>()
             var works: [(popularity: Double, item: MetaPreview)] = []
             for key in ["cast", "crew"] {
@@ -157,22 +173,9 @@ enum DiscoveryService {
                     .prefix(40).map { $0.item }
             }
         }
-        // Fallback: search the user's add-on catalogs by name.
-        let client = AddonClient()
-        var found: [MetaPreview] = []
-        var seen = Set<String>()
-        for addon in store.enabledAddons {
-            for catalog in addon.manifest.catalogs ?? []
-            where catalog.supportsSearch {
-                guard let items = try? await client.catalog(
-                    addon: addon, type: catalog.type,
-                    catalogID: catalog.id,
-                    extra: ["search": person.name]) else { continue }
-                for item in items where seen.insert(item.id).inserted {
-                    found.append(item)
-                }
-            }
-        }
+        // Fallback: parallel search of the user's add-on catalogs.
+        let found = await AddonClient().search(
+            addons: store.enabledAddons, term: person.name)
         return store.kidsFiltered(found)
     }
 
@@ -264,28 +267,40 @@ enum DiscoveryService {
                 candidates.append(addon)
             }
         }
-        var found: AddonStream?
-        for addon in candidates {
-            if let detail = try? await client.meta(
-                addon: addon, type: preview.type, id: preview.id) {
-                found = detail.trailerStreams?.first { $0.isPlayable }
-                break
+        // Fetch candidate metas in parallel; the earliest
+        // candidate (source add-on first) with a playable trailer
+        // wins, matching the old sequential preference.
+        let results = await withTaskGroup(
+            of: (Int, AddonStream?).self
+        ) { group in
+            for (index, addon) in candidates.enumerated() {
+                group.addTask {
+                    let detail = try? await client.meta(
+                        addon: addon, type: preview.type,
+                        id: preview.id)
+                    return (index, detail?.trailerStreams?
+                        .first { $0.isPlayable })
+                }
             }
+            var collected: [(Int, AddonStream?)] = []
+            for await result in group { collected.append(result) }
+            return collected.sorted { $0.0 < $1.0 }
         }
+        let found = results.first { $0.1 != nil }?.1 ?? nil
         trailerCache[key] = found
         return found
     }
 
     // MARK: TMDB plumbing (user token, Keychain only)
 
-    private static func tmdbToken() -> String? {
+    static func tmdbToken() -> String? {
         guard let token = KeychainStore.load(
                 KeychainStore.Keys.tmdbToken),
               !token.isEmpty else { return nil }
         return token
     }
 
-    private static func resolveTMDBID(metaID: String, type: String,
+    static func resolveTMDBID(metaID: String, type: String,
                                       token: String) async -> Int? {
         if metaID.hasPrefix("tmdb:") {
             return Int(metaID.dropFirst(5))
@@ -328,8 +343,14 @@ enum DiscoveryService {
         imageURL(path, size: "w185")
     }
 
-    private static func tmdbGET(path: String, token: String) async
+    static func tmdbGET(path: String, token: String,
+                                language: String? = nil) async
         -> [String: Any]? {
+        var path = path
+        if let language {
+            path += (path.contains("?") ? "&" : "?")
+                + "language=\(language)"
+        }
         var urlString = "https://api.themoviedb.org/3\(path)"
         var request: URLRequest
         if token.count > 40 {
@@ -544,5 +565,144 @@ enum NetworkSpeedTester {
             lock.unlock()
             pending?.resume(returning: value)
         }
+    }
+}
+
+// MARK: - Arabic synopsis (item 36)
+
+extension DiscoveryService {
+    /// Arabic synopsis for a title, preferring Arabic per title:
+    /// 1. the add-on description when it is already Arabic
+    ///    (AIOMetadata configured for Arabic returns this);
+    /// 2. TMDB overview with language=ar-SA (user token);
+    /// 3. whatever description exists, else nil.
+    /// DetailView should display this instead of meta.description
+    /// directly.
+    @MainActor
+    static func arabicSynopsis(for detail: MetaDetail) async
+        -> String? {
+        if let description = detail.description,
+           L10n.containsArabic(description) {
+            return description
+        }
+        if let token = tmdbToken(),
+           let tmdbID = await resolveTMDBID(
+            metaID: detail.id, type: detail.type, token: token) {
+            let kind = detail.type == "series" ? "tv" : "movie"
+            if let json = await tmdbGET(
+                path: "/\(kind)/\(tmdbID)", token: token,
+                language: "ar-SA"),
+               let overview = json["overview"] as? String,
+               L10n.containsArabic(overview) {
+                return overview
+            }
+        }
+        return detail.description
+    }
+}
+
+// MARK: - Trailer service (item 7)
+
+/// A trailer DetailView can present: a direct stream plays
+/// in-app; a YouTube id is shown honestly as YouTube-only (open
+/// the YouTube app / search) — Wamda never extracts YouTube
+/// streams, which would break YouTube's terms.
+struct TrailerInfo: Hashable {
+    var directStream: AddonStream?
+    var youtubeID: String?
+    var name: String?
+    var isPlayableInApp: Bool { directStream?.isPlayable == true }
+    var youtubeWatchURL: URL? {
+        youtubeID.flatMap {
+            URL(string: "https://www.youtube.com/watch?v=\($0)")
+        }
+    }
+}
+
+enum TrailerService {
+    @MainActor
+    private static var cache: [String: TrailerInfo?] = [:]
+
+    /// Trailer for a loaded detail page: add-on trailerStreams
+    /// first (direct URL, else ytId), then TMDB videos
+    /// (language ar-SA, then en-US) with the user's token.
+    @MainActor
+    static func trailer(for detail: MetaDetail) async
+        -> TrailerInfo? {
+        let key = "\(detail.type):\(detail.id)"
+        if let cached = cache[key] { return cached }
+        var info: TrailerInfo?
+        if let direct = detail.trailerStreams?
+            .first(where: { $0.isPlayable }) {
+            info = TrailerInfo(directStream: direct,
+                               name: direct.title ?? direct.name)
+        } else if let yt = detail.trailerStreams?
+            .first(where: { $0.ytId != nil }) {
+            info = TrailerInfo(youtubeID: yt.ytId,
+                               name: yt.title ?? yt.name)
+        }
+        if info == nil {
+            info = await tmdbTrailer(metaID: detail.id,
+                                     type: detail.type)
+        }
+        cache[key] = info
+        return info
+    }
+
+    /// Trailer for a catalog preview (poster focus / hero):
+    /// direct stream via add-on meta, else TMDB YouTube key.
+    @MainActor
+    static func trailer(for preview: MetaPreview,
+                        store: AppStore) async -> TrailerInfo? {
+        if let direct = await DiscoveryService.directTrailer(
+            for: preview, store: store) {
+            return TrailerInfo(directStream: direct,
+                               name: direct.title ?? direct.name)
+        }
+        return await tmdbTrailer(metaID: preview.id,
+                                 type: preview.type)
+    }
+
+    @MainActor
+    static func clearCache() { cache.removeAll() }
+
+    private static func tmdbTrailer(metaID: String, type: String)
+        async -> TrailerInfo? {
+        guard let token = DiscoveryService.tmdbToken(),
+              let tmdbID = await DiscoveryService.resolveTMDBID(
+                metaID: metaID, type: type, token: token)
+        else { return nil }
+        let kind = type == "series" ? "tv" : "movie"
+        for language in ["ar-SA", "en-US"] {
+            guard let json = await DiscoveryService.tmdbGET(
+                path: "/\(kind)/\(tmdbID)/videos", token: token,
+                language: language),
+                  let results = json["results"]
+                    as? [[String: Any]], !results.isEmpty
+            else { continue }
+            let youtube = results.filter {
+                ($0["site"] as? String) == "YouTube"
+                    && ($0["key"] as? String) != nil
+            }
+            // Official Trailer > Trailer > Teaser > anything.
+            func rank(_ video: [String: Any]) -> Int {
+                let videoType = video["type"] as? String ?? ""
+                let official = video["official"] as? Bool ?? false
+                switch (videoType, official) {
+                case ("Trailer", true): return 0
+                case ("Trailer", false): return 1
+                case ("Teaser", true): return 2
+                case ("Teaser", false): return 3
+                default: return 4
+                }
+            }
+            if let best = youtube.min(by: { rank($0) < rank($1) }),
+               let key = best["key"] as? String {
+                return TrailerInfo(
+                    youtubeID: key,
+                    name: best["name"] as? String)
+            }
+        }
+        return nil
     }
 }

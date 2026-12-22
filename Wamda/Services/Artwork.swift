@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import ImageIO
+import CryptoKit
 
 // MARK: - Artwork quality (up to 4K) + downsampling cache
 //
@@ -166,6 +167,33 @@ final class ArtworkImageCache: @unchecked Sendable {
     private var failures: [String: Date] = [:]
     private static let failureTTL: TimeInterval = 5 * 60
 
+    /// On-disk layer (items 20/35): original bytes in
+    /// Caches/WamdaArtwork keyed by SHA-256 of the URL, capped at
+    /// 256 MB with oldest-first pruning. Revisiting a row after
+    /// relaunch decodes from disk instead of refetching; the
+    /// URLCache alone was opaque and evicted unpredictably.
+    private static let diskCapBytes: Int64 = 256 * 1024 * 1024
+    private let diskQueue = DispatchQueue(
+        label: "wamda.artwork.disk", qos: .utility)
+    private var writesSincePrune = 0
+
+    private static var diskDirectory: URL? {
+        guard let caches = FileManager.default.urls(
+            for: .cachesDirectory, in: .userDomainMask).first
+        else { return nil }
+        let dir = caches.appendingPathComponent(
+            "WamdaArtwork", isDirectory: true)
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static func diskURL(for urlString: String) -> URL? {
+        let digest = SHA256.hash(data: Data(urlString.utf8))
+        let name = digest.map { String(format: "%02x", $0) }.joined()
+        return diskDirectory?.appendingPathComponent(name)
+    }
+
     private init() {
         cache.countLimit = 300
         // ~96 MB of decoded bitmaps, plenty for poster rows on tvOS.
@@ -223,8 +251,8 @@ final class ArtworkImageCache: @unchecked Sendable {
                Date().timeIntervalSince(failedAt) < Self.failureTTL {
                 return .recentlyFailed
             }
-            let task = Task.detached(priority: .userInitiated) { [session = self.session] in
-                await Self.fetch(session: session, urlString: urlString,
+            let task = Task.detached(priority: .userInitiated) { [self] in
+                await self.fetch(urlString: urlString,
                                  maxPixelSize: CGFloat(bucket))
             }
             inFlight[key] = task
@@ -255,9 +283,19 @@ final class ArtworkImageCache: @unchecked Sendable {
         return image
     }
 
-    /// Network + decode, always off the main actor (detached task).
-    private static func fetch(session: URLSession, urlString: String,
-                              maxPixelSize: CGFloat) async -> UIImage? {
+    /// Disk -> network + decode, always off the main actor.
+    private func fetch(urlString: String,
+                       maxPixelSize: CGFloat) async -> UIImage? {
+        if let file = Self.diskURL(for: urlString),
+           let data = try? Data(contentsOf: file), !data.isEmpty,
+           let image = Self.downsample(data: data,
+                                       maxPixelSize: maxPixelSize) {
+            // Touch mtime so pruning keeps recently used artwork.
+            try? FileManager.default.setAttributes(
+                [.modificationDate: Date()],
+                ofItemAtPath: file.path)
+            return image
+        }
         guard let url = URL(string: urlString) else { return nil }
         do {
             let (data, response) = try await session.data(from: url)
@@ -265,10 +303,77 @@ final class ArtworkImageCache: @unchecked Sendable {
                !(200..<300).contains(http.statusCode) {
                 return nil
             }
-            guard !data.isEmpty else { return nil }
-            return downsample(data: data, maxPixelSize: maxPixelSize)
+            guard !data.isEmpty,
+                  let image = Self.downsample(
+                    data: data, maxPixelSize: maxPixelSize)
+            else { return nil }
+            storeOnDisk(data: data, urlString: urlString)
+            return image
         } catch {
             return nil
+        }
+    }
+
+    private func storeOnDisk(data: Data, urlString: String) {
+        diskQueue.async { [weak self] in
+            guard let file = Self.diskURL(for: urlString) else {
+                return
+            }
+            try? data.write(to: file, options: [.atomic])
+            guard let self else { return }
+            self.writesSincePrune += 1
+            if self.writesSincePrune >= 40 {
+                self.writesSincePrune = 0
+                Self.pruneDiskCache()
+            }
+        }
+    }
+
+    /// Oldest-first prune down to the cap. Runs on diskQueue.
+    private static func pruneDiskCache() {
+        guard let dir = diskDirectory,
+              let files = try? FileManager.default.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [
+                    .fileSizeKey, .contentModificationDateKey])
+        else { return }
+        var entries: [(url: URL, size: Int64, modified: Date)] = []
+        var total: Int64 = 0
+        for file in files {
+            let values = try? file.resourceValues(forKeys: [
+                .fileSizeKey, .contentModificationDateKey])
+            let size = Int64(values?.fileSize ?? 0)
+            total += size
+            entries.append((file, size,
+                            values?.contentModificationDate
+                                ?? .distantPast))
+        }
+        guard total > diskCapBytes else { return }
+        for entry in entries.sorted(by: { $0.modified < $1.modified })
+        where total > diskCapBytes {
+            try? FileManager.default.removeItem(at: entry.url)
+            total -= entry.size
+        }
+    }
+
+    /// Warm memory+disk for upcoming rows (hero neighbours, next
+    /// catalog row). Fire-and-forget, de-duplicated by `image`.
+    func prefetch(urlStrings: [String], maxPixelSize: CGFloat) {
+        for urlString in urlStrings where !urlString.isEmpty {
+            Task.detached(priority: .utility) { [weak self] in
+                _ = await self?.image(urlString: urlString,
+                                      maxPixelSize: maxPixelSize)
+            }
+        }
+    }
+
+    /// Drop memory + disk artwork (Settings cache clear).
+    func clearAll() {
+        cache.removeAllObjects()
+        diskQueue.async {
+            if let dir = Self.diskDirectory {
+                try? FileManager.default.removeItem(at: dir)
+            }
         }
     }
 

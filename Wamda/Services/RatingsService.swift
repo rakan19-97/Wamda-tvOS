@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// One rating from one source, shown in the detail-page ratings row
 /// above the synopsis. Scores are never fabricated: a source with no
@@ -51,7 +52,10 @@ enum RatingsService {
         var fetchedAt: Double
     }
     private static let cacheKey = "wamda.ratingsCache"
-    private static let maxAge: Double = 7 * 24 * 3600
+    /// 48 h: long enough to be instant on revisit, short enough
+    /// that a transient partial fetch (one source timing out)
+    /// does not hide that source for a week (item 33).
+    private static let maxAge: Double = 48 * 3600
 
     /// Which services are currently linked (key/account present).
     @MainActor
@@ -69,11 +73,34 @@ enum RatingsService {
         }
     }
 
+    /// Cache signature (item 33 root cause): linked state alone
+    /// was not enough — a row cached while RT/Metacritic were
+    /// toggled OFF (so never fetched) kept serving that partial
+    /// row after they were switched on, and swapping an API key
+    /// changed nothing. The signature now covers linked + enabled
+    /// + a fingerprint of each key (hash only, never the key).
     @MainActor
     private static func linkedSignature(store: AppStore) -> String {
-        TitleRating.Source.allCasesForSignature
+        let settings = store.settings
+        let linked = TitleRating.Source.allCasesForSignature
             .map { isLinked($0, store: store) ? "1" : "0" }
             .joined()
+        let enabled = [
+            settings.showIMDbRating, settings.showRottenTomatoesRating,
+            settings.showMetacriticRating, settings.showTraktRating,
+            settings.showTMDBRating
+        ].map { $0 ? "1" : "0" }.joined()
+        return "v2|\(linked)|\(enabled)|"
+            + fingerprint(KeychainStore.Keys.omdbAPIKey) + "|"
+            + fingerprint(KeychainStore.Keys.tmdbToken)
+    }
+
+    private static func fingerprint(_ keychainKey: String) -> String {
+        guard let value = KeychainStore.load(keychainKey),
+              !value.isEmpty else { return "-" }
+        let digest = SHA256.hash(data: Data(value.utf8))
+        return digest.prefix(4)
+            .map { String(format: "%02x", $0) }.joined()
     }
 
     /// Drop cached ratings (key saved/removed in Settings) so the
@@ -149,27 +176,63 @@ enum RatingsService {
                                     store: AppStore) async
         -> [TitleRating] {
         let settings = store.settings
-        var result: [TitleRating] = []
-        // Only fetch linked + enabled services.
-        if settings.showTraktRating, store.trakt.isConnected,
-           let percent = await store.trakt.fetchCommunityRating(
-            metaID: meta.id, type: meta.type) {
-            result.append(TitleRating(
+        // Only fetch linked + enabled services, in parallel.
+        // Trakt accepts tmdb: ids too, so pass the meta id; OMDb
+        // needs an IMDb id, resolved from imdb_id / tt… id / TMDB
+        // external_ids (item 33: tmdb-keyed titles previously got
+        // no RT/Metacritic at all).
+        async let traktRating: TitleRating? = {
+            guard settings.showTraktRating, store.trakt.isConnected,
+                  let percent = await store.trakt
+                    .fetchCommunityRating(metaID: meta.id,
+                                          type: meta.type)
+            else { return nil }
+            return TitleRating(
                 source: .trakt,
-                display: "\(Int(percent.rounded()))%"))
-        }
-        if settings.showTMDBRating,
-           let vote = await tmdbVote(meta: meta) {
-            result.append(TitleRating(
+                display: "\(Int(percent.rounded()))%")
+        }()
+        async let tmdbRating: TitleRating? = {
+            guard settings.showTMDBRating,
+                  let vote = await tmdbVote(meta: meta)
+            else { return nil }
+            return TitleRating(
                 source: .tmdb,
-                display: String(format: "%.1f/10", vote)))
+                display: String(format: "%.1f/10", vote))
+        }()
+        async let omdb: [TitleRating] = {
+            guard settings.showIMDbRating
+                    || settings.showRottenTomatoesRating
+                    || settings.showMetacriticRating,
+                  let imdbID = await resolvedIMDbID(meta: meta)
+            else { return [] }
+            return await omdbRatings(imdbID: imdbID)
+        }()
+        var result: [TitleRating] = []
+        if let traktRating = await traktRating {
+            result.append(traktRating)
         }
-        if settings.showIMDbRating
-            || settings.showRottenTomatoesRating
-            || settings.showMetacriticRating {
-            result.append(contentsOf: await omdbRatings(meta: meta))
+        if let tmdbRating = await tmdbRating {
+            result.append(tmdbRating)
         }
+        result.append(contentsOf: await omdb)
         return result
+    }
+
+    /// IMDb id for OMDb: explicit imdb_id, tt… meta id, or TMDB
+    /// external_ids for tmdb:… titles (needs the TMDB token).
+    private static func resolvedIMDbID(meta: MetaDetail) async
+        -> String? {
+        if let imdbID = meta.resolvedIMDbID { return imdbID }
+        guard meta.id.hasPrefix("tmdb:"),
+              let tmdbID = Int(meta.id.dropFirst(5)),
+              let token = KeychainStore.load(
+                KeychainStore.Keys.tmdbToken), !token.isEmpty
+        else { return nil }
+        let kind = meta.type == "series" ? "tv" : "movie"
+        let json = await tmdbGET(
+            path: "/\(kind)/\(tmdbID)/external_ids", token: token)
+        let imdbID = json?["imdb_id"] as? String
+        return (imdbID?.hasPrefix("tt") == true) ? imdbID : nil
     }
 
     // MARK: TMDB (user token from Keychain; Bearer read token or v3 key)
@@ -232,16 +295,16 @@ enum RatingsService {
 
     // MARK: OMDb (Rotten Tomatoes + Metacritic; user key, Keychain)
 
-    private static func omdbRatings(meta: MetaDetail) async
+    private static func omdbRatings(imdbID: String) async
         -> [TitleRating] {
-        guard meta.id.hasPrefix("tt"),
+        guard imdbID.hasPrefix("tt"),
               let key = KeychainStore.load(
                 KeychainStore.Keys.omdbAPIKey),
               !key.isEmpty,
               let encoded = key.addingPercentEncoding(
                 withAllowedCharacters: .urlQueryAllowed),
               let url = URL(string:
-                "https://www.omdbapi.com/?i=\(meta.id)&apikey=\(encoded)")
+                "https://www.omdbapi.com/?i=\(imdbID)&apikey=\(encoded)")
         else { return [] }
         var request = URLRequest(url: url)
         request.timeoutInterval = 15

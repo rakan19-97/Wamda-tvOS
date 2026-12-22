@@ -21,6 +21,7 @@ struct DetailView: View {
     /// actions and the stream list.
     @State private var debridStatus: String?
     @State private var debridResolving = false
+    @State private var pendingUncachedHash: String?
     @State private var sortOrder: StreamSortOrder = .smart
     @State private var sortOrderLoaded = false
     @State private var qualityFilter: Int? = nil   // qualityRank
@@ -50,6 +51,14 @@ struct DetailView: View {
     /// action (previously nothing owned initial focus and the
     /// disabled Play button could not be reached at all).
     @FocusState private var focusedAction: DetailAction?
+    /// Focus target inside the stream list (RankedStream.id, or
+    /// "smart-play"). Source / episode-source presses move FOCUS
+    /// here, not just scroll — scrolling alone left focus behind
+    /// on the action row (audit item).
+    @FocusState private var focusedStreamID: String?
+    /// Source was pressed before streams arrived: focus the list
+    /// as soon as loadStreams finishes.
+    @State private var pendingStreamFocus = false
     @State private var didSetInitialFocus = false
     enum DetailAction: Hashable {
         case play, source, trailer, myList, like, dislike, watched
@@ -114,9 +123,81 @@ struct DetailView: View {
                         info: ranked.info, settings: store.settings)
             }.max { $0.score < $1.score }
             if let remembered { return remembered }
+            // Same quality/HDR as last time on this show (item 38):
+            // next episode auto-selects the remembered quality even
+            // when the exact server signature is gone. Signature is
+            // addon|qualityLabel|remux|hdr|codec|audio.
+            let parts = memory.signature
+                .split(separator: "|", omittingEmptySubsequences: false)
+                .map(String.init)
+            if parts.count >= 4, !parts[1].isEmpty {
+                let sameQuality = rankedStreams.filter { ranked in
+                    StreamRanker.isAutoCandidate(
+                        stream: ranked.stream, settings: store.settings)
+                        && ranked.info.qualityLabel == parts[1]
+                        && (parts[3].isEmpty
+                            || ranked.info.hdr.rawValue == parts[3])
+                        && StreamRanker.passesAutoFilters(
+                            info: ranked.info, settings: store.settings)
+                }.max { $0.score < $1.score }
+                if let sameQuality { return sameQuality }
+            }
         }
         return StreamRanker.best(groups: streamGroups,
                                  settings: store.settings)
+    }
+
+    /// Move focus into the stream list (smart-play card first,
+    /// else first displayed stream). If streams have not arrived
+    /// yet, remember the intent and apply it in loadStreams.
+    private func focusStreamList() {
+        let focusable = displayedStreams.filter {
+            $0.stream.isPlayable || $0.stream.isDebridResolvable
+        }
+        let target: String?
+        if let best = bestStream,
+           focusable.contains(where: { $0.id == best.id }) {
+            target = best.id
+        } else if let first = focusable.first {
+            target = first.id
+        } else if bestStream != nil {
+            target = "smart-play"
+        } else {
+            target = nil
+        }
+        guard let target else {
+            pendingStreamFocus = true
+            return
+        }
+        pendingStreamFocus = false
+        // Let the scroll settle, then hand focus over; the focus
+        // engine keeps the focused row on screen.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            focusedAction = nil
+            focusedStreamID = target
+        }
+    }
+
+    private static func containsArabic(_ text: String) -> Bool {
+        text.unicodeScalars.contains {
+            (0x0600...0x06FF).contains($0.value)
+        }
+    }
+
+    /// Synopsis choice (items 33/36): when the UI is Arabic and
+    /// any candidate description is Arabic, prefer it over an
+    /// English one from another add-on/preview.
+    private var preferredDescription: String? {
+        let candidates = [detail?.description, preview.description]
+            .compactMap { $0 }
+            .filter { !$0.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty }
+        if store.settings.language == .arabic,
+           let arabic = candidates.first(
+               where: Self.containsArabic) {
+            return arabic
+        }
+        return candidates.first
     }
 
     private func runSpeedTest() {
@@ -289,6 +370,8 @@ struct DetailView: View {
                 startPoint: .leading, endPoint: .center)
                 .ignoresSafeArea()
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea()
         .allowsHitTesting(false)
     }
 
@@ -360,7 +443,11 @@ struct DetailView: View {
         if let year = meta.displayYear, !year.isEmpty {
             parts.append(year)
         }
-        if let rating = meta.imdbRating {
+        // IMDb lives in the ratings boxes when they are shown;
+        // only repeat it here when no IMDb box is present, so it
+        // never appears twice on the page.
+        if let rating = meta.imdbRating,
+           !ratings.contains(where: { $0.source == .imdb }) {
             parts.append("IMDb "
                          + String(format: "%.1f", rating.value))
         }
@@ -404,8 +491,10 @@ struct DetailView: View {
                 Text(metaLine)
                     .font(.system(size: 29, weight: .semibold))
                     .foregroundColor(Color.white.opacity(0.92))
-                    .lineLimit(2)
-                    .minimumScaleFactor(0.85)
+                    // Item 26 (settled): genre • duration • year
+                    // on ONE line, like the reference image.
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: 1150, alignment: .leading)
             }
@@ -424,7 +513,7 @@ struct DetailView: View {
                 RatingsChipsRow(ratings: ratings)
             }
 
-            if let description = meta.description,
+            if let description = preferredDescription,
                !description.isEmpty {
                 Text(description)
                     .font(.system(size: 28))
@@ -480,6 +569,22 @@ struct DetailView: View {
                                         .multilineTextAlignment(
                                             .center)
                                         .frame(width: 150)
+                                    if let role = person.role,
+                                       !role.isEmpty {
+                                        Text(person.isDirector
+                                             ? store.tr("إخراج",
+                                                        "Director")
+                                             : role)
+                                            .font(.system(size: 19))
+                                            .foregroundColor(
+                                                Color.white
+                                                    .opacity(0.65))
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.8)
+                                            .multilineTextAlignment(
+                                                .center)
+                                            .frame(width: 150)
+                                    }
                                 }
                                 .padding(6)
                             }
@@ -542,6 +647,7 @@ struct DetailView: View {
                         withAnimation {
                             proxy.scrollTo("streams", anchor: .top)
                         }
+                        focusStreamList()
                     }
                 } label: {
                     DetailIconLabel(
@@ -557,30 +663,23 @@ struct DetailView: View {
 
                 trailerButton
 
-                // المصدر — jump to the stream/source list.
+                // المصدر — icon-only; press scrolls AND moves
+                // focus into the stream list.
                 Button {
                     withAnimation {
                         proxy.scrollTo("streams", anchor: .top)
                     }
+                    if isLoadingStreams && displayedStreams.isEmpty {
+                        actionNote = store.tr(
+                            "جارٍ جلب الروابط من إضافاتك… أول ما توصل بينتقل التركيز لقائمة المصادر.",
+                            "Loading streams from your add-ons… focus will move to the source list as soon as they arrive.")
+                    }
+                    focusStreamList()
                 } label: {
-                    AccentFocusRing(palette: store.palette,
-                                    cornerRadius: 46) {
-                    HStack(spacing: 12) {
-                        Image(systemName: "play.rectangle.on.rectangle")
-                            .font(.system(size: 30, weight: .semibold))
-                        Text(store.tr("المصدر", "Source"))
-                            .font(.system(size: 28, weight: .semibold))
-                            .lineLimit(1)
-                    }
-                    .foregroundColor(store.palette.primaryText)
-                    .padding(.horizontal, 30)
-                    .frame(height: 92)
-                    .background(store.palette.surface)
-                    .cornerRadius(46)
-                    .overlay(
-                        Capsule().stroke(
-                            Color.white.opacity(0.14), lineWidth: 1))
-                    }
+                    DetailIconLabel(
+                        symbol: "play.rectangle.on.rectangle",
+                        palette: store.palette,
+                        isPrimary: false, isActive: false)
                 }
                 .buttonStyle(.plain)
                 .focused($focusedAction, equals: .source)
@@ -689,9 +788,8 @@ struct DetailView: View {
                     .foregroundColor(store.palette.secondaryText)
             }
 
-            // Arabic subtitles: only the positive is shown. The
-            // old "غير مؤكدة" line is gone — absence of proof is
-            // not presented as a warning.
+            // Arabic subtitles: only the positive is shown;
+            // absence of proof is not presented as a warning.
             if arabicSubtitles == true {
                 Label(store.tr("ترجمة عربية متوفرة",
                                "Arabic subtitles available"),
@@ -742,14 +840,39 @@ struct DetailView: View {
                     videoID: preview.id + "-trailer",
                     metaID: preview.id, poster: meta.poster,
                     isTrailer: true)
-            } else if youtubeTrailerID != nil {
-                actionNote = store.tr(
-                    "إعلان هذا العمل متوفر على يوتيوب فقط من الإضافة، وما يقدر يشتغل داخل Wamda مباشرة. افتح تطبيق يوتيوب على Apple TV وابحث عن إعلان «\(meta.name)».",
-                    "This trailer is YouTube-only from the add-on and can't play inside Wamda. Open the YouTube app on Apple TV and search for the \(meta.name) trailer.")
+            } else if let youtubeTrailerID {
+                openYouTubeTrailer(youtubeTrailerID)
             } else {
+                // Detail add-on sent no trailer: ask the other
+                // add-ons (DiscoveryService) before giving up, so
+                // the button is never dead.
                 actionNote = store.tr(
-                    "إضافاتك ما وفّرت إعلانًا لهذا العمل.",
-                    "Your add-ons provided no trailer for this title.")
+                    "جارٍ البحث عن إعلان عند باقي إضافاتك…",
+                    "Looking for a trailer from your other add-ons…")
+                Task { @MainActor in
+                    if let info = await TrailerService
+                        .trailer(for: preview, store: store),
+                       let found = info.directStream {
+                        actionNote = nil
+                        playback = PlaybackRequest(
+                            stream: found,
+                            title: meta.name + store.tr(
+                                " — الإعلان", " — Trailer"),
+                            type: preview.type,
+                            videoID: preview.id + "-trailer",
+                            metaID: preview.id, poster: meta.poster,
+                            isTrailer: true)
+                    } else if let info = await TrailerService
+                        .trailer(for: preview, store: store),
+                              let ytID = info.youtubeID {
+                        actionNote = nil
+                        openYouTubeTrailer(ytID)
+                    } else {
+                        actionNote = store.tr(
+                            "ما لقينا إعلانًا لهذا العمل عند إضافاتك ولا TMDB.",
+                            "No trailer found from your add-ons or TMDB.")
+                    }
+                }
             }
         } label: {
             DetailIconLabel(
@@ -774,6 +897,41 @@ struct DetailView: View {
                 }
             } else {
                 stopTrailerPreview()
+            }
+        }
+    }
+
+    /// YouTube-only trailer: deep-link the YouTube app
+    /// (youtube://), falling back to the https universal link,
+    /// and only then an honest Arabic note. Never a dead button.
+    /// Note: canOpenURL is not gated on — that needs "youtube" in
+    /// LSApplicationQueriesSchemes (Info.plist, cross-file);
+    /// open() completion is the source of truth here.
+    private func openYouTubeTrailer(_ rawID: String) {
+        let id = rawID.filter {
+            $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_"
+        }
+        guard !id.isEmpty else {
+            actionNote = store.tr(
+                "رابط إعلان يوتيوب من الإضافة غير صالح.",
+                "The YouTube trailer link from the add-on is invalid.")
+            return
+        }
+        actionNote = store.tr(
+            "جارٍ فتح الإعلان في تطبيق يوتيوب…",
+            "Opening the trailer in the YouTube app…")
+        let appURL = URL(string: "youtube://www.youtube.com/watch?v=\(id)")
+        let webURL = URL(string: "https://www.youtube.com/watch?v=\(id)")
+        guard let appURL else { return }
+        UIApplication.shared.open(appURL, options: [:]) { opened in
+            if opened { return }
+            guard let webURL else { return }
+            UIApplication.shared.open(webURL, options: [:]) { webOpened in
+                if !webOpened {
+                    actionNote = store.tr(
+                        "ما قدرنا نفتح يوتيوب على هذا الجهاز. ثبّت تطبيق يوتيوب على Apple TV وابحث عن إعلان «\(meta.name)».",
+                        "Could not open YouTube on this device. Install the YouTube app on Apple TV and search for the \(meta.name) trailer.")
+                }
             }
         }
     }
@@ -849,6 +1007,14 @@ struct DetailView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .focusSection()
         }
+        // Items 32/37 reconciled: season chips start from the
+        // physical LEFT and episode cards run left-to-right
+        // (episode 1 first on the left), in both UI languages.
+        // Applying LTR to the whole section (not just the inner
+        // rows) also pins the section itself to the left edge
+        // instead of RTL-leading = physical right.
+        .environment(\.layoutDirection, .leftToRight)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func episodeCard(_ video: MetaVideo,
@@ -860,16 +1026,26 @@ struct DetailView: View {
             || (selectedVideoID == nil
                 && video.id == seasonVideos.first?.id)
         return Button {
-            // Select the episode (streams reload for it via
-            // .task(id: activeVideoID)) and scroll to the source
-            // list so the press has visible effect immediately.
-            selectedVideoID = video.id
-            if let season = video.season,
-               seasons.contains(season) {
-                selectedSeason = season
-            }
-            withAnimation {
-                proxy.scrollTo("streams", anchor: .top)
+            // Press = play (Rakan: episode press must work):
+            // already-active episode with streams ready plays its
+            // best stream now; a different episode is selected and
+            // its best stream auto-plays when loading finishes
+            // (pendingAutoPlayNext in loadStreams). If no stream
+            // qualifies, focus lands in the source list instead.
+            // Long-press (context menu) = choose source manually.
+            if video.id == activeVideoID, !isLoadingStreams,
+               let best = bestStream {
+                playStream(best.stream, addonName: best.addonName)
+            } else {
+                pendingAutoPlayNext = true
+                selectedVideoID = video.id
+                if let season = video.season,
+                   seasons.contains(season) {
+                    selectedSeason = season
+                }
+                // Same episode but streams still loading: the
+                // .task(id:) will not re-run, loadStreams already
+                // in flight picks the flag up on completion.
             }
         } label: {
             AccentFocusRing(palette: store.palette,
@@ -893,8 +1069,9 @@ struct DetailView: View {
                             fallbackURLString: hideDetails
                                 ? meta.poster
                                 : (meta.background ?? meta.poster),
-                            qualityOverride: detailQuality,
-                            maxPixelSize: 1280)
+                            // Episode stills always max quality.
+                            qualityOverride: .uhd4k,
+                            maxPixelSize: 1600)
                             .frame(width: 540, height: 304)
                         if hideDetails {
                             Color.black.opacity(0.45)
@@ -967,8 +1144,7 @@ struct DetailView: View {
                             .lineLimit(1)
                     }
                     if !hideDetails,
-                       let overview = video.overview
-                           ?? video.description {
+                       let overview = episodeOverview(video) {
                         Text(overview)
                             .font(.system(size: 24))
                             .foregroundColor(
@@ -985,6 +1161,59 @@ struct DetailView: View {
             }
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            Button {
+                // Manual source choice for this episode: select
+                // it, scroll to the list, move focus into it
+                // (after its streams load, if needed).
+                pendingAutoPlayNext = false
+                let episodeChanged = video.id != activeVideoID
+                selectedVideoID = video.id
+                if let season = video.season,
+                   seasons.contains(season) {
+                    selectedSeason = season
+                }
+                withAnimation {
+                    proxy.scrollTo("streams", anchor: .top)
+                }
+                if episodeChanged {
+                    // Rows on screen are the previous episode's;
+                    // focus after this episode's streams load.
+                    pendingStreamFocus = true
+                } else {
+                    focusStreamList()
+                }
+            } label: {
+                Label(store.tr("اختيار المصدر", "Choose Source"),
+                      systemImage: "play.rectangle.on.rectangle")
+            }
+            Button {
+                store.setWatched(
+                    videoID: video.id, watched: !watched,
+                    metaID: preview.id, type: preview.type)
+            } label: {
+                Label(watched
+                      ? store.tr("علّم كغير مشاهَدة",
+                                 "Mark Unwatched")
+                      : store.tr("علّم كمشاهَدة", "Mark Watched"),
+                      systemImage: watched ? "eye.slash" : "eye.fill")
+            }
+        }
+    }
+
+    /// Arabic episode synopsis when one candidate is Arabic
+    /// and the UI is Arabic (items 33/36).
+    private func episodeOverview(_ video: MetaVideo) -> String? {
+        let candidates = [video.overview, video.description]
+            .compactMap { $0 }
+            .filter { !$0.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty }
+        if store.settings.language == .arabic,
+           let arabic = candidates.first(
+               where: Self.containsArabic) {
+            return arabic
+        }
+        return candidates.first
     }
 
     private func airDateText(_ released: String) -> String {
@@ -1280,6 +1509,7 @@ struct DetailView: View {
                             symbol: "captions.bubble.fill",
                             palette: store.palette)
         }
+        .buttonStyle(.plain)
     }
 
     private var chosenSubtitleLabel: String {
@@ -1299,6 +1529,21 @@ struct DetailView: View {
         return nil
     }
 
+    /// Subtitle to actually play with (item 38): the chosen file,
+    /// else a file in the language remembered for this show,
+    /// else nil = player's preferred-language automatic pick.
+    private var effectiveSubtitle: AddonSubtitle? {
+        if let chosenSubtitle { return chosenSubtitle }
+        if let language = store.serverMemory(metaID: preview.id)?
+            .subtitleLanguage, !language.isEmpty {
+            return subtitles.first {
+                $0.lang.lowercased()
+                    .hasPrefix(language.lowercased())
+            }
+        }
+        return nil
+    }
+
     /// One-click smart play: picks the best stream per the ranking
     /// preferences and shows why (badges). Respects the chosen
     /// player, including external Infuse.
@@ -1306,7 +1551,7 @@ struct DetailView: View {
     private var smartPlayButton: some View {
         if let best = bestStream {
             Button {
-                playStream(best.stream)
+                playStream(best.stream, addonName: best.addonName)
             } label: {
                 AccentFocusRing(palette: store.palette,
                                 cornerRadius: 20) {
@@ -1339,6 +1584,7 @@ struct DetailView: View {
                 }
             }
             .buttonStyle(.plain)
+            .focused($focusedStreamID, equals: "smart-play")
         }
     }
 
@@ -1358,35 +1604,103 @@ struct DetailView: View {
         }
     }
 
+    /// Sort / quality / HDR as press-to-apply chip rows.
+    /// The old tvOS Pickers changed value on left/right arrow
+    /// navigation (4K -> Dolby -> 1080 wrap bug, item 23): here
+    /// arrows only move focus between chips, and the filter
+    /// changes ONLY on press. Selected = accent (orange) fill,
+    /// focus = scale + accent ring, never a big white box.
     private var streamControls: some View {
-        HStack(spacing: 28) {
-            Picker(store.tr("الترتيب", "Sort"), selection: $sortOrder) {
-                Text(store.tr("الأذكى", "Smart")).tag(StreamSortOrder.smart)
-                Text(store.tr("الجودة", "Quality"))
-                    .tag(StreamSortOrder.quality)
-                Text(store.tr("الحجم", "Size")).tag(StreamSortOrder.size)
-                Text(store.tr("حسب الإضافة", "By Add-on"))
-                    .tag(StreamSortOrder.addonOrder)
+        VStack(alignment: .leading, spacing: 16) {
+            filterRow(title: store.tr("الترتيب", "Sort")) {
+                filterChip(store.tr("الأذكى", "Smart"),
+                           selected: sortOrder == .smart) {
+                    sortOrder = .smart
+                }
+                filterChip(store.tr("الجودة", "Quality"),
+                           selected: sortOrder == .quality) {
+                    sortOrder = .quality
+                }
+                filterChip(store.tr("الحجم", "Size"),
+                           selected: sortOrder == .size) {
+                    sortOrder = .size
+                }
+                filterChip(store.tr("حسب الإضافة", "By Add-on"),
+                           selected: sortOrder == .addonOrder) {
+                    sortOrder = .addonOrder
+                }
             }
-            .frame(width: 560)
-            Picker(store.tr("فلتر الجودة", "Quality Filter"),
-                   selection: $qualityFilter) {
-                Text(store.tr("الكل", "All")).tag(Int?.none)
-                Text("4K").tag(Int?.some(4))
-                Text("1080p").tag(Int?.some(3))
-                Text("720p").tag(Int?.some(2))
+            filterRow(title: store.tr("فلتر الجودة",
+                                      "Quality Filter")) {
+                filterChip(store.tr("الكل", "All"),
+                           selected: qualityFilter == nil) {
+                    qualityFilter = nil
+                }
+                filterChip("4K", selected: qualityFilter == 4) {
+                    qualityFilter = 4
+                }
+                filterChip("1080p", selected: qualityFilter == 3) {
+                    qualityFilter = 3
+                }
+                filterChip("720p", selected: qualityFilter == 2) {
+                    qualityFilter = 2
+                }
+                filterChip("SD", selected: qualityFilter == 1) {
+                    qualityFilter = 1
+                }
             }
-            .frame(width: 500)
-            Picker("HDR", selection: $hdrFilter) {
-                Text(store.tr("الكل", "All")).tag(HDRKind?.none)
-                Text("Dolby Vision").tag(HDRKind?.some(.dolbyVision))
-                Text("HDR10").tag(HDRKind?.some(.hdr10))
-                Text("HDR10+").tag(HDRKind?.some(.hdr10Plus))
+            filterRow(title: "HDR") {
+                filterChip(store.tr("الكل", "All"),
+                           selected: hdrFilter == nil) {
+                    hdrFilter = nil
+                }
+                filterChip("Dolby Vision",
+                           selected: hdrFilter == .dolbyVision) {
+                    hdrFilter = .dolbyVision
+                }
+                filterChip("HDR10+",
+                           selected: hdrFilter == .hdr10Plus) {
+                    hdrFilter = .hdr10Plus
+                }
+                filterChip("HDR10",
+                           selected: hdrFilter == .hdr10) {
+                    hdrFilter = .hdr10
+                }
+                filterChip("HLG", selected: hdrFilter == .hlg) {
+                    hdrFilter = .hlg
+                }
             }
-            .frame(width: 520)
-            Spacer()
         }
-        .font(.system(size: 26))
+        .padding(24)
+        .background(store.palette.surface.opacity(0.55))
+        .cornerRadius(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func filterRow<Content: View>(
+        title: String,
+        @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 18) {
+            Text(title)
+                .font(.system(size: 25, weight: .bold))
+                .foregroundColor(store.palette.secondaryText)
+                .lineLimit(1)
+                .frame(width: 230, alignment: .leading)
+            content()
+            Spacer(minLength: 0)
+        }
+        .focusSection()
+    }
+
+    private func filterChip(_ title: String, selected: Bool,
+                            action: @escaping () -> Void)
+        -> some View {
+        Button(action: action) {
+            SeasonChipLabel(title: title, isSelected: selected,
+                            palette: store.palette)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     /// Turns an infoHash stream into a direct-URL stream via the
@@ -1421,16 +1735,25 @@ struct DetailView: View {
         do {
             let url = try await DebridService.resolve(
                 settings: store.settings, infoHash: infoHash,
-                fileIdx: stream.fileIdx)
+                fileIdx: stream.fileIdx,
+                allowUncachedAdd: pendingUncachedHash == infoHash)
+            pendingUncachedHash = nil
             debridStatus = nil
             var resolved = stream
             resolved.url = url.absoluteString
             resolved.infoHash = nil
             return resolved
         } catch {
-            // DebridError descriptions are Arabic already.
-            debridStatus = (error as? LocalizedError)?
-                .errorDescription ?? error.localizedDescription
+            if DebridService.isUncachedConfirmation(error) {
+                pendingUncachedHash = infoHash
+                debridStatus = store.tr(
+                    "هذا الملف مو مخزّن عند خدمة الديبرد، وإضافته لحسابك ممكن تاخذ وقت. اضغط تشغيل مرة ثانية للتأكيد والإضافة.",
+                    "This file is not cached at your debrid service and adding it may take a while. Press play again to confirm and add it.")
+            } else {
+                // DebridError descriptions are Arabic already.
+                debridStatus = (error as? LocalizedError)?
+                    .errorDescription ?? error.localizedDescription
+            }
             return nil
         }
     }
@@ -1444,8 +1767,10 @@ struct DetailView: View {
             store.rememberServer(
                 metaID: preview.id, addonName: addonName,
                 info: StreamParser.parse(stream),
-                subtitleLanguage:
-                    store.settings.preferredSubtitleLanguage)
+                subtitleLanguage: chosenSubtitle?.lang
+                    ?? store.serverMemory(metaID: preview.id)?
+                        .subtitleLanguage
+                    ?? store.settings.preferredSubtitleLanguage)
         }
         Task { @MainActor in
             guard let ready = await debridResolved(stream)
@@ -1476,9 +1801,10 @@ struct DetailView: View {
                     subtitles: subtitles,
                     genres: meta.genres ?? [],
                     hasNextEpisode: nextVideo != nil,
-                    preferredSubtitleURL: chosenSubtitle?.url
+                    preferredSubtitleURL: effectiveSubtitle?.url
                         ?? selectedSubtitleURL,
-                    preferredSubtitleTrackName: chosenSubtitle?.trackName)
+                    preferredSubtitleTrackName:
+                        effectiveSubtitle?.trackName)
             }
         }
     }
@@ -1553,6 +1879,7 @@ struct DetailView: View {
             }
         }
         .buttonStyle(.plain)
+        .focused($focusedStreamID, equals: ranked.id)
         // Debrid rows stay focusable even without a provider so a
         // tap explains how to enable it instead of dead-ending.
         .disabled(!stream.isPlayable && !stream.isDebridResolvable)
@@ -1627,8 +1954,10 @@ struct DetailView: View {
             .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
             ?? meta.name
 
-        let preferred = store.settings.preferredSubtitleLanguage
-        let subtitle = subtitles.first {
+        let preferred = store.serverMemory(metaID: preview.id)?
+            .subtitleLanguage
+            ?? store.settings.preferredSubtitleLanguage
+        let subtitle = effectiveSubtitle ?? subtitles.first {
             $0.lang.lowercased().hasPrefix(preferred.lowercased())
         } ?? subtitles.first
 
@@ -1719,7 +2048,11 @@ struct DetailView: View {
 
     @MainActor
     private func loadStreams() async {
-        guard !store.enabledAddons.isEmpty else { return }
+        guard !store.enabledAddons.isEmpty else {
+            pendingAutoPlayNext = false
+            pendingStreamFocus = false
+            return
+        }
         isLoadingStreams = true
         defer { isLoadingStreams = false }
         let client = AddonClient()
@@ -1744,7 +2077,14 @@ struct DetailView: View {
             pendingAutoPlayNext = false
             if let best = bestStream {
                 playStream(best.stream, addonName: best.addonName)
+            } else {
+                // Nothing auto-qualifies: land focus in the
+                // source list so the episode press still ends
+                // somewhere useful.
+                focusStreamList()
             }
+        } else if pendingStreamFocus {
+            focusStreamList()
         }
     }
 }
@@ -1804,7 +2144,7 @@ struct DetailPillLabel: View {
             .lineLimit(1)
             .minimumScaleFactor(0.8)
             .padding(.horizontal, 28)
-            .padding(.vertical, 16)
+            .frame(minWidth: 360, minHeight: 76)
             .background(
                 Capsule().fill(isFocused ? palette.focusFillColor
                                : palette.surface))
