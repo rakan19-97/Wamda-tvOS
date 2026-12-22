@@ -3590,7 +3590,7 @@ extension SettingsView {
     // MARK: Popup building blocks
 
     @ViewBuilder
-    func choicePopup(_ arabic: String, _ english: String,
+    fileprivate func choicePopup(_ arabic: String, _ english: String,
                      _ options: [SettingsChoice]) -> some View {
         popupTitle(arabic, english)
         ForEach(Array(options.enumerated()), id: \.offset) { _, option in

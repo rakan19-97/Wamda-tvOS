@@ -789,7 +789,7 @@ struct CustomizationSettings: Codable, Hashable {
         language = c.tolerant(AppLanguage.self, forKey: .language, default: d.language)
         theme = c.tolerant(AppTheme.self, forKey: .theme, default: d.theme)
         accentHex = c.tolerant(String.self, forKey: .accentHex, default: d.accentHex)
-        backgroundHex = c.tolerant(String.self, forKey: .backgroundHex, default: d.backgroundHex)
+        backgroundHex = c.tolerantOptional(String.self, forKey: .backgroundHex)
         navigationStyle = c.tolerant(NavigationStyle.self, forKey: .navigationStyle, default: d.navigationStyle)
         posterShape = c.tolerant(PosterShape.self, forKey: .posterShape, default: d.posterShape)
         posterSize = c.tolerant(PosterSize.self, forKey: .posterSize, default: d.posterSize)

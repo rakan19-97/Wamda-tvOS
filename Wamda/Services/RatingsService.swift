@@ -176,13 +176,14 @@ enum RatingsService {
                                     store: AppStore) async
         -> [TitleRating] {
         let settings = store.settings
+        let traktConnected = store.trakt.isConnected
         // Only fetch linked + enabled services, in parallel.
         // Trakt accepts tmdb: ids too, so pass the meta id; OMDb
         // needs an IMDb id, resolved from imdb_id / tt… id / TMDB
         // external_ids (item 33: tmdb-keyed titles previously got
         // no RT/Metacritic at all).
         async let traktRating: TitleRating? = {
-            guard settings.showTraktRating, store.trakt.isConnected,
+            guard settings.showTraktRating, traktConnected,
                   let percent = await store.trakt
                     .fetchCommunityRating(metaID: meta.id,
                                           type: meta.type)
