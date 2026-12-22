@@ -438,6 +438,8 @@ struct MetaDetail: Codable, Hashable {
         case imdbID = "imdb_id"
         // Decode-only alternate credit containers.
         case credits
+        case actors, directors, links
+        case castMembers = "cast_members"
         case appExtras = "app_extras"
         case overview, synopsis, title
     }
@@ -655,36 +657,83 @@ struct MetaCastCredit: Codable, Hashable, Identifiable {
     private struct RawCredit: Decodable {
         var name: String?
         var character: String?
+        var characterName: String?
         var role: String?
         var job: String?
         var photo: String?
         var profilePath: String?
+        var profile: String?
+        var profileURL: String?
         var image: String?
+        var imageURL: String?
+        var picture: String?
+        var img: String?
+        var thumbnail: String?
+        var headshot: String?
         var avatar: String?
+        var avatarURL: String?
         var poster: String?
         var photoURL: String?
+        /// Some add-ons nest the person: {"person": {"name": …,
+        /// "profile_path": …}, "character": …}.
+        var person: RawPerson?
+
+        struct RawPerson: Decodable {
+            var name: String?
+            var profilePath: String?
+            var profile: String?
+            var image: String?
+            var photo: String?
+            enum CodingKeys: String, CodingKey {
+                case name, profile, image, photo
+                case profilePath = "profile_path"
+            }
+        }
 
         enum CodingKeys: String, CodingKey {
             case name, character, role, job, photo, image, avatar
-            case poster
+            case poster, profile, picture, img, thumbnail, headshot
+            case person
+            case characterName = "character_name"
             case profilePath = "profile_path"
+            case profileURL = "profile_url"
+            case imageURL = "image_url"
+            case avatarURL = "avatar_url"
             case photoURL = "photo_url"
         }
 
+        var resolvedName: String? { name ?? person?.name }
+        var resolvedRole: String? {
+            character ?? characterName ?? role ?? job
+        }
         var resolvedPhoto: String? {
             MetaCastCredit.normalizedPhotoURL(
-                photo ?? photoURL ?? profilePath ?? image
-                    ?? avatar ?? poster)
+                photo ?? photoURL ?? profilePath ?? profile
+                    ?? profileURL ?? person?.profilePath
+                    ?? person?.photo ?? person?.profile
+                    ?? person?.image ?? image ?? imageURL
+                    ?? picture ?? img ?? thumbnail ?? headshot
+                    ?? avatar ?? avatarURL ?? poster)
         }
+    }
+
+    /// Stremio `links` entries (Cinemeta): cast/directors are
+    /// name-only links with a category, no photo field at all.
+    private struct RawLink: Decodable {
+        var name: String?
+        var category: String?
     }
 
     private struct RawCredits: Decodable {
         var cast: [RawCredit]?
         var crew: [RawCredit]?
+        var actors: [RawCredit]?
+        var directors: [RawCredit]?
     }
 
     private struct RawAppExtras: Decodable {
         var cast: [RawCredit]?
+        var actors: [RawCredit]?
         var directors: [RawCredit]?
         var director: [RawCredit]?
     }
@@ -699,17 +748,18 @@ struct MetaCastCredit: Codable, Hashable, Identifiable {
     ) -> [MetaCastCredit] {
         var ordered: [MetaCastCredit] = []
         func add(_ raw: RawCredit, isDirector: Bool) {
-            guard let name = raw.name?
+            guard let name = raw.resolvedName?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
                   !name.isEmpty else { return }
             let credit = MetaCastCredit(
                 name: name,
-                role: raw.character ?? raw.role ?? raw.job
+                role: raw.resolvedRole
                     ?? (isDirector ? "إخراج" : nil),
                 photoURL: raw.resolvedPhoto,
                 isDirector: isDirector)
             if let index = ordered.firstIndex(where: {
-                $0.name == name && $0.isDirector == isDirector
+                $0.name.lowercased() == name.lowercased()
+                    && $0.isDirector == isDirector
             }) {
                 // Keep the richer entry (photo/role) per person.
                 if ordered[index].photoURL == nil {
@@ -737,7 +787,9 @@ struct MetaCastCredit: Codable, Hashable, Identifiable {
             for raw in extras.directors ?? extras.director ?? [] {
                 add(raw, isDirector: true)
             }
-            for raw in extras.cast ?? [] { add(raw, isDirector: false) }
+            for raw in extras.cast ?? extras.actors ?? [] {
+                add(raw, isDirector: false)
+            }
         }
         if let credits = c.tolerantOptional(RawCredits.self,
                                             forKey: .credits) {
@@ -745,7 +797,50 @@ struct MetaCastCredit: Codable, Hashable, Identifiable {
             where (raw.job ?? "").lowercased() == "director" {
                 add(raw, isDirector: true)
             }
-            for raw in credits.cast ?? [] { add(raw, isDirector: false) }
+            for raw in credits.directors ?? [] {
+                add(raw, isDirector: true)
+            }
+            for raw in credits.cast ?? credits.actors ?? [] {
+                add(raw, isDirector: false)
+            }
+        }
+        for raw in c.tolerantLossy([RawCredit].self,
+                                   forKey: .directors) {
+            add(raw, isDirector: true)
+        }
+        for raw in c.tolerantLossy([RawCredit].self,
+                                   forKey: .actors) {
+            add(raw, isDirector: false)
+        }
+        for raw in c.tolerantLossy([RawCredit].self,
+                                   forKey: .castMembers) {
+            add(raw, isDirector: false)
+        }
+        // Cinemeta-style links: names only, last resort before
+        // the plain name lists (TMDB fills photos later).
+        for link in c.tolerantLossy([RawLink].self, forKey: .links) {
+            let category = (link.category ?? "").lowercased()
+            let isDirector = category.contains("director")
+            guard isDirector || category.contains("actor")
+                    || category.contains("cast"),
+                  let name = link.name?.trimmingCharacters(
+                    in: .whitespacesAndNewlines),
+                  !name.isEmpty,
+                  !ordered.contains(where: {
+                      $0.name.lowercased() == name.lowercased()
+                          && $0.isDirector == isDirector
+                  }) else { continue }
+            let credit = MetaCastCredit(
+                name: name,
+                role: isDirector ? "إخراج" : nil,
+                photoURL: nil, isDirector: isDirector)
+            if isDirector {
+                ordered.insert(credit, at: min(
+                    ordered.filter(\.isDirector).count,
+                    ordered.count))
+            } else {
+                ordered.append(credit)
+            }
         }
         for raw in c.tolerantLossy([RawCredit].self, forKey: .cast) {
             add(raw, isDirector: false)
@@ -785,6 +880,14 @@ struct MetaCastCredit: Codable, Hashable, Identifiable {
         if raw.hasPrefix("//") { return "https:" + raw }
         if raw.hasPrefix("/") {
             return "https://image.tmdb.org/t/p/w185" + raw
+        }
+        // Bare host/path or bare TMDB filename ("/abc.jpg" with
+        // the slash stripped by some add-ons).
+        if raw.contains("/") {
+            return "https://" + raw
+        }
+        if raw.contains(".") {
+            return "https://image.tmdb.org/t/p/w185/" + raw
         }
         return nil
     }

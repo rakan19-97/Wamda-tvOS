@@ -593,7 +593,12 @@ struct PlayerView: View {
     @State private var controlsVisible = true
     @State private var controlsHideTask: Task<Void, Never>?
     @State private var togglePlayNonce = 0
-    @State private var badgeVisibleUntil = Date.distantPast
+    // Smooth exit (Infuse-like): fade to black first, tear
+    // the engine down under the black, then dismiss — see
+    // exitPlayer. isExiting also locks out chrome/failure
+    // handling once the exit starts.
+    @State private var isExiting = false
+    @State private var remuxStopNonce = 0
     @FocusState private var hiddenAnchorFocused: Bool
     @FocusState private var skipButtonFocused: Bool
 
@@ -663,9 +668,16 @@ struct PlayerView: View {
                         },
                         onProgress: recordProgress,
                         onFailure: { handleFailure(of: .remux) },
-                        onNextEpisode: onNextEpisode,
-                        onPreviousEpisode: onPreviousEpisode,
-                        onClose: { dismiss() },
+                        stopNonce: remuxStopNonce,
+                        onNextEpisode: onNextEpisode.map {
+                            next in { exitPlayer(next) }
+                        },
+                        onPreviousEpisode:
+                            onPreviousEpisode.map {
+                                previous in
+                                { exitPlayer(previous) }
+                            },
+                        onClose: { exitPlayer { dismiss() } },
                         onStats: { stats = $0 }
                     )
                     .ignoresSafeArea()
@@ -713,7 +725,6 @@ struct PlayerView: View {
             }
             skipSegmentOverlay
             subtitleSyncToast
-            dolbyBadge
             toolsOverlay
                 .opacity(controlsVisible ? 1 : 0)
                 .focusable(controlsVisible)
@@ -728,7 +739,17 @@ struct PlayerView: View {
                 finishTimeBadge
                     .opacity(controlsVisible ? 1 : 0)
             }
-            if let failureMessage {
+            // Exit fade: picture + chrome dissolve to black
+            // over 0.25 s before teardown/dismissal, so
+            // leaving an episode never cuts abruptly to a
+            // black hang (see exitPlayer).
+            Color.black
+                .ignoresSafeArea()
+                .opacity(isExiting ? 1 : 0)
+                .animation(.easeInOut(duration: 0.25),
+                           value: isExiting)
+                .allowsHitTesting(false)
+            if let failureMessage, !isExiting {
                 VStack {
                     Text(failureMessage)
                         .font(.system(size: 27, weight: .semibold))
@@ -755,21 +776,15 @@ struct PlayerView: View {
             if engine == .remux { togglePlayNonce += 1 }
         }
         .onExitCommand {
+            guard !isExiting else { return }
             if showTools || controlsVisible {
                 hideControls()
             } else {
-                dismiss()
+                exitPlayer { dismiss() }
             }
         }
         .onChange(of: isPaused) { paused in
             if paused { showControls() }
-        }
-        .onChange(of: stats.hdrLabel) { label in
-            // Dolby/HDR pill greets for a few seconds when the
-            // format becomes known, then follows the controls.
-            if !label.isEmpty {
-                badgeVisibleUntil = Date().addingTimeInterval(5)
-            }
         }
         .onChange(of: activeSkipSegment?.kind) { kind in
             // Platform behaviour: focus lands on تخطي when it
@@ -838,6 +853,8 @@ struct PlayerView: View {
     /// explain instead of looping. Manual preference is respected first,
     /// fallback only happens on an actual load failure.
     private func handleFailure(of failed: PlayerEngineKind) {
+        // Never resurrect/swap engines mid-exit.
+        guard !isExiting else { return }
         guard !didFallback else {
             failureMessage = store.tr(
                 "تعذّر تشغيل هذا الرابط بالمشغّلين. جرّب رابطًا آخر أو تحقق من الشبكة — ملفات الريمكس الثقيلة تحتاج اتصالًا سلكيًا سريعًا.",
@@ -854,11 +871,53 @@ struct PlayerView: View {
     }
 
 
+    /// Smooth episode exit, Infuse-style — order matters:
+    ///   1. Pause immediately (audio stops now, last frame
+    ///      freezes) and lock the chrome out.
+    ///   2. Fade picture + chrome to black over 0.25 s.
+    ///      The old path dismissed instantly (or, from the
+    ///      remux close button, stopped the engine first),
+    ///      so the surface cut to black and hung there
+    ///      while teardown + the TV's Match Content mode
+    ///      switch ran on screen.
+    ///   3. Only once black: tear the engine down (remux
+    ///      stop / native item release) so the display-
+    ///      criteria restore starts under the black cover.
+    ///   4. Dismiss with animations disabled — no cover
+    ///      slide over black; the detail page is simply
+    ///      there when the mode switch settles.
+    /// `action` is dismiss, or next/previous episode (which
+    /// closes this player the same way). Re-entry is locked.
+    private func exitPlayer(_ action: @escaping () -> Void) {
+        guard !isExiting else { return }
+        controlsHideTask?.cancel()
+        showTools = false
+        controlsVisible = false
+        pausePlayback()
+        withAnimation(.easeInOut(duration: 0.25)) {
+            isExiting = true
+        }
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.27) {
+            nativeController.teardown()
+            remuxStopNonce += 1
+            // One runloop with the black cover still up so
+            // teardown/criteria-restore starts before the
+            // cover goes away, then dismiss unanimated.
+            DispatchQueue.main.async {
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { action() }
+            }
+        }
+    }
+
     // MARK: Controls chrome (auto-hide / Menu)
 
     /// Show controls + time indicator and (re)start the hide timer.
     /// Called on entry, any remote press, and every control action.
     private func showControls() {
+        guard !isExiting else { return }
         // One focus owner: chrome APPEARING releases the hidden
         // anchor / skip-button focus so the transport's
         // play/pause is the only highlighted control. (Only on
@@ -895,46 +954,13 @@ struct PlayerView: View {
     }
 
     /// Native path has no host-visible video-format publisher, so
-    /// the badge label comes from the parsed stream title; the
-    /// remux path reports the real presented format instead.
+    /// the stats-overlay format label comes from the parsed
+    /// stream title; the remux path reports the real presented
+    /// format instead. (No Dolby/HDR badge is drawn over
+    /// playback — format lives in the stats overlay only.)
     private static func nativeHDRHint(_ stream: AddonStream) -> String {
         let info = StreamParser.parse(stream)
         return info.hdr.isHDR ? info.hdr.label : ""
-    }
-
-    /// Item 30: small professional pill, physical top-right in both
-    /// languages, shown while DV/HDR is active — briefly on format
-    /// detection, then together with the controls. HDR10+ presents
-    /// as its HDR10 base layer on the LG C2, so it is labelled so.
-    @ViewBuilder
-    private var dolbyBadge: some View {
-        let label = stats.hdrLabel == "HDR10+"
-            ? "HDR10" : stats.hdrLabel
-        if !label.isEmpty,
-           controlsVisible || Date() < badgeVisibleUntil {
-            VStack {
-                HStack {
-                    Spacer()
-                    // 30-1: small black capsule, text only.
-                    Text(label)
-                        .font(.system(size: 23, weight: .semibold))
-                        .tracking(0.4)
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 9)
-                        .background(Color.black.opacity(0.82))
-                        .overlay(Capsule().stroke(
-                            Color.white.opacity(0.22), lineWidth: 1))
-                    .clipShape(Capsule())
-                }
-                Spacer()
-            }
-            .padding(.horizontal, 90)
-            .padding(.top, 60)
-            .environment(\.layoutDirection, .leftToRight)
-            .allowsHitTesting(false)
-            .transition(.opacity)
-        }
     }
 
     // MARK: Skip segments (المقدمة / الملخص / النهاية)
@@ -1139,7 +1165,15 @@ struct PlayerView: View {
 
     private func applySkip(_ segment: SkipSegment, automatic: Bool,
                            forceNextEpisode: Bool = false) {
-        showControls()
+        // Outro -> next episode exits smoothly (fade +
+        // teardown); showing the chrome first would flash it
+        // over the fade, so only manual in-episode skips do.
+        let exitsToNext = segment.kind == .outro
+            && (automatic || forceNextEpisode)
+            && request.hasNextEpisode
+            && store.settings.showNextEpisode
+            && onNextEpisode != nil
+        if !exitsToNext { showControls() }
         if automatic {
             guard !autoSkippedSegments.contains(segment.kind)
             else { return }
@@ -1153,7 +1187,7 @@ struct PlayerView: View {
            store.settings.showNextEpisode,
            let onNextEpisode {
             if !automatic { learnSkip(segment) }
-            onNextEpisode()
+            exitPlayer(onNextEpisode)
             return
         }
         if !automatic { learnSkip(segment) }
@@ -1643,14 +1677,18 @@ struct PlayerView: View {
                                         "Previous Episode"),
                         symbol: "backward.end.fill",
                         enabled: onPreviousEpisode != nil) {
-                        onPreviousEpisode?()
+                        if let onPreviousEpisode {
+                            exitPlayer(onPreviousEpisode)
+                        }
                     }
                     episodeChromeButton(
                         title: store.tr("الحلقة التالية",
                                         "Next Episode"),
                         symbol: "forward.end.fill",
                         enabled: onNextEpisode != nil) {
-                        onNextEpisode?()
+                        if let onNextEpisode {
+                            exitPlayer(onNextEpisode)
+                        }
                     }
                 }
                 Spacer()
@@ -2058,6 +2096,15 @@ final class NativePlaybackController: ObservableObject {
         player?.pause()
     }
 
+    /// Exit teardown, run under the exit fade before
+    /// dismissal: pause + release the item so AVKit starts
+    /// restoring display criteria while the screen is
+    /// already black, not after the cover is gone.
+    func teardown() {
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+    }
+
     func seek(to seconds: Double) {
         player?.seek(to: CMTime(seconds: seconds,
                                 preferredTimescale: 600))
@@ -2098,8 +2145,8 @@ final class NativePlaybackController: ObservableObject {
 struct NativePlayerView: UIViewControllerRepresentable {
     let url: URL
     var headers: [String: String] = [:]
-    /// Parsed DV/HDR label for the badge (AVKit exposes no
-    /// presented-format publisher to the host).
+    /// Parsed DV/HDR label for the stats overlay (AVKit
+    /// exposes no presented-format publisher to the host).
     var hdrHintLabel: String = ""
     var startPosition: Double = 0
     var controller: NativePlaybackController? = nil
@@ -2328,6 +2375,9 @@ struct RemuxPlayerView: View {
     var onSubtitleTracks: ([String], String?) -> Void = { _, _ in }
     var onProgress: (Double, Double) -> Void = { _, _ in }
     var onFailure: () -> Void = {}
+    /// Host exit teardown: bump to stop the engine (under
+    /// the host's exit fade, before dismissal).
+    var stopNonce: Int = 0
     /// Episode controls (nil = no such episode, button disabled).
     var onNextEpisode: (() -> Void)? = nil
     var onPreviousEpisode: (() -> Void)? = nil
@@ -2367,6 +2417,18 @@ struct RemuxPlayerView: View {
     @State private var scrubCommitTask: Task<Void, Never>?
     @StateObject private var thumbnailProvider =
         SeekThumbnailProvider()
+    /// Engine stopped once per presentation: the host exit
+    /// teardown stops it under the fade; onDisappear must
+    /// not stop it AGAIN during dismissal (a second heavy
+    /// stop on the dismissal frame was part of the black
+    /// hang). Engine-fallback disappearance still stops.
+    @State private var didStopEngine = false
+
+    private func stopEngineOnce() {
+        guard !didStopEngine else { return }
+        didStopEngine = true
+        engine?.stop()
+    }
 
     /// What the time bar / labels show: the scrub target while
     /// scrubbing, otherwise the live playhead.
@@ -2445,10 +2507,13 @@ struct RemuxPlayerView: View {
                     .onChange(of: subtitleSelectionNonce) { _ in
                         applySubtitleSelection(engine)
                     }
+                    .onChange(of: stopNonce) { _ in
+                        stopEngineOnce()
+                    }
                     .onDisappear {
                         scrubCommitTask?.cancel()
                         thumbnailProvider.cancel()
-                        engine.stop()
+                        stopEngineOnce()
                     }
             }
 
@@ -2695,11 +2760,13 @@ struct RemuxPlayerView: View {
                 .foregroundColor(.white)
                 .lineLimit(1)
                 .shadow(color: .black.opacity(0.8), radius: 8, y: 2)
-            // DV/HDR format now shows as the host's small top-right
-            // pill (item 30), not an accent block beside the title.
+            // No DV/HDR badge over playback (stats overlay
+            // only), and no accent block beside the title.
             Spacer()
             Button {
-                engine?.stop()
+                // Host fades to black, THEN stops the engine
+                // and dismisses. Stopping here first cut the
+                // surface to black and hung on it.
                 onClose()
             } label: {
                 Image(systemName: "xmark.circle.fill")

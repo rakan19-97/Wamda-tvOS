@@ -546,15 +546,19 @@ struct DetailView: View {
         if let year = meta.displayYear, !year.isEmpty {
             parts.append(year)
         }
-        // IMDb lives in the ratings boxes when they are shown;
-        // only repeat it here when no IMDb box is present, so it
-        // never appears twice on the page.
-        if let rating = meta.imdbRating,
-           !ratings.contains(where: { $0.source == .imdb }) {
-            parts.append("IMDb "
-                         + String(format: "%.1f", rating.value))
-        }
+        // IMDb renders as a yellow star beside this line
+        // (metaLineIMDb), only when no IMDb ratings box is
+        // present, so it never appears twice on the page.
         return parts.joined(separator: "  •  ")
+    }
+
+    /// IMDb value for the meta line's yellow star, when the
+    /// ratings boxes don't already carry IMDb.
+    private var metaLineIMDb: String? {
+        guard let rating = meta.imdbRating,
+              !ratings.contains(where: { $0.source == .imdb })
+        else { return nil }
+        return String(format: "%.1f", rating.value)
     }
 
     /// Director / status / certification when the add-on sent
@@ -590,16 +594,22 @@ struct DetailView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 1320, alignment: .leading)
 
-            if !metaLine.isEmpty {
-                Text(metaLine)
-                    .font(.system(size: 29, weight: .semibold))
-                    .foregroundColor(Color.white.opacity(0.92))
-                    // Item 26 (settled): genre • duration • year
-                    // on ONE line, like the reference image.
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: 1320, alignment: .leading)
+            if !metaLine.isEmpty || metaLineIMDb != nil {
+                HStack(spacing: 18) {
+                    if !metaLine.isEmpty {
+                        Text(metaLine)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                    if let metaLineIMDb {
+                        IMDbStarRating(text: metaLineIMDb,
+                                       size: 29)
+                    }
+                }
+                .font(.system(size: 29, weight: .semibold))
+                .foregroundColor(Color.white.opacity(0.92))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 1320, alignment: .leading)
             }
             if let secondaryMetaLine {
                 Text(secondaryMetaLine)
@@ -654,10 +664,8 @@ struct DetailView: View {
                                 VStack(spacing: 10) {
                                     PosterImage(
                                         urlString: person.photoURL,
-                                        title: person.name,
-                                        qualityOverride:
-                                            detailQuality,
-                                        maxPixelSize: 400)
+                                        title: "",
+                                        maxPixelSize: 300)
                                         .frame(width: 96,
                                                height: 96)
                                         .clipShape(Circle())
@@ -1444,10 +1452,13 @@ struct DetailView: View {
                                 VStack(spacing: 12) {
                                     PosterImage(
                                         urlString: person.photoURL,
-                                        title: person.name,
-                                        qualityOverride: detailQuality,
-                                        maxPixelSize: 600)
-                                        .frame(width: 220, height: 300)
+                                        title: "",
+                                        maxPixelSize: 520)
+                                        .frame(
+                                            width: WamdaMetrics
+                                                .castCardWidth,
+                                            height: WamdaMetrics
+                                                .castCardHeight)
                                         .cornerRadius(18)
                                     Text(person.name)
                                         .font(.system(size: 26,
@@ -1471,7 +1482,8 @@ struct DetailView: View {
                                             .multilineTextAlignment(.center)
                                     }
                                 }
-                                .frame(width: 230)
+                                .frame(width: WamdaMetrics
+                                    .castCardWidth)
                                 .padding(6)
                                 }
                             }

@@ -15,38 +15,93 @@ enum DiscoveryService {
 
     // MARK: Cast & crew
 
+    /// Source-first, photos always: add-on credits win when
+    /// they carry photos; any missing photo/role/person-id is
+    /// filled from TMDB (user key) by name; name-only
+    /// placeholders are the LAST resort, only when neither the
+    /// source nor TMDB produced a photo. (The old code returned
+    /// name-only source credits immediately, so the TMDB
+    /// fallback never ran for Cinemeta-style metas.)
     @MainActor
     static func cast(for detail: MetaDetail) async -> [PersonCredit] {
-        if !detail.castCredits.isEmpty {
-            return detail.castCredits.map(PersonCredit.init)
+        var people = detail.castCredits.map(PersonCredit.init)
+        if people.isEmpty {
+            for name in detail.director?.values ?? [] {
+                people.append(PersonCredit(
+                    name: name, role: "إخراج", isDirector: true))
+            }
+            for name in detail.cast?.values ?? [] {
+                people.append(PersonCredit(name: name, role: nil))
+            }
         }
-        if let credits = await tmdbCredits(for: detail), !credits.isEmpty {
-            return credits
+        let needsPhotos = people.isEmpty
+            || people.contains { $0.photoURL == nil }
+        guard needsPhotos,
+              let tmdb = await tmdbCredits(for: detail),
+              !tmdb.isEmpty else { return people }
+        if people.isEmpty { return tmdb }
+        // Fill gaps by (case-insensitive) name, keep source
+        // order/spelling; TMDB-only people append after.
+        var byName: [String: PersonCredit] = [:]
+        for person in tmdb {
+            byName[person.name.lowercased()] = person
         }
-        var people: [PersonCredit] = []
-        for name in detail.director?.values ?? [] {
-            people.append(PersonCredit(name: name, role: "إخراج",
-                                       isDirector: true))
+        var seen = Set<String>()
+        for index in people.indices {
+            let key = people[index].name.lowercased()
+            seen.insert(key)
+            guard let match = byName[key] else { continue }
+            if people[index].photoURL == nil {
+                people[index].photoURL = match.photoURL
+            }
+            if people[index].role == nil
+                || people[index].role == "إخراج" {
+                if let role = match.role, !match.isDirector {
+                    people[index].role = role
+                }
+            }
+            if people[index].tmdbPersonID == nil {
+                people[index].tmdbPersonID = match.tmdbPersonID
+            }
         }
-        for name in detail.cast?.values ?? [] {
-            people.append(PersonCredit(name: name, role: nil))
+        for person in tmdb
+        where !seen.contains(person.name.lowercased()) {
+            people.append(person)
         }
-        return people
+        // Directors first, then cast in source/TMDB order.
+        return people.filter(\.isDirector)
+            + people.filter { !$0.isDirector }
     }
 
     private static func tmdbCredits(for detail: MetaDetail) async
         -> [PersonCredit]? {
         guard let token = tmdbToken(),
               let tmdbID = await resolveTMDBID(
-                metaID: detail.id, type: detail.type, token: token)
+                metaID: detail.resolvedIMDbID ?? detail.id,
+                type: detail.type, token: token)
         else { return nil }
         let kind = detail.type == "series" ? "tv" : "movie"
+        // Series: aggregate_credits carries the full cast with
+        // roles[]; plain /credits on TV is often near-empty.
+        let endpoint = kind == "tv"
+            ? "aggregate_credits" : "credits"
         guard let json = await tmdbGET(
-            path: "/\(kind)/\(tmdbID)/credits", token: token)
+            path: "/\(kind)/\(tmdbID)/\(endpoint)", token: token)
         else { return nil }
+        func jobs(_ member: [String: Any]) -> [String] {
+            if let job = member["job"] as? String { return [job] }
+            return (member["jobs"] as? [[String: Any]] ?? [])
+                .compactMap { $0["job"] as? String }
+        }
+        func character(_ member: [String: Any]) -> String? {
+            if let value = member["character"] as? String,
+               !value.isEmpty { return value }
+            let roles = member["roles"] as? [[String: Any]] ?? []
+            return roles.first?["character"] as? String
+        }
         var people: [PersonCredit] = []
         for member in (json["crew"] as? [[String: Any]] ?? [])
-        where (member["job"] as? String) == "Director" {
+        where jobs(member).contains("Director") {
             guard let name = member["name"] as? String else { continue }
             people.append(PersonCredit(
                 name: name, role: "إخراج",
@@ -58,7 +113,7 @@ enum DiscoveryService {
             guard let name = member["name"] as? String else { continue }
             people.append(PersonCredit(
                 name: name,
-                role: member["character"] as? String,
+                role: character(member),
                 photoURL: profileURL(member["profile_path"] as? String),
                 tmdbPersonID: (member["id"] as? NSNumber)?.intValue))
         }
@@ -301,6 +356,7 @@ enum DiscoveryService {
             return collected.sorted { $0.0 < $1.0 }
         }
         let found = results.first { $0.1 != nil }?.1 ?? nil
+        if trailerCache.count > 60 { trailerCache.removeAll() }
         trailerCache[key] = found
         return found
     }
@@ -317,7 +373,8 @@ enum DiscoveryService {
     static func resolveTMDBID(metaID: String, type: String,
                                       token: String) async -> Int? {
         if metaID.hasPrefix("tmdb:") {
-            return Int(metaID.dropFirst(5))
+            return Int(metaID.dropFirst(5)
+                .split(separator: ":").first ?? "")
         }
         guard metaID.hasPrefix("tt"),
               let json = await tmdbGET(
@@ -659,6 +716,7 @@ enum TrailerService {
             info = await tmdbTrailer(metaID: detail.id,
                                      type: detail.type)
         }
+        if cache.count > 60 { cache.removeAll() }
         cache[key] = info
         return info
     }

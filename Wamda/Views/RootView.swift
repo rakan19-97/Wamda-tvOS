@@ -148,6 +148,20 @@ struct WamdaScaleFocusButtonStyle: ButtonStyle {
 /// under a translucent sidebar or the glass top-bar pill.
 /// Non-Home sections are inset clear of the chrome; Home insets
 /// only its rows/text via `wamdaLeadingChromeInset`.
+/// Screensaver idle clock. A reference box, NOT @State:
+/// writing @State lastInteraction on every focus move
+/// invalidated the whole RootView body (every section)
+/// on each remote press — heavy with use and a direct
+/// cause of cursor lag. Writes here publish nothing.
+/// (Main-thread only by construction: RootView body/task.)
+final class IdleTracker {
+    private(set) var lastInteraction = Date()
+    func note() { lastInteraction = Date() }
+    var idleSeconds: TimeInterval {
+        Date().timeIntervalSince(lastInteraction)
+    }
+}
+
 struct RootView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.scenePhase) private var scenePhase
@@ -158,7 +172,7 @@ struct RootView: View {
     /// of exiting the app.
     @State private var navPath = NavigationPath()
     // Screensaver idle tracking + auto-theme minute tick
-    @State private var lastInteraction = Date()
+    @State private var idle = IdleTracker()
     @State private var screensaverActive = false
     @State private var minuteTick = 0
     /// قائمتي nav highlight pulse, fired when a flown poster
@@ -435,7 +449,7 @@ struct RootView: View {
                     soundEnabled: store.settings.splashSoundEnabled
                 ) {
                     splashDone = true
-                    lastInteraction = Date()
+                    idle.note()
                     // After the splash: «من يشاهد؟» over Home
                     // (item 20), once per launch. Dismissing
                     // it lands focus on the Home banner.
@@ -473,7 +487,7 @@ struct RootView: View {
             // screen (items 9/10).
             ScreensaverPostersView {
                 screensaverActive = false
-                lastInteraction = Date()
+                idle.note()
                 // Restore focus to the current section's chrome
                 // item, never the default first item (Home).
                 chromeFocus = section.rawValue
@@ -490,19 +504,27 @@ struct RootView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 ticks += 1
-                if ticks % 10 == 0 { minuteTick += 1 }
+                // Auto-theme boundary only needs a minute tick
+                // (was every 10 s, recomputing the whole root).
+                if ticks % 60 == 0 { minuteTick += 1 }
                 if let focused = Self.currentFocusedItem() {
                     let id = ObjectIdentifier(focused)
                     if id != lastFocusedID {
                         lastFocusedID = id
-                        lastInteraction = Date()
+                        idle.note()
                     }
                 }
                 let minutes = store.settings.screensaverMinutes
-                if minutes > 0, !screensaverActive,
-                   screensaverAllowed,
-                   Date().timeIntervalSince(lastInteraction)
-                       >= Double(minutes) * 60 {
+                if minutes <= 0 || screensaverActive
+                    || !screensaverAllowed {
+                    // Time in Settings/Search/playback/sheets
+                    // must NOT count toward idle: it used to
+                    // keep aging while the screensaver was
+                    // blocked, then fire seconds after leaving
+                    // Settings — ignoring the 2-minute setting.
+                    idle.note()
+                } else if idle.idleSeconds
+                            >= Double(minutes) * 60 {
                     screensaverActive = true
                 }
             }
@@ -511,7 +533,7 @@ struct RootView: View {
         // section switches, push/pop, playback start/stop,
         // sheets, guest mode, returning to the app.
         .onChange(of: section) { _, newSection in
-            lastInteraction = Date()
+            idle.note()
             // The user took control of navigation: Home must
             // not claim its launch focus later and yank focus
             // out of the chrome when they return.
@@ -521,16 +543,16 @@ struct RootView: View {
             }
         }
         .onChange(of: navPath.count) { _, _ in
-            lastInteraction = Date()
+            idle.note()
         }
         .onChange(of: store.isPlaybackActive) { _, active in
             if active {
                 screensaverActive = false
             }
-            lastInteraction = Date()
+            idle.note()
         }
         .onChange(of: showProfileSwitcher) { _, shown in
-            lastInteraction = Date()
+            idle.note()
             if !shown {
                 // Sheet dismissal returns focus to the profile
                 // button that opened it (guest-mode exit focus,
@@ -544,7 +566,7 @@ struct RootView: View {
             }
         }
         .onChange(of: store.pinChallenge?.id) { _, challengeID in
-            lastInteraction = Date()
+            idle.note()
             if challengeID == nil, pendingHomeFocusAfterPIN {
                 pendingHomeFocusAfterPIN = false
                 focusHomeAfterLaunchPicker()
@@ -569,7 +591,7 @@ struct RootView: View {
             }
         }
         .onChange(of: store.isGuestMode) { _, isGuest in
-            lastInteraction = Date()
+            idle.note()
             if isGuest {
                 // The exit button must be reachable the moment
                 // guest mode starts (item 1): land focus on it
@@ -585,14 +607,17 @@ struct RootView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
-                lastInteraction = Date()
+                idle.note()
             }
+        }
+        .onChange(of: store.settings.screensaverMinutes) {
+            _, _ in idle.note()
         }
         .onReceive(NotificationCenter.default.publisher(
             for: .wamdaFocusChrome)) { _ in
             // Banner move-up lands on the current section's
             // chrome item (الرئيسية on Home, in every style).
-            lastInteraction = Date()
+            idle.note()
             // Un-fade first, then claim focus next runloop,
             // after Home resigns its focus, so the two
             // FocusStates never fight and focus never lands
@@ -610,7 +635,8 @@ struct RootView: View {
     /// sheet/PIN entry, or while the user is in Settings/Search
     /// (idle-on-a-setting must not yank them out — item 15).
     private var screensaverAllowed: Bool {
-        !store.isPlaybackActive
+        splashDone
+            && !store.isPlaybackActive
             && !showLaunchProfilePicker
             && !showProfileSwitcher
             && store.pinChallenge == nil
@@ -1027,48 +1053,10 @@ struct RootView: View {
         .focusSection()
     }
 
-    /// App logo: English wordmark only, no sparkle icon.
-    /// Logo lockup: golden doorway (بوابة الضوء) + bold
-    /// Wamda, vertically centred with the nav pill.
+    /// App logo: the ONE shared lockup (Components.swift),
+    /// same doorway mark as the home-screen icon.
     private var brand: some View {
-        HStack(spacing: 14) {
-            ZStack {
-                UnevenRoundedRectangle(
-                    topLeadingRadius: 24, bottomLeadingRadius: 6,
-                    bottomTrailingRadius: 6, topTrailingRadius: 24,
-                    style: .continuous)
-                    .fill(LinearGradient(
-                        colors: [Color(red: 0.98, green: 0.80,
-                                       blue: 0.35),
-                                 Color(red: 0.85, green: 0.55,
-                                       blue: 0.12)],
-                        startPoint: .top, endPoint: .bottom))
-                UnevenRoundedRectangle(
-                    topLeadingRadius: 17, bottomLeadingRadius: 4,
-                    bottomTrailingRadius: 4, topTrailingRadius: 17,
-                    style: .continuous)
-                    .fill(Color(red: 0.10, green: 0.07, blue: 0.02))
-                    .padding(6)
-                Image(systemName: "play.fill")
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundColor(Color(red: 1.0, green: 0.85,
-                                           blue: 0.45))
-                    .offset(x: 2)
-            }
-            .frame(width: 46, height: 58)
-            .shadow(color: Color(red: 0.95, green: 0.70,
-                                 blue: 0.20).opacity(0.45),
-                    radius: 12, y: 3)
-            Text("Wamda")
-                .font(store.settings.fontChoice.font(
-                    size: 44, weight: .bold))
-                .tracking(0.5)
-                .foregroundColor(.white)
-                .lineLimit(1)
-                .fixedSize()
-        }
-        .fixedSize()
-        .accessibilityLabel("Wamda")
+        WamdaLogoView(size: 44)
     }
 
     private var profileChip: some View {
@@ -1322,7 +1310,7 @@ struct RootView: View {
         withAnimation(.easeInOut(duration: 0.3)) {
             showLaunchProfilePicker = false
         }
-        lastInteraction = Date()
+        idle.note()
         if focusHome {
             focusHomeAfterLaunchPicker()
         }

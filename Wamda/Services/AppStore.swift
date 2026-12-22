@@ -102,7 +102,7 @@ final class AppStore: ObservableObject {
     /// RootView compares `idleSeconds` against
     /// `settings.screensaverMinutes`. Updates are throttled so
     /// focus churn does not republish constantly.
-    @Published private(set) var lastActivityAt = Date()
+    private(set) var lastActivityAt = Date()
     /// One-shot navigation requests (onboarding "add add-on" button):
     /// RootView/SettingsView consume and clear these.
     @Published var requestedAppSection: String?

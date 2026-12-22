@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Wamda | Wamda — personal tvOS tracking & discovery app.
 /// Ships empty: no bundled add-ons or content sources. The user connects
@@ -26,6 +27,14 @@ struct WamdaApp: App {
                 .buttonStyle(WamdaScaleFocusButtonStyle(
                     scale: 1.06))
                 .environmentObject(store)
+                .onReceive(NotificationCenter.default.publisher(
+                    for: UIApplication
+                        .didReceiveMemoryWarningNotification)
+                ) { _ in
+                    ArtworkImageCache.shared.purgeMemory()
+                    DiscoveryService.clearTrailerCache()
+                    TrailerService.clearCache()
+                }
                 .onOpenURL { url in
                     // wamda://success / wamda://error returns from Infuse.
                     store.handleExternalCallback(url)

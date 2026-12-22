@@ -1,7 +1,9 @@
 import SwiftUI
 
-/// Home screen: full-screen banner + the curated poster rows
-/// in fixed order (2026-12-22): 1 أفضل اختياراتنا،
+/// Home screen: full-screen banner + أكمل المشاهدة (Continue
+/// Watching, above everything, only when progress exists) +
+/// the curated poster rows in fixed order (2026-12-22):
+/// 1 أفضل اختياراتنا،
 /// 2 أفضل ١٠ مسلسلات، 3 أفضل ١٠ أفلام، 4 مسلسلات رائجة،
 /// 5 أفلام رائجة، 6 مسلسلات جديدة، 7 أفلام جديدة،
 /// 8 مجموعات المنصات (animated platform tiles; pressing one
@@ -14,11 +16,12 @@ import SwiftUI
 /// catalog/metadata instead of fabricating series.
 ///
 /// Layout (2026-12-22): the banner artwork fills the whole
-/// first screen (1920x1080) and extends BEHIND the first
-/// poster row — the row overlaps it in the bottom quarter
-/// (posters start ~y=824), the banner is never cut by the
-/// row starting below it. Scrolling down moves banner and
-/// rows together like one page. The banner CONTAINER is
+/// first screen and extends DOWNWARD past it (1320 tall),
+/// BEHIND the first poster row — the row overlaps it in
+/// the bottom quarter (posters start ~y=824) — and its
+/// bottom edge gradient-fades into the page background
+/// (mask + readability gradient), never a hard cut.
+/// Scrolling down moves banner and rows together like one page. The banner CONTAINER is
 /// only 704 tall in the stack (artwork overflows it,
 /// unclipped, behind the row): the old 1080 container plus
 /// a -376 negative padding on the first row left that row
@@ -170,6 +173,48 @@ struct HomeView: View {
     /// renders after them from `platformCollections`.
     private var displayRows: [DisplayRow] {
         cachedDisplayRows
+    }
+
+    /// أكمل المشاهدة: rendered ABOVE rows 1-8 (it used to be
+    /// loaded into rowItems by loadLocalRows but never drawn,
+    /// so progress never showed on Home). Data is the local
+    /// row loadLocalRows already builds — Wamda + Trakt/Infuse
+    /// progress, newest first, de-duplicated. Omitted when
+    /// empty or when the user hid the row in settings.
+    private var continueRow: DisplayRow? {
+        guard let config = visibleRows.first(
+                where: { $0.kind == .continueWatching }),
+              let items = rowItems[config.id],
+              !items.isEmpty else { return nil }
+        return DisplayRow(
+            id: config.id,
+            title: store.tr("أكمل المشاهدة",
+                            "Continue Watching"),
+            items: items)
+    }
+
+    /// Saved progress per continue item, for the bar under
+    /// each poster (continueItems first, legacy library
+    /// progress as the fallback loadLocalRows merged in).
+    private var continueProgress: [String: Double] {
+        var progress: [String: Double] = [:]
+        for item in store.activeProfile.continueItems
+        where item.progress > 0 && item.progress < 0.95 {
+            progress[item.metaID] = item.progress
+        }
+        for (metaID, value) in store.activeProfile.progress
+        where value > 0 && progress[metaID] == nil {
+            progress[metaID] = value
+        }
+        return progress
+    }
+
+    /// Every poster row in render order: Continue Watching
+    /// first, then curated rows 1-7 (row 8 is platform
+    /// tiles). Focus targets, restore validation and the
+    /// chrome fade all speak this order.
+    private var posterRows: [DisplayRow] {
+        (continueRow.map { [$0] } ?? []) + displayRows
     }
 
     private var platformCollections: [PlatformCollection] {
@@ -690,8 +735,12 @@ struct HomeView: View {
         // ones when their toggles are on.
         let existing = Set(rows.map(\.id))
         for builtIn in HomeRowConfig.builtIns()
-        where builtIn.id.hasPrefix("row.smart.")
+        where (builtIn.id.hasPrefix("row.smart.")
+               || builtIn.kind == .continueWatching)
             && !existing.contains(builtIn.id) {
+            // Continue Watching included: an old install whose
+            // saved rows predate it still gets the row (a
+            // hidden row keeps its config, so hiding sticks).
             rows.append(builtIn)
         }
         // Catalog rows for add-ons that never got a row config
@@ -900,7 +949,10 @@ struct HomeView: View {
     }
 
     var body: some View {
-        Group {
+        // Resolve once per body pass (visibleRows scan);
+        // the references below use this local.
+        let continueRow = self.continueRow
+        return Group {
             if store.enabledAddons.isEmpty {
                 onboardingCard
                     .padding(.leading, leadingChromeInset)
@@ -915,16 +967,34 @@ struct HomeView: View {
                                 .zIndex(0)
                         }
                         if displayRows.isEmpty
+                            && continueRow == nil
                             && platformCollections.isEmpty {
                             // No rows yet (loading) or none at
                             // all: Tonight stays reachable at
                             // the top instead of vanishing.
                             tonightButton
                         }
-                        // Rows 1-7, fixed order. The first
+                        // أكمل المشاهدة, above rows 1-8: it
+                        // takes the banner-overlap slot (title
+                        // y=740, posters ~y=824 over the
+                        // extended, bottom-faded banner art),
+                        // rows 1-7 follow below it. Omitted
+                        // entirely when nothing is in progress.
+                        if let continueRow {
+                            HomePosterRow(
+                                rowID: continueRow.id,
+                                title: continueRow.title,
+                                items: continueRow.items,
+                                progressByItemID:
+                                    continueProgress,
+                                focus: $focus)
+                            .id(continueRow.id)
+                            .zIndex(1)
+                        }
+                        // Rows 1-7, fixed order, below أكمل
+                        // المشاهدة when present. The first
                         // row sits at its natural layout
-                        // position (title y=740, posters
-                        // ~y=824) over the banner artwork,
+                        // position over the banner artwork,
                         // which overflows its 704-tall
                         // container behind it — no negative
                         // padding, so the LazyVStack always
@@ -948,6 +1018,7 @@ struct HomeView: View {
                                 .zIndex(1)
                         }
                         if !displayRows.isEmpty
+                            || continueRow != nil
                             || !platformCollections.isEmpty {
                             // Below row 8, never between the
                             // banner and the first posters:
@@ -957,6 +1028,7 @@ struct HomeView: View {
                             tonightButton
                         }
                         if let loadError, displayRows.isEmpty,
+                           continueRow == nil,
                            platformCollections.isEmpty {
                             Text(loadError)
                                 .font(WamdaTypography.font(
@@ -973,6 +1045,7 @@ struct HomeView: View {
                                 .padding(.vertical, 60)
                         } else if catalogsLoadedOnce
                             && displayRows.isEmpty
+                            && continueRow == nil
                             && platformCollections.isEmpty
                             && recommendations.isEmpty {
                             emptyCatalogState
@@ -1370,9 +1443,12 @@ struct HomeView: View {
 
     /// Full-screen banner. Two layers, deliberately separate:
     ///   * Artwork layer (non-focusable): backdrop + trailer +
-    ///     gradient filling the whole 1080-tall first screen,
-    ///     extending BEHIND the first poster row that overlaps
-    ///     its bottom quarter. Never cut, never a focus trap.
+    ///     gradient filling the whole first screen and
+    ///     extending DOWNWARD past it (1320 tall) BEHIND the
+    ///     first poster row (أكمل المشاهدة when present, else
+    ///     row 1), gradient-fading out at its bottom edge
+    ///     into the page background. Never cut, never a
+    ///     focus trap.
     ///   * Link layer: title/meta/synopsis/details in the top
     ///     720pt, ONE focusable link. Select opens the title,
     ///     left/right switches banner title, up hands focus
@@ -1391,7 +1467,7 @@ struct HomeView: View {
                             qualityOverride: .uhd4k,
                             maxPixelSize: 2560)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 1080)
+                    .frame(height: 1320)
                     .id(meta.id)
                     .transition(.opacity)
                 if previewItem?.id == meta.id,
@@ -1400,32 +1476,56 @@ struct HomeView: View {
                     TrailerPreviewView(url: url,
                                        headers: trailer.requestHeaders)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 1080)
+                        .frame(height: 1320)
                         .transition(.opacity)
                 }
                 // Readability gradient: clear at the top (art
-                // shows under the glass nav), deepening toward
-                // the info block and the overlapping row, but
-                // the artwork itself runs to the bottom edge.
-                // Fades into the THEME background (it used to
-                // fade to hard-coded black in every theme).
+                // shows under the glass nav), deepening over
+                // the info block (ends ~y=720, the 0.55 stop)
+                // and the overlapping first row, ending fully
+                // in the THEME background at the extended
+                // bottom edge.
                 LinearGradient(
-                    colors: [.clear,
-                             Color.black.opacity(0.18),
-                             store.palette.background.opacity(0.72),
-                             store.palette.background.opacity(0.96)],
+                    stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: Color.black.opacity(0.20),
+                              location: 0.30),
+                        .init(color: store.palette.background
+                                .opacity(0.72), location: 0.55),
+                        .init(color: store.palette.background
+                                .opacity(0.92), location: 0.78),
+                        .init(color: store.palette.background,
+                              location: 1),
+                    ],
                     startPoint: .top, endPoint: .bottom)
-                    .frame(height: 1080)
+                    .frame(height: 1320)
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 1080)
+            .frame(height: 1320)
+            // Gradient fade at the bottom edge: the whole
+            // artwork layer (backdrop + trailer + gradient)
+            // dissolves into whatever page background is
+            // behind it over its last ~370pt, so the
+            // extension behind the first rows melts away
+            // instead of ending in a visible seam (the page
+            // background is a theme gradient, not exactly
+            // palette.background, so fading to transparent
+            // is the only seamless end in every theme).
+            .mask(
+                LinearGradient(
+                    stops: [
+                        .init(color: .white, location: 0),
+                        .init(color: .white, location: 0.72),
+                        .init(color: .clear, location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom))
             .allowsHitTesting(false)
             .animation(.easeInOut(duration: 0.8), value: meta.id)
-            // Artwork is 1080 tall inside a 704-tall stack
+            // Artwork is 1320 tall inside a 704-tall stack
             // slot: it overflows, unclipped, behind the
-            // first poster row (which therefore sits at its
-            // natural layout position and always
-            // materializes — see the header note).
+            // first poster row(s) (which therefore sit at
+            // their natural layout position and always
+            // materialize — see the header note).
 
             NavigationLink(value: meta) {
                 heroInfo(meta)
@@ -1675,7 +1775,10 @@ struct HomeView: View {
         case .tonight, .platform:
             chromeFaded = true
         case .poster(let rowID, _):
-            let index = displayRows.firstIndex {
+            // Continue Watching / row 1 keep the chrome;
+            // anything deeper (row 1 under Continue, rows
+            // 2-7) fades it.
+            let index = posterRows.firstIndex {
                 $0.id == rowID
             } ?? 0
             chromeFaded = index >= 1
@@ -1734,14 +1837,12 @@ struct HomeView: View {
             target = .onboarding
         } else if displayedHero != nil {
             target = .banner
-        } else if let firstRow = displayRows.first,
-                  let firstItem = firstRow.items.first {
+        } else if let firstPoster = firstPosterFocus() {
             // Only once catalogs settled, so a late banner
-            // still wins the launch landing.
-            target = catalogsLoadedOnce
-                ? HomeFocus.poster(rowID: firstRow.id,
-                                   itemID: firstItem.id)
-                : nil
+            // still wins the launch landing. (Continue
+            // Watching is local and ready earlier, but the
+            // banner still owns the launch landing.)
+            target = catalogsLoadedOnce ? firstPoster : nil
         } else if catalogsLoadedOnce,
                   let platform = platformCollections.first {
             target = .platform(id: platform.id)
@@ -1792,7 +1893,7 @@ struct HomeView: View {
             return displayedHero != nil
                 ? .banner : firstPosterFocus()
         case .poster(let rowID, let itemID):
-            let exists = displayRows.contains { row in
+            let exists = posterRows.contains { row in
                 row.id == rowID
                     && row.items.contains { $0.id == itemID }
             }
@@ -1814,7 +1915,9 @@ struct HomeView: View {
     }
 
     private func firstPosterFocus() -> HomeFocus? {
-        guard let firstRow = displayRows.first,
+        // Continue Watching first when present (banner-down
+        // lands there), else row 1.
+        guard let firstRow = posterRows.first,
               let firstItem = firstRow.items.first
         else { return nil }
         return .poster(rowID: firstRow.id, itemID: firstItem.id)
@@ -1873,7 +1976,7 @@ struct HomeView: View {
                 HomeFocus.platform(id: $0.id)
             }
             ?? .tonight
-        if attempt >= 1, let firstRow = displayRows.first {
+        if attempt >= 1, let firstRow = posterRows.first {
             scrollToRowID = firstRow.id
             scrollToRowToken += 1
         }
@@ -2488,14 +2591,19 @@ private struct HomePosterRow: View {
     let items: [MetaPreview]
     /// Top-10 rows: rank number over each poster's corner.
     var ranked: Bool = false
+    /// أكمل المشاهدة: saved progress (0...1) per item id,
+    /// drawn as a bar along the poster's bottom edge.
+    var progressByItemID: [String: Double] = [:]
     @FocusState.Binding var focus: HomeView.HomeFocus?
 
     init(rowID: String, title: String, items: [MetaPreview],
          ranked: Bool = false,
+         progressByItemID: [String: Double] = [:],
          focus: FocusState<HomeView.HomeFocus?>.Binding) {
         self.rowID = rowID
         self.title = title
         self.ranked = ranked
+        self.progressByItemID = progressByItemID
         // Stable, unique IDs: add-on catalogs sometimes repeat
         // a title; duplicate ForEach IDs cause disappearing
         // cells and focus jumps, so de-duplicate once here.
@@ -2533,6 +2641,47 @@ private struct HomePosterRow: View {
                             // poster stays a full portrait
                             // poster, scale + glass only.
                             PosterCard(meta: meta)
+                                .overlay(alignment: .bottom) {
+                                    if let progress =
+                                        progressByItemID[meta.id],
+                                       progress > 0 {
+                                        // Continue-watching
+                                        // progress bar, inset
+                                        // inside the poster.
+                                        GeometryReader { geo in
+                                            ZStack(
+                                                alignment: .leading) {
+                                                Capsule()
+                                                    .fill(Color.white
+                                                        .opacity(0.35))
+                                                Capsule()
+                                                    .fill(Color.white)
+                                                    .frame(width:
+                                                        geo.size.width
+                                                        * min(max(
+                                                            progress,
+                                                            0), 1))
+                                            }
+                                        }
+                                        .frame(height: 7)
+                                        .padding(.horizontal, 14)
+                                        // Sit on the poster,
+                                        // above the optional
+                                        // title block below it.
+                                        .padding(.bottom,
+                                            store.settings
+                                                .showPosterTitle
+                                            ? 14 + 12 + 76 * min(
+                                                store.settings
+                                                    .textScale, 1.6)
+                                            : 14)
+                                        .shadow(
+                                            color: .black
+                                                .opacity(0.6),
+                                            radius: 4, y: 1)
+                                        .allowsHitTesting(false)
+                                    }
+                                }
                                 .overlay(alignment: .bottomLeading) {
                                     if ranked {
                                         Text(rankLabel(index + 1))
@@ -2553,9 +2702,7 @@ private struct HomePosterRow: View {
                                 }
                         }
                         .buttonStyle(
-                            WamdaScaleFocusButtonStyle(
-                                scale: 1.06,
-                                glassBorder: false))
+                            WamdaPosterFocusButtonStyle())
                         .focused($focus, equals: .poster(
                             rowID: rowID, itemID: meta.id))
                     }
@@ -2766,10 +2913,9 @@ private struct PlatformSeriesSheet: View {
     @EnvironmentObject private var store: AppStore
     let platform: HomeView.PlatformCollection
 
-    private let columns = [
-        GridItem(.adaptive(minimum: 260, maximum: 300),
-                 spacing: 32)
-    ]
+    private var columns: [GridItem] {
+        WamdaMetrics.posterGridColumns(store.settings)
+    }
 
     var body: some View {
         NavigationStack {
@@ -2844,8 +2990,7 @@ private struct PlatformSeriesSheet: View {
                 NavigationLink(value: meta) {
                     PosterCard(meta: meta)
                 }
-                .buttonStyle(WamdaScaleFocusButtonStyle(
-                    scale: 1.06, glassBorder: false))
+                .buttonStyle(WamdaPosterFocusButtonStyle())
             }
         }
         .focusSection()

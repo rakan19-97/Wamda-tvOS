@@ -2621,9 +2621,7 @@ struct SettingsView: View {
     private var aboutSection: some View {
         VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             sectionTitle("حول Wamda", "About Wamda")
-            Text("Wamda")
-                .font(scaledFont(52, weight: .bold))
-                .foregroundColor(store.palette.primaryText)
+            WamdaLogoView(size: 52)
             Text(store.tr("الإصدار \(appVersion)", "Version \(appVersion)"))
                 .font(scaledFont(SettingsMetrics.valueSize,
                                  weight: .semibold))

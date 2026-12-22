@@ -28,6 +28,9 @@ if [ ! -s "$MASTER_B64" ]; then
   exit 1
 fi
 base64 -D -i "$MASTER_B64" -o "$TMP/icon-wide.jpg"
+# Build-log proof of WHICH logo master shipped (icon-cache
+# complaints are undiagnosable without it).
+echo "icon master: $(shasum -a 256 "$MASTER_B64" | awk '{print $1}')"
 
 SMALL1="$BRAND/App Icon.imagestack/Layer 1.imagestacklayer/Content.imageset"
 SMALL2="$BRAND/App Icon.imagestack/Layer 2.imagestacklayer/Content.imageset"

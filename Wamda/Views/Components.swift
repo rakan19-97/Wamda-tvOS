@@ -73,6 +73,104 @@ enum WamdaMetrics {
         _ settings: CustomizationSettings) -> CGFloat {
         posterWidth(settings) / settings.posterShape.aspectRatio
     }
+
+    /// THE poster grid columns for every screen (Search,
+    /// My List, person works, platform sheet): fixed at the
+    /// row card width. Adaptive columns stretched cells wider
+    /// than the fixed card inside them, so grids read as a
+    /// different card size/spacing than Home rows.
+    static func posterGridColumns(
+        _ settings: CustomizationSettings) -> [GridItem] {
+        [GridItem(.fixed(posterWidth(settings)),
+                  spacing: itemSpacing)]
+    }
+
+    /// Cast/person card: one size everywhere (detail cast row,
+    /// person header), portrait 2:3 like posters.
+    static let castCardWidth: CGFloat = 220
+    static var castCardHeight: CGFloat { castCardWidth * 1.5 }
+}
+
+// MARK: - App logo (ONE lockup everywhere)
+//
+// Golden doorway (بوابة الضوء) + bold Wamda — the same mark as
+// the home-screen icon master (Assets/icon-wide.jpg.b64).
+// Top bar / sidebar / minimal bar, About, and the screensaver
+// fallback all render THIS view; the splash animates the same
+// doorway. It used to be hand-drawn per screen (and missing in
+// About), so a logo change never reached every screen.
+struct WamdaLogoView: View {
+    /// Wordmark font size; the mark scales with it.
+    var size: CGFloat = 44
+    var showWordmark: Bool = true
+
+    var body: some View {
+        HStack(spacing: size * 0.32) {
+            ZStack {
+                UnevenRoundedRectangle(
+                    topLeadingRadius: size * 0.55,
+                    bottomLeadingRadius: size * 0.14,
+                    bottomTrailingRadius: size * 0.14,
+                    topTrailingRadius: size * 0.55,
+                    style: .continuous)
+                    .fill(LinearGradient(
+                        colors: [Color(red: 0.98, green: 0.80,
+                                       blue: 0.35),
+                                 Color(red: 0.85, green: 0.55,
+                                       blue: 0.12)],
+                        startPoint: .top, endPoint: .bottom))
+                UnevenRoundedRectangle(
+                    topLeadingRadius: size * 0.39,
+                    bottomLeadingRadius: size * 0.09,
+                    bottomTrailingRadius: size * 0.09,
+                    topTrailingRadius: size * 0.39,
+                    style: .continuous)
+                    .fill(Color(red: 0.10, green: 0.07, blue: 0.02))
+                    .padding(size * 0.14)
+                Image(systemName: "play.fill")
+                    .font(.system(size: size * 0.45,
+                                  weight: .bold))
+                    .foregroundColor(Color(red: 1.0, green: 0.85,
+                                           blue: 0.45))
+                    .offset(x: size * 0.05)
+            }
+            .frame(width: size * 1.05, height: size * 1.32)
+            .shadow(color: Color(red: 0.95, green: 0.70,
+                                 blue: 0.20).opacity(0.45),
+                    radius: size * 0.27, y: size * 0.07)
+            if showWordmark {
+                Text("Wamda")
+                    .font(.system(size: size, weight: .bold))
+                    .tracking(0.5)
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+        }
+        .fixedSize()
+        .environment(\.layoutDirection, .leftToRight)
+        .accessibilityLabel("Wamda")
+    }
+}
+
+/// IMDb rating: yellow star (never a dot) + value, same
+/// colour/size relationship on every screen.
+struct IMDbStarRating: View {
+    let text: String
+    var size: CGFloat = 28
+    static let imdbYellow = Color(red: 0.96, green: 0.78,
+                                  blue: 0.07)
+    var body: some View {
+        HStack(spacing: size * 0.3) {
+            Image(systemName: "star.fill")
+                .font(.system(size: size * 0.85, weight: .bold))
+                .foregroundColor(Self.imdbYellow)
+            Text(text)
+                .lineLimit(1)
+                .fixedSize()
+        }
+        .accessibilityLabel("IMDb \(text)")
+    }
 }
 
 // MARK: - Frosted glass (one transparent material app-wide)
@@ -206,6 +304,56 @@ struct ProfileAvatarView: View {
 // as a double cursor with a zoom jump. This style instead: subtle
 // scale + translucent white glass border/glow. NEVER the orange
 // accent (palette.focusRingColor) — that was item 8's complaint.
+
+/// THE poster cursor, every screen (Home rows, Search/My
+/// List/person/platform grids, Detail similar): one scale,
+/// one ring exactly on the poster rect (not the title below
+/// it), one animation. Three different styles + the card's
+/// own focused border previously animated at different
+/// rates, so the ring lagged/detached from the focused card.
+struct WamdaPosterFocusButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        PosterFocusBody(configuration: configuration)
+    }
+    private struct PosterFocusBody: View {
+        @EnvironmentObject private var store: AppStore
+        @Environment(\.isFocused) private var isFocused
+        let configuration: ButtonStyleConfiguration
+        var body: some View {
+            configuration.label
+                .focusEffectDisabled()
+                .overlay(alignment: .top) {
+                    RoundedRectangle(
+                        cornerRadius: store.palette.cardCornerRadius,
+                        style: .continuous)
+                        .stroke(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(
+                                        isFocused ? 0.95 : 0),
+                                    Color.white.opacity(
+                                        isFocused ? 0.45 : 0)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing),
+                            lineWidth: isFocused ? 3 : 0)
+                        .frame(
+                            width: WamdaMetrics.posterWidth(
+                                store.settings),
+                            height: WamdaMetrics.posterHeight(
+                                store.settings))
+                }
+                .shadow(color: isFocused
+                        ? Color.white.opacity(0.35) : .clear,
+                        radius: 18, y: 6)
+                .scaleEffect(configuration.isPressed
+                             ? 0.98 : (isFocused ? 1.06 : 1))
+                .animation(.easeOut(duration: 0.16),
+                           value: isFocused)
+                .animation(.easeOut(duration: 0.12),
+                           value: configuration.isPressed)
+        }
+    }
+}
 
 struct WamdaFocusButtonStyle: ButtonStyle {
     var cornerRadius: CGFloat = 22
@@ -566,31 +714,25 @@ struct PosterCard: View {
                                      cornerRadius: store.palette.cardCornerRadius)
                 }
             }
+            // Unfocused edge only. The focused cursor (ring +
+            // scale + glow) is drawn by the ONE poster button
+            // style (WamdaPosterFocusButtonStyle) exactly on
+            // this card's bounds — the card drawing its own
+            // focused border/shadow on a different animation
+            // curve made the ring lag/detach from the card
+            // (cursor not tracking) and double up in grids.
             .overlay(
                 RoundedRectangle(
                     cornerRadius: store.palette.cardCornerRadius,
                     style: .continuous)
-                    .stroke(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(
-                                    isFocused ? 0.95
-                                        : cardBorderOpacity),
-                                Color.white.opacity(
-                                    isFocused ? 0.45
-                                        : cardBorderOpacity)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing),
-                        lineWidth: isFocused ? 3 : 1))
+                    .stroke(Color.white.opacity(cardBorderOpacity),
+                            lineWidth: 1))
             .overlay(alignment: .topLeading) {
                 badges
                     .padding(10)
             }
-            .shadow(color: isFocused
-                    ? Color.white.opacity(0.35)
-                    : .black.opacity(cardShadowOpacity),
-                    radius: isFocused ? 20 : cardShadowRadius,
-                    y: 8)
+            .shadow(color: .black.opacity(cardShadowOpacity),
+                    radius: cardShadowRadius, y: 8)
             if showPosterTitle {
                 // Complete titles: wrap to two lines, never clip a
                 // word in half; fixed two-line height keeps rows even.
@@ -608,7 +750,6 @@ struct PosterCard: View {
                            alignment: .topLeading)
             }
         }
-        .animation(.easeOut(duration: 0.18), value: isFocused)
         .environment(\.layoutDirection,
                      store.settings.language.layoutDirection)
         .accessibilityLabel(meta.name)
@@ -816,18 +957,14 @@ struct PosterRow: View {
                                     PosterCard(meta: meta)
                                 }
                                 .buttonStyle(
-                                    WamdaScaleFocusButtonStyle(
-                                        scale: 1.06,
-                                        glassBorder: false))
+                                    WamdaPosterFocusButtonStyle())
                                 .focused(firstItemFocus)
                             } else {
                                 NavigationLink(value: meta) {
                                     PosterCard(meta: meta)
                                 }
                                 .buttonStyle(
-                                    WamdaScaleFocusButtonStyle(
-                                        scale: 1.06,
-                                        glassBorder: false))
+                                    WamdaPosterFocusButtonStyle())
                                 .focused($focusedID, equals: meta.id)
                             }
                         }
@@ -898,7 +1035,7 @@ struct PosterRow: View {
         let landscape = store.settings.posterShape == .landscape
         let cap = max(WamdaMetrics.posterWidth(store.settings),
                       WamdaMetrics.posterHeight(store.settings)) * 2
-        for meta in items[index..<min(index + 7, items.count)] {
+        for meta in items[index..<min(index + 4, items.count)] {
             let raw = landscape
                 ? (meta.background ?? meta.poster) : meta.poster
             guard let url = ArtworkURL.upgraded(
@@ -1016,9 +1153,16 @@ struct RatingsChipsRow: View {
         HStack(spacing: 16) {
             ForEach(ratings) { rating in
                 HStack(spacing: 10) {
-                    Circle()
-                        .fill(dotColor(rating.source))
-                        .frame(width: 14, height: 14)
+                    if rating.source == .imdb {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundColor(
+                                IMDbStarRating.imdbYellow)
+                    } else {
+                        Circle()
+                            .fill(dotColor(rating.source))
+                            .frame(width: 14, height: 14)
+                    }
                     VStack(alignment: .leading, spacing: 1) {
                         Text(rating.display)
                             .font(WamdaTypography.displayFont(
@@ -1055,7 +1199,7 @@ struct RatingsChipsRow: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// Small brand-tinted dot per source (no logos bundled).
+    /// Brand colour per source; IMDb renders as a yellow star.
     private func dotColor(_ source: TitleRating.Source) -> Color {
         switch source {
         case .imdb: return Color(red: 0.96, green: 0.78, blue: 0.07)
@@ -1131,10 +1275,7 @@ struct ScreensaverPostersView: View {
                     endPoint: .bottomTrailing)
                     .ignoresSafeArea()
                 VStack(spacing: 20) {
-                    Text("Wamda")
-                        .font(WamdaTypography.displayFont(
-                            store.settings, size: 72, weight: .bold))
-                        .foregroundColor(.white)
+                    WamdaLogoView(size: 72)
                     ClockCapsuleView()
                 }
             } else if let slide = slide(at: index) {

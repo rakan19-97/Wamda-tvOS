@@ -295,9 +295,10 @@ struct DiscoverView: View {
                             Text("• " + year)
                         }
                         if let rating = meta.imdbRating {
-                            Text("• IMDb "
-                                 + String(format: "%.1f",
-                                          rating.value))
+                            IMDbStarRating(
+                                text: String(format: "%.1f",
+                                             rating.value),
+                                size: 28)
                         }
                     }
                     .font(WamdaTypography.font(
@@ -1271,10 +1272,7 @@ struct SearchView: View {
             } else {
                 ScrollView {
                     LazyVGrid(
-                        columns: [GridItem(.adaptive(
-                            minimum: WamdaMetrics.posterWidth(
-                                store.settings)),
-                            spacing: WamdaMetrics.itemSpacing)],
+                        columns: WamdaMetrics.posterGridColumns(store.settings),
                         spacing: WamdaMetrics.rowSpacing
                     ) {
                         ForEach(filteredResults) { meta in
@@ -1282,9 +1280,7 @@ struct SearchView: View {
                                 PosterCard(meta: meta)
                             }
                             .buttonStyle(
-                                SearchWhiteFocusStyle(
-                                    cornerRadius: store.palette
-                                        .cardCornerRadius))
+                                WamdaPosterFocusButtonStyle())
                             .focused($focusedResultID,
                                      equals: meta.id)
                         }
@@ -1568,42 +1564,6 @@ private struct SearchFilterChipStyle: ButtonStyle {
     }
 }
 
-private struct SearchWhiteFocusStyle: ButtonStyle {
-    var cornerRadius: CGFloat = 22
-
-    func makeBody(configuration: Configuration) -> some View {
-        PosterBody(configuration: configuration,
-                   cornerRadius: cornerRadius)
-    }
-
-    private struct PosterBody: View {
-        @Environment(\.isFocused) private var isFocused
-        let configuration: ButtonStyleConfiguration
-        let cornerRadius: CGFloat
-
-        var body: some View {
-            configuration.label
-                .focusEffectDisabled()
-                .overlay(
-                    RoundedRectangle(
-                        cornerRadius: cornerRadius,
-                        style: .continuous)
-                        .stroke(Color.white,
-                                lineWidth: isFocused ? 3.5 : 0))
-                .shadow(color: isFocused
-                        ? .white.opacity(0.35) : .clear,
-                        radius: 18, y: 6)
-                .scaleEffect(configuration.isPressed
-                             ? 0.98
-                             : (isFocused ? 1.05 : 1))
-                .animation(.easeOut(duration: 0.18),
-                           value: isFocused)
-                .animation(.easeOut(duration: 0.12),
-                           value: configuration.isPressed)
-        }
-    }
-}
-
 // MARK: - قائمتي (My List: local list unified with Trakt watchlist)
 
 struct MyListView: View {
@@ -1645,18 +1605,14 @@ struct MyListView: View {
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                         LazyVGrid(
-                            columns: [GridItem(.adaptive(
-                                minimum: WamdaMetrics.posterWidth(
-                                    store.settings)),
-                                spacing: WamdaMetrics.itemSpacing)],
+                            columns: WamdaMetrics.posterGridColumns(store.settings),
                             spacing: WamdaMetrics.rowSpacing) {
                             ForEach(items) { meta in
                                 NavigationLink(value: meta) {
                                     PosterCard(meta: meta)
                                 }
-                                .buttonStyle(WamdaFocusButtonStyle(
-                                cornerRadius: store.palette
-                                    .cardCornerRadius))
+                                .buttonStyle(
+                                    WamdaPosterFocusButtonStyle())
                                 .focused($focusedItemID,
                                          equals: meta.id)
                             }
@@ -1711,9 +1667,9 @@ struct PersonWorksView: View {
                 HStack(spacing: WamdaMetrics.rowSpacing) {
                     PosterImage(urlString: person.photoURL,
                                 title: person.name,
-                                qualityOverride: .uhd4k,
-                                maxPixelSize: 640)
-                        .frame(width: 260, height: 390)
+                                maxPixelSize: 520)
+                        .frame(width: WamdaMetrics.castCardWidth,
+                               height: WamdaMetrics.castCardHeight)
                         .cornerRadius(20)
                     VStack(alignment: .leading, spacing: 16) {
                         Text(person.name)
@@ -1745,18 +1701,14 @@ struct PersonWorksView: View {
                         .frame(maxWidth: 1500, alignment: .leading)
                 } else {
                     LazyVGrid(
-                        columns: [GridItem(.adaptive(
-                            minimum: WamdaMetrics.posterWidth(
-                                store.settings)),
-                            spacing: WamdaMetrics.itemSpacing)],
+                        columns: WamdaMetrics.posterGridColumns(store.settings),
                         spacing: WamdaMetrics.rowSpacing) {
                         ForEach(works) { meta in
                             NavigationLink(value: meta) {
                                 PosterCard(meta: meta)
                             }
-                            .buttonStyle(WamdaFocusButtonStyle(
-                                cornerRadius: store.palette
-                                    .cardCornerRadius))
+                            .buttonStyle(
+                                WamdaPosterFocusButtonStyle())
                             .focused($focusedWorkID,
                                      equals: meta.id)
                         }
@@ -2027,7 +1979,8 @@ struct TonightView: View {
                                         title: pick.name,
                                         fallbackURLString: pick.background,
                                         maxPixelSize: 1020)
-                                .frame(width: 300, height: 450)
+                                .frame(width: WamdaMetrics.posterWidth(store.settings),
+                               height: WamdaMetrics.posterHeight(store.settings))
                                 .cornerRadius(22)
                             VStack(alignment: .leading, spacing: 18) {
                                 Text(pick.name)
@@ -2037,8 +1990,10 @@ struct TonightView: View {
                                     .foregroundColor(
                                         store.palette.primaryText)
                                 if let rating = pick.imdbRating?.value {
-                                    Label(String(format: "%.1f", rating),
-                                          systemImage: "star.fill")
+                                    IMDbStarRating(
+                                        text: String(
+                                            format: "%.1f", rating),
+                                        size: 30)
                                         .foregroundColor(
                                             store.palette.primaryText)
                                         .font(WamdaTypography.font(

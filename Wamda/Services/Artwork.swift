@@ -172,7 +172,7 @@ final class ArtworkImageCache: @unchecked Sendable {
     /// 256 MB with oldest-first pruning. Revisiting a row after
     /// relaunch decodes from disk instead of refetching; the
     /// URLCache alone was opaque and evicted unpredictably.
-    private static let diskCapBytes: Int64 = 256 * 1024 * 1024
+    private static let diskCapBytes: Int64 = 192 * 1024 * 1024
     private let diskQueue = DispatchQueue(
         label: "wamda.artwork.disk", qos: .utility)
     private var writesSincePrune = 0
@@ -195,13 +195,16 @@ final class ArtworkImageCache: @unchecked Sendable {
     }
 
     private init() {
-        cache.countLimit = 300
-        // ~96 MB of decoded bitmaps, plenty for poster rows on tvOS.
-        cache.totalCostLimit = 96 * 1024 * 1024
+        cache.countLimit = 220
+        // ~56 MB of decoded bitmaps: rows stay warm without
+        // pressuring tvOS memory alongside the player.
+        cache.totalCostLimit = 56 * 1024 * 1024
         let config = URLSessionConfiguration.default
+        // No URLCache disk layer: WamdaArtwork already keeps
+        // originals on disk (256 MB cap) — the URLCache copy
+        // doubled disk + memory for the same bytes.
         config.urlCache = URLCache(
-            memoryCapacity: 32 * 1024 * 1024,
-            diskCapacity: 256 * 1024 * 1024)
+            memoryCapacity: 8 * 1024 * 1024, diskCapacity: 0)
         config.timeoutIntervalForRequest = 20
         config.httpMaximumConnectionsPerHost = 6
         session = URLSession(configuration: config)
@@ -364,6 +367,17 @@ final class ArtworkImageCache: @unchecked Sendable {
                 _ = await self?.image(urlString: urlString,
                                       maxPixelSize: maxPixelSize)
             }
+        }
+    }
+
+    /// Memory-warning purge: decoded bitmaps + in-flight
+    /// bookkeeping go, disk originals stay for fast re-decode.
+    func purgeMemory() {
+        cache.removeAllObjects()
+        lock.withLock {
+            for task in inFlight.values { task.cancel() }
+            inFlight.removeAll()
+            failures.removeAll()
         }
     }
 
