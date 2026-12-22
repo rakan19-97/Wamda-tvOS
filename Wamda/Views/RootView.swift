@@ -213,7 +213,11 @@ struct RootView: View {
                     // Other programmatic jumps remove the pressed
                     // button, so land focus on the matching
                     // chrome item instead of dropping it.
-                    if target != .settings {
+                    if target == .settings {
+                        // Resign chrome focus so Settings'
+                        // sidebar is the single focus owner.
+                        chromeFocus = nil
+                    } else {
                         chromeFocus = target.rawValue
                     }
                 }
@@ -587,7 +591,10 @@ struct RootView: View {
         case .calendar: CalendarView()
         case .stats: StatsView()
         case .search: SearchView()
-        case .settings: SettingsView()
+        case .settings:
+            SettingsView(initialSection:
+                (store.requestedSettingsSection == "addons"
+                 || store.addons.isEmpty) ? .addons : .profiles)
         }
     }
 

@@ -38,6 +38,14 @@ private enum SettingsMetrics {
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
 
+    /// First section rendered. RootView passes Add-ons when
+    /// that was the requested/first-run target, so entry never
+    /// renders Profiles first and then rebuilds into Add-ons
+    /// one runloop later (entry-crash pattern).
+    init(initialSection: SettingsSection = .profiles) {
+        _selectedSection = State(initialValue: initialSection)
+    }
+
     @State private var newProfileName = ""
     @State private var manifestURLInput = ""
     @State private var customAccentHex = ""
@@ -257,7 +265,12 @@ struct SettingsView: View {
         // whatever update caused it, so bump one runloop later
         // and let the rows re-read the settled values.
         .onReceive(store.trakt.objectWillChange) { _ in
-            DispatchQueue.main.async { traktTick += 1 }
+            DispatchQueue.main.async {
+                if selectedSection == .sync
+                    || selectedSection == .accounts {
+                    traktTick += 1
+                }
+            }
         }
         // Remember the focused row of the current section for
         // restoration. IDs are section-prefixed, so a stale ID
@@ -338,24 +351,10 @@ struct SettingsView: View {
         .frame(maxHeight: .infinity)
         .frostedGlass(cornerRadius: 24, opacity: 0.45)
         .focusSection()
-        // Arrow back from the content lands on the selected
-        // section row, never on whichever row is geometrically
-        // nearest (which would also switch the previewed
-        // section and lose the user's place).
-        .defaultFocus($sideFocus, selectedSection)
-        .onChange(of: sideFocus) { _, focused in
-            // Browsing the list previews the section, like
-            // Apple TV Settings. Deferred out of the focus
-            // update itself (see onAppear note); the guard
-            // drops previews the cursor already moved past.
-            guard let focused, focused != selectedSection
-            else { return }
-            DispatchQueue.main.async {
-                if sideFocus == focused {
-                    selectedSection = focused
-                }
-            }
-        }
+        // No defaultFocus and no focus-preview switching:
+        // browsing the list must not rebuild the content
+        // pane; pressing a section switches and enters it.
+        // Competing focus owners on entry exited the app.
     }
 
     @MainActor
@@ -389,14 +388,6 @@ struct SettingsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .focusSection()
-            // Arrow into the content (left in Arabic, right in
-            // English) lands predictably on the remembered row,
-            // else the first control -- never on whichever row
-            // happens to be nearest the sidebar cursor. About
-            // has no controls: the empty ID matches nothing and
-            // focus simply stays in the section list.
-            .defaultFocus($contentFocus,
-                          entryFocusID(selectedSection) ?? "")
             .onChange(of: selectedSection) { _, section in
                 // Restore the remembered row's scroll position,
                 // or start a first visit at the top. Async so
