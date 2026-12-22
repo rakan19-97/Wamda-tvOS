@@ -836,15 +836,47 @@ struct RootView: View {
     }
 
     /// App logo: English wordmark only, no sparkle icon.
+    /// Logo lockup: golden doorway (بوابة الضوء) + bold
+    /// Wamda, vertically centred with the nav pill.
     private var brand: some View {
-        Text("Wamda")
-            .font(store.settings.fontChoice.font(
-                size: 38, weight: .bold))
-            .tracking(1)
-            .foregroundColor(store.palette.primaryText)
-            .lineLimit(1)
-            .fixedSize()
-            .accessibilityLabel("Wamda")
+        HStack(spacing: 14) {
+            ZStack {
+                UnevenRoundedRectangle(
+                    topLeadingRadius: 24, bottomLeadingRadius: 6,
+                    bottomTrailingRadius: 6, topTrailingRadius: 24,
+                    style: .continuous)
+                    .fill(LinearGradient(
+                        colors: [Color(red: 0.98, green: 0.80,
+                                       blue: 0.35),
+                                 Color(red: 0.85, green: 0.55,
+                                       blue: 0.12)],
+                        startPoint: .top, endPoint: .bottom))
+                UnevenRoundedRectangle(
+                    topLeadingRadius: 17, bottomLeadingRadius: 4,
+                    bottomTrailingRadius: 4, topTrailingRadius: 17,
+                    style: .continuous)
+                    .fill(Color(red: 0.10, green: 0.07, blue: 0.02))
+                    .padding(6)
+                Image(systemName: "play.fill")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundColor(Color(red: 1.0, green: 0.85,
+                                           blue: 0.45))
+                    .offset(x: 2)
+            }
+            .frame(width: 46, height: 58)
+            .shadow(color: Color(red: 0.95, green: 0.70,
+                                 blue: 0.20).opacity(0.45),
+                    radius: 12, y: 3)
+            Text("Wamda")
+                .font(store.settings.fontChoice.font(
+                    size: 44, weight: .bold))
+                .tracking(0.5)
+                .foregroundColor(.white)
+                .lineLimit(1)
+                .fixedSize()
+        }
+        .fixedSize()
+        .accessibilityLabel("Wamda")
     }
 
     private var profileChip: some View {

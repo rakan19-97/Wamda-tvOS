@@ -969,7 +969,8 @@ struct HomeView: View {
                                                size: 30))
                     .foregroundColor(store.palette.secondaryText)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 1200)
+                    .frame(maxWidth: 1080)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             VStack(alignment: .leading, spacing: 18) {
                 onboardingStep(1, store.tr(
@@ -1008,7 +1009,9 @@ struct HomeView: View {
                 .foregroundColor(store.palette.secondaryText)
                 .lineLimit(1)
         }
-        .padding(60)
+        .padding(.horizontal, 72)
+        .padding(.vertical, 48)
+        .frame(maxWidth: 1380)
         .background(
             RoundedRectangle(cornerRadius: 36, style: .continuous)
                 .fill(.ultraThinMaterial.opacity(0.65))
@@ -1019,7 +1022,7 @@ struct HomeView: View {
                                 lineWidth: 2)))
         .shadow(color: Color.black.opacity(0.4),
                 radius: 40, y: 16)
-        .padding(.horizontal, 90)
+        .padding(.horizontal, 120)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .focusSection()
     }
@@ -1037,7 +1040,8 @@ struct HomeView: View {
                 .font(WamdaTypography.font(store.settings,
                                            size: 30))
                 .foregroundColor(store.palette.primaryText)
-                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 980, alignment: .leading)
         }
     }
 
