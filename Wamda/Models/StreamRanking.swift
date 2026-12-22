@@ -35,14 +35,34 @@ struct StreamInfo: Hashable {
     var qualityLabel: String = ""
     var hdr: HDRKind = .unknown
     var isRemux: Bool = false
+    /// Source/quality type in English, exactly as shown on the
+    /// stream card («الجودة: REMUX»): REMUX / BluRay / WEB-DL /
+    /// WEBRip / HDTV / … Empty when the add-on didn't state it.
+    var sourceLabel: String = ""
     var codecLabel: String = ""
+    /// Primary audio (legacy single value: scoring, comparison
+    /// table, server-memory signature).
     var audioLabel: String = ""
+    /// Every audio format stated, English, in the order the
+    /// add-on mentioned them («الصوت: Dolby Digital, DTS-HD MA»).
+    var audioLabels: [String] = []
+    /// Short audio badge for the card's top row (DTS-HD MA /
+    /// Atmos / TrueHD / …); empty when no audio was stated.
+    var audioBadgeLabel: String = ""
+    /// Channel layout as stated («القنوات: 5.1»): 7.1 / 5.1 / 2.0.
+    var audioChannels: String = ""
+    /// Streaming platform stated by the add-on, English
+    /// («المنصة: Movies Anywhere»); empty when not stated.
+    var platformLabel: String = ""
     /// "Profile 7 FEL" / "Profile 8" / "Profile 5" hint.
     var dvProfileLabel: String = ""
     var sizeGB: Double? = nil
     var bitrateMbps: Double? = nil
     var languageHints: [String] = []
     var isCachedHint: Bool = false
+    /// ⌛/⏳ stated by the add-on (not cached yet) — the card's
+    /// server line shows ⌛ instead of ⚡.
+    var isUncachedHint: Bool = false
     /// CAM/TS/screener-style source (excludable in auto-select).
     var isLowQualitySource: Bool = false
 
@@ -50,7 +70,11 @@ struct StreamInfo: Hashable {
     var badges: [String] {
         var result: [String] = []
         if !qualityLabel.isEmpty { result.append(qualityLabel) }
-        if isRemux { result.append("Remux") }
+        if !sourceLabel.isEmpty {
+            result.append(sourceLabel)
+        } else if isRemux {
+            result.append("REMUX")
+        }
         if hdr != .unknown { result.append(hdr.label) }
         if !codecLabel.isEmpty { result.append(codecLabel) }
         if !audioLabel.isEmpty { result.append(audioLabel) }
@@ -71,8 +95,10 @@ enum StreamParser {
             .replacingOccurrences(of: "-", with: "-") + " "
         var info = StreamInfo()
 
-        // Quality
-        if containsAny(lower, ["2160", "4k", "uhd"]) {
+        // Quality (Arabic transliterations included: some
+        // add-ons format descriptions in Arabic — «الدقة: فوركي»)
+        if containsAny(lower, ["2160", "4k", "uhd", "فوركي",
+                               "فور كي"]) {
             info.qualityRank = 4; info.qualityLabel = "4K"
         } else if containsAny(lower, ["1080", "fhd"]) {
             info.qualityRank = 3; info.qualityLabel = "1080p"
@@ -85,7 +111,8 @@ enum StreamParser {
         // HDR flavour (order matters: DV > HDR10+ > HDR10 > HLG)
         if containsAny(lower, ["dolby vision", "dolbyvision", "dovi",
                                " dv ", "dv hdr", "profile 7", "profile 8",
-                               "p7 fel", "dv p"]) {
+                               "p7 fel", "dv p", "دولبي فيجن",
+                               "دولبي فيجين"]) {
             info.hdr = .dolbyVision
         } else if containsAny(lower, ["hdr10+", "hdr10plus", "hdr10 plus"]) {
             info.hdr = .hdr10Plus
@@ -108,10 +135,35 @@ enum StreamParser {
         }
 
         info.isRemux = containsAny(lower, ["remux", "bluray", "blu-ray",
-                                           "bdremux", "uhd bd"])
+                                           "bdremux", "uhd bd",
+                                           "ريموكس"])
+
+        // Source/quality type for the card («الجودة: …»),
+        // English even in the Arabic UI. REMUX wins over the
+        // BluRay it was ripped from, as on the reference card.
+        if containsAny(lower, ["remux", "bdremux", "ريموكس"]) {
+            info.sourceLabel = "REMUX"
+        } else if containsAny(lower, ["web-dl", "web dl", "webdl"]) {
+            info.sourceLabel = "WEB-DL"
+        } else if containsAny(lower, ["webrip", "web-rip", "web rip"]) {
+            info.sourceLabel = "WEBRip"
+        } else if containsAny(lower, ["bluray", "blu-ray", "blu ray",
+                                      "uhd bd"]) {
+            info.sourceLabel = "BluRay"
+        } else if containsAny(lower, ["hdtv"]) {
+            info.sourceLabel = "HDTV"
+        } else if containsAny(lower, ["brrip", "bdrip"]) {
+            info.sourceLabel = "BRRip"
+        } else if containsAny(lower, ["dvdrip"]) {
+            info.sourceLabel = "DVDRip"
+        } else if containsAny(lower, ["hdrip"]) {
+            info.sourceLabel = "HDRip"
+        }
 
         // Video codec
-        if containsAny(lower, ["hevc", "h265", "h 265", "x265"]) {
+        if containsAny(lower, ["hevc", "h265", "h 265", "x265",
+                               "إتش إي في سي", "اتش اي في سي",
+                               "هيفيك"]) {
             info.codecLabel = "HEVC"
         } else if containsAny(lower, ["av1"]) {
             info.codecLabel = "AV1"
@@ -119,31 +171,92 @@ enum StreamParser {
             info.codecLabel = "H.264"
         }
 
-        // Audio
-        if containsAny(lower, ["truehd", "true hd"]) {
-            info.audioLabel = containsAny(lower, ["atmos"])
-                ? "TrueHD Atmos" : "TrueHD"
-        } else if containsAny(lower, ["dts-hd", "dts hd", "dtshd", "dts-ma"]) {
-            info.audioLabel = "DTS-HD"
-        } else if containsAny(lower, ["dts:x", "dts x", "dtsx"]) {
-            info.audioLabel = "DTS:X"
-        } else if containsAny(lower, ["atmos"]) {
-            info.audioLabel = "Atmos"
-        } else if containsAny(lower, ["eac3", "e-ac-3", "ddp", "dd+"]) {
-            info.audioLabel = "E-AC-3"
-        } else if containsAny(lower, ["ac3", " dd ", "dolby digital"]) {
-            info.audioLabel = "AC-3"
-        } else if containsAny(lower, ["dts"]) {
-            info.audioLabel = "DTS"
-        } else if containsAny(lower, ["aac"]) {
-            info.audioLabel = "AAC"
-        } else if containsAny(lower, ["flac"]) {
-            info.audioLabel = "FLAC"
+        // Audio: every format stated, English, in mention
+        // order («الصوت: Dolby Digital, DTS-HD MA»); the card
+        // badge is the strongest one (DTS-HD MA over the Dolby
+        // Digital track beside it, Atmos on its own card).
+        // Arabic transliterations included for add-ons that
+        // format descriptions in Arabic («دولبي أتموس»).
+        let audioFormats: [(label: String, needles: [String])] = [
+            ("DTS-HD MA", ["dts-hd ma", "dts hd ma", "dts-hd master",
+                           "dts hd master", "dtshd ma", "dts-ma",
+                           "dts ma", "ماستر أوديو", "ماستر اوديو"]),
+            ("DTS:X", ["dts:x", "dts x", "dtsx"]),
+            ("DTS-HD", ["dts-hd", "dts hd", "dtshd"]),
+            ("TrueHD", ["truehd", "true hd"]),
+            ("Atmos", ["atmos", "أتموس", "اتموس"]),
+            ("E-AC-3", ["eac3", "e-ac-3", "ddp", "dd+",
+                        "dolby digital plus", "دولبي ديجيتال بلس"]),
+            ("Dolby Digital", ["dolby digital", "دولبي ديجيتال",
+                               " ac3", " ac-3"]),
+            ("DTS", ["dts", "دي تي إس"]),
+            ("AAC", ["aac"]),
+            ("FLAC", ["flac"]),
+            ("Opus", ["opus"]),
+        ]
+        var foundAudio: [(label: String, position: Int)] = []
+        for format in audioFormats {
+            // A plainer format never duplicates a richer one
+            // already found (DTS inside DTS-HD MA, Dolby
+            // Digital inside Dolby Digital Plus).
+            if format.label == "DTS",
+               foundAudio.contains(where: {
+                   $0.label.hasPrefix("DTS") }) { continue }
+            if format.label == "DTS-HD",
+               foundAudio.contains(where: {
+                   $0.label == "DTS-HD MA" }) { continue }
+            if format.label == "Dolby Digital",
+               foundAudio.contains(where: {
+                   $0.label == "E-AC-3" }) { continue }
+            let positions = format.needles.compactMap {
+                lower.range(of: $0).map {
+                    lower.distance(from: lower.startIndex,
+                                   to: $0.lowerBound)
+                }
+            }
+            if let position = positions.min() {
+                foundAudio.append((format.label, position))
+            }
         }
+        // Atmos rides on TrueHD or E-AC-3: one combined label,
+        // not the carrier listed beside it («الصوت: Dolby Atmos»).
+        let hasAtmos = foundAudio.contains { $0.label == "Atmos" }
+        if hasAtmos,
+           let trueHD = foundAudio.firstIndex(
+               where: { $0.label == "TrueHD" }) {
+            foundAudio[trueHD].label = "TrueHD Atmos"
+            foundAudio.removeAll { $0.label == "Atmos" }
+        } else if hasAtmos {
+            if let atmos = foundAudio.firstIndex(
+                where: { $0.label == "Atmos" }) {
+                foundAudio[atmos].label = "Dolby Atmos"
+            }
+            foundAudio.removeAll { $0.label == "E-AC-3" }
+        }
+        info.audioLabels = foundAudio
+            .sorted { $0.position < $1.position }
+            .map(\.label)
+        // Badge/primary priority, strongest first.
+        let badgePriority = ["DTS-HD MA", "DTS:X", "TrueHD Atmos",
+                             "TrueHD", "Dolby Atmos", "DTS-HD",
+                             "E-AC-3", "Dolby Digital", "DTS",
+                             "AAC", "FLAC", "Opus"]
+        let primary = badgePriority.first {
+            info.audioLabels.contains($0)
+        } ?? ""
+        info.audioBadgeLabel = primary == "Dolby Atmos"
+            || primary == "TrueHD Atmos" ? "Atmos" : primary
+        // Legacy single value (scoring/comparison/signature)
+        // keeps its old spellings where they existed.
+        info.audioLabel = primary == "Dolby Digital" ? "AC-3"
+            : primary == "Dolby Atmos" ? "Atmos" : primary
+        info.audioChannels = parseChannels(text)
+        info.platformLabel = parsePlatform(text: text, lower: lower)
 
         info.sizeGB = parseSizeGB(text)
         info.bitrateMbps = parseBitrateMbps(text)
         info.isCachedHint = containsAny(lower, ["cached", "⚡", "instant"])
+        info.isUncachedHint = containsAny(lower, ["⌛", "⏳", "uncached"])
         info.isLowQualitySource = containsAny(lower, [
             "hdcam", "camrip", " cam ", "hdts", " telesync",
             " ts ", "screener", " dvdscr", "workprint"])
@@ -166,9 +279,76 @@ enum StreamParser {
         needles.contains { text.contains($0) }
     }
 
+    /// Channel layout («القنوات: 5.1») from the raw text —
+    /// `lower` has its dots blanked, so 5.1 only survives here.
+    private static func parseChannels(_ text: String) -> String {
+        let pattern = #"\b(7\.1|5\.1|2\.1|2\.0|1\.0)\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(
+                in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range(at: 1), in: text)
+        else { return "" }
+        return String(text[range])
+    }
+
+    /// Platform stated by the add-on («المنصة: Movies Anywhere»),
+    /// English. Explicit names first, then the release-name
+    /// source tags (NF / AMZN / DSNP / ATVP / MA …); a bare
+    /// "MA" only counts once DTS-HD MA is stripped out.
+    private static func parsePlatform(text: String,
+                                      lower: String) -> String {
+        // «المنصة: Movies Anywhere» — take the Latin words the
+        // add-on itself wrote after the Arabic label.
+        if let label = text.range(of: "المنصة:") {
+            let rest = text[label.upperBound...]
+            var words: [String] = []
+            for word in rest.split(
+                whereSeparator: { $0.isWhitespace }).prefix(3) {
+                // Latin platform words only; stop at the next
+                // Arabic label/line.
+                guard word.allSatisfy({
+                    $0.isASCII && ($0.isLetter || $0 == "+"
+                                   || $0 == "&")
+                }) else { break }
+                words.append(String(word))
+            }
+            if !words.isEmpty {
+                return words.joined(separator: " ")
+            }
+        }
+        let platforms: [(label: String, needles: [String])] = [
+            ("Movies Anywhere", ["movies anywhere"]),
+            ("Netflix", ["netflix", " nf "]),
+            ("Disney+", ["disney+", "disney plus", " dsnp "]),
+            ("Apple TV+", ["apple tv+", "apple tv plus", " atvp "]),
+            ("Prime Video", ["prime video", "amazon", " amzn "]),
+            ("Max", ["hbo max", " hmax "]),
+            ("Hulu", ["hulu"]),
+            ("Paramount+", ["paramount+", "paramount plus",
+                            " pmtp "]),
+            ("Peacock", ["peacock", " pcok "]),
+            ("iTunes", ["itunes"]),
+        ]
+        for platform in platforms
+        where containsAny(lower, platform.needles) {
+            return platform.label
+        }
+        var stripped = lower
+        for variant in ["dts-hd ma", "dts hd ma", "dtshd ma",
+                        "dts-ma", "dts ma"] {
+            stripped = stripped.replacingOccurrences(
+                of: variant, with: " ")
+        }
+        if stripped.contains(" ma ") {
+            return "Movies Anywhere"
+        }
+        return ""
+    }
+
     private static func parseSizeGB(_ text: String) -> Double? {
-        // "62.4 GB", "62,4GB", "850 MB", "1.2 GiB"
-        let pattern = #"(\d+(?:[.,]\d+)?)\s*(GiB|GB|MiB|MB)\b"#
+        // "62.4 GB", "62,4GB", "850 MB", "1.2 GiB", "71.2 قيقا"
+        let pattern =
+            #"(\d+(?:[.,]\d+)?)\s*(GiB|GB|MiB|MB|قيقا|غيغا|جيجا|ميغا)"#
         guard let regex = try? NSRegularExpression(
             pattern: pattern, options: [.caseInsensitive]),
               let match = regex.firstMatch(
@@ -179,7 +359,8 @@ enum StreamParser {
                 .replacingOccurrences(of: ",", with: "."))
         else { return nil }
         let unit = text[unitRange].lowercased()
-        return unit.hasPrefix("m") ? value / 1024 : value
+        return unit.hasPrefix("m") || unit.hasPrefix("مي")
+            ? value / 1024 : value
     }
 
     private static func parseBitrateMbps(_ text: String) -> Double? {

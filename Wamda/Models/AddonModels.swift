@@ -12,6 +12,10 @@ struct AddonResource: Codable, Hashable {
     var types: [String]?
     var idPrefixes: [String]?
 
+    enum CodingKeys: String, CodingKey {
+        case name, types, idPrefixes
+    }
+
     init(name: String, types: [String]? = nil,
          idPrefixes: [String]? = nil) {
         self.name = name
@@ -707,13 +711,16 @@ struct MetaCastCredit: Codable, Hashable, Identifiable {
             character ?? characterName ?? role ?? job
         }
         var resolvedPhoto: String? {
-            MetaCastCredit.normalizedPhotoURL(
-                photo ?? photoURL ?? profilePath ?? profile
-                    ?? profileURL ?? person?.profilePath
-                    ?? person?.photo ?? person?.profile
-                    ?? person?.image ?? image ?? imageURL
-                    ?? picture ?? img ?? thumbnail ?? headshot
-                    ?? avatar ?? avatarURL ?? poster)
+            let candidates: [String?] = [
+                photo, photoURL, profilePath, profile,
+                profileURL, person?.profilePath,
+                person?.photo, person?.profile,
+                person?.image, image, imageURL,
+                picture, img, thumbnail, headshot,
+                avatar, avatarURL, poster
+            ]
+            let first = candidates.compactMap { $0 }.first
+            return MetaCastCredit.normalizedPhotoURL(first)
         }
     }
 

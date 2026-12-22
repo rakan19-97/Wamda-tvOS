@@ -1630,25 +1630,7 @@ struct DetailView: View {
                             $0.addonID == group.addon.id
                         }
                         if !groupStreams.isEmpty {
-                        VStack(alignment: .leading, spacing: 14) {
-                            HStack(spacing: 14) {
-                                Image(systemName:
-                                    "puzzlepiece.extension.fill")
-                                    .foregroundColor(
-                                        Color.white)
-                                Text(group.addon.manifest.name)
-                                    .font(.system(size: 30,
-                                                  weight: .bold))
-                                    .foregroundColor(
-                                        store.palette.primaryText)
-                                    .lineLimit(2)
-                                    .minimumScaleFactor(0.85)
-                                Text("\(groupStreams.count)")
-                                    .font(.system(size: 24,
-                                                  weight: .semibold))
-                                    .foregroundColor(
-                                        store.palette.secondaryText)
-                            }
+                        VStack(alignment: .leading, spacing: 18) {
                             ForEach(groupStreams) { ranked in
                                 streamRow(ranked)
                             }
@@ -2139,108 +2121,295 @@ struct DetailView: View {
         }
     }
 
+    /// Stream card, laid out exactly like Rakan's reference
+    /// photo: coloured badges top-left (resolution, source,
+    /// audio, channels), the ⚡/⌛ + «سيرفر 4K» line under
+    /// them, Arabic-labelled detail lines right-aligned
+    /// (الدقة/الجودة/الترميز، الصورة، الصوت/القنوات، الحجم،
+    /// المنصة — technical values always English: 4K, REMUX,
+    /// HEVC, Dolby Vision, DTS-HD MA, GB), and a bottom row
+    /// with the add-on name left and ▶ right. Lines the
+    /// add-on didn't state are omitted, as on the photo's
+    /// second card. The focused card is the brighter
+    /// blue-grey; the rest sit darker. Per-stream Infuse
+    /// moved to a long-press context menu so the card can
+    /// run full width like the photo.
     private func streamRow(_ ranked: RankedStream) -> some View {
         let stream = ranked.stream
-        return HStack(spacing: 20) {
-        Button {
+        let info = ranked.info
+        let isFocusedCard = focusedStreamID == ranked.id
+        let lines = streamDetailLines(info)
+        return Button {
             playStream(stream, addonName: ranked.addonName)
         } label: {
-            DetailFocusRing(palette: store.palette,
-                            cornerRadius: 16, maxScale: 1.015) {
-            HStack(spacing: 20) {
-                Image(systemName: stream.isPlayable
-                      ? "play.fill"
-                      : (stream.isDebridResolvable
-                         ? "bolt.fill" : "play.slash"))
-                    .foregroundColor(stream.isPlayable
-                                     || stream.isDebridResolvable
-                                     ? Color.white
-                                     : store.palette.secondaryText)
-                VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 14) {
+                streamCardBadges(info)
+                Text(streamServerLine(ranked))
+                    .font(.system(size: 30, weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                if lines.isEmpty {
+                    // Nothing parsed: fall back to what the
+                    // add-on sent so the row is never blank.
                     Text(stream.displayName)
-                        .font(.system(size: 28))
-                        .foregroundColor(store.palette.primaryText)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.85)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let description = stream.description, !description.isEmpty {
+                        .font(.system(size: 27))
+                        .foregroundColor(.white.opacity(0.92))
+                        .multilineTextAlignment(.trailing)
+                        .lineLimit(3)
+                        .frame(maxWidth: .infinity,
+                               alignment: .trailing)
+                    if let description = stream.description,
+                       !description.isEmpty {
                         Text(description)
-                            .font(.system(size: 24))
-                            .foregroundColor(store.palette.secondaryText)
-                            .lineLimit(3)
-                            .minimumScaleFactor(0.9)
-                            .fixedSize(horizontal: false,
-                                       vertical: true)
+                            .font(.system(size: 25))
+                            .foregroundColor(.white.opacity(0.85))
+                            .multilineTextAlignment(.trailing)
+                            .lineLimit(4)
+                            .frame(maxWidth: .infinity,
+                                   alignment: .trailing)
                     }
-                    if !ranked.info.badges.isEmpty {
-                        badgeRow(ranked.info.badges)
+                } else {
+                    VStack(alignment: .trailing, spacing: 6) {
+                        ForEach(lines, id: \.self) { line in
+                            Text(line)
+                                .font(.system(size: 27,
+                                              weight: .medium))
+                                .foregroundColor(
+                                    .white.opacity(0.95))
+                                .multilineTextAlignment(.trailing)
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.85)
+                        }
                     }
-                    if stream.isDebridResolvable {
-                        Text(store.settings.debridProvider == .none
-                             ? store.tr(
-                                "رابط تورنت — فعّل Debrid من الإعدادات ← الحسابات عشان يشتغل",
-                                "Torrent stream — enable Debrid in Settings → Accounts to play it")
-                             : store.tr(
-                                "رابط تورنت — يتحوّل عبر \(store.settings.debridProvider.label) عند التشغيل",
-                                "Torrent stream — converted via \(store.settings.debridProvider.label) on play"))
-                            .font(.system(size: 24))
-                            .foregroundColor(store.palette.secondaryText)
-                    } else if !stream.isPlayable {
-                        Text(store.tr("رابط غير مباشر — غير قابل للتشغيل في Wamda",
-                                      "No direct URL — not playable in Wamda"))
-                            .font(.system(size: 24))
-                            .foregroundColor(store.palette.secondaryText)
-                    }
+                    .frame(maxWidth: .infinity,
+                           alignment: .trailing)
                 }
-                Spacer()
-                if store.settings.showQualityBadge,
-                   let quality = qualityHint(stream) {
-                    Text(quality)
-                        .font(.system(size: 24, weight: .bold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                        .background(Color.white.opacity(0.22))
-                        .cornerRadius(8)
+                if let note = streamCardNote(stream) {
+                    Text(note)
+                        .font(.system(size: 24))
+                        .foregroundColor(.white.opacity(0.85))
+                        .multilineTextAlignment(.trailing)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity,
+                               alignment: .trailing)
                 }
+                HStack(spacing: 12) {
+                    Image(systemName: "triangle")
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundColor(Color(
+                            red: 0.45, green: 0.80, blue: 1.0))
+                        .frame(width: 44, height: 44)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10)
+                                .fill(Color.black.opacity(0.45)))
+                    Text(ranked.addonName)
+                        .font(.system(size: 27, weight: .bold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer()
+                    Image(systemName: stream.isPlayable
+                          || stream.isDebridResolvable
+                          ? "play.fill" : "play.slash")
+                        .font(.system(size: 26, weight: .bold))
+                        .foregroundColor(.white)
+                }
+                .padding(.top, 6)
             }
-            .padding(22)
-            .frostedGlass(cornerRadius: 16)
-            }
+            .padding(.horizontal, 28)
+            .padding(.vertical, 24)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 28,
+                                 style: .continuous)
+                    .fill(LinearGradient(
+                        colors: isFocusedCard
+                            ? [Color(red: 0.60, green: 0.71,
+                                     blue: 0.82),
+                               Color(red: 0.43, green: 0.57,
+                                     blue: 0.72)]
+                            : [Color(red: 0.33, green: 0.41,
+                                     blue: 0.51),
+                               Color(red: 0.23, green: 0.31,
+                                     blue: 0.41)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing)))
+            // Card geometry is fixed by the photo (badges and
+            // add-on left, details and ▶ right) in both UI
+            // languages; Arabic text still renders RTL inside.
+            .environment(\.layoutDirection, .leftToRight)
         }
-        .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 16, scale: 1.02))
+        .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 28,
+                                                scale: 1.015))
         .focused($focusedStreamID, equals: ranked.id)
         // Debrid rows stay focusable even without a provider so a
         // tap explains how to enable it instead of dead-ending.
         .disabled(!stream.isPlayable && !stream.isDebridResolvable)
-
-        // Per-stream external player action, available regardless of the
-        // default player preference. Torrent rows resolve via
-        // Debrid first, then hand the direct URL to Infuse.
-        Button {
-            Task { @MainActor in
-                if let ready = await debridResolved(stream) {
-                    await playInInfuse(ready)
+        .contextMenu {
+            // Per-stream external player, long-press (the old
+            // side button broke the full-width card).
+            Button {
+                Task { @MainActor in
+                    if let ready = await debridResolved(stream) {
+                        await playInInfuse(ready)
+                    }
                 }
+            } label: {
+                Label(store.tr("تشغيل في Infuse", "Play in Infuse"),
+                      systemImage: "arrow.up.forward.app.fill")
             }
-        } label: {
-            DetailFocusRing(palette: store.palette,
-                            cornerRadius: 16, maxScale: 1.03) {
-            VStack(spacing: 8) {
-                Image(systemName: "arrow.up.forward.app.fill")
-                    .font(.system(size: 32))
-                Text(store.tr("تشغيل في Infuse", "Play in Infuse"))
-                    .font(.system(size: 24, weight: .semibold))
-                    .multilineTextAlignment(.center)
-            }
-            .foregroundColor(Color.white)
-            .frame(width: 200)
-            .padding(.vertical, 22)
-            .frostedGlass(cornerRadius: 16)
-            }
+            .disabled(!stream.isPlayable
+                      && !stream.isDebridResolvable)
         }
-        .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 16, scale: 1.02))
-        .disabled(!stream.isPlayable && !stream.isDebridResolvable)
+        .accessibilityLabel(
+            "\(stream.displayName) — \(ranked.addonName)")
+    }
+
+    /// «⚡ + سيرفر 4K» / «⌛ + سيرفر 4K»: ⚡ when the link is
+    /// ready now (direct or stated cached), ⌛ when it still
+    /// has to be fetched (torrent/Debrid or stated uncached).
+    private func streamServerLine(_ ranked: RankedStream) -> String {
+        let stream = ranked.stream
+        let ready = (stream.isPlayable || ranked.info.isCachedHint)
+            && !ranked.info.isUncachedHint
+        let icon = ready ? "⚡" : "⌛"
+        let quality = ranked.info.qualityLabel
+        return store.tr(
+            quality.isEmpty ? "\(icon) + سيرفر"
+                            : "\(icon) + سيرفر \(quality)",
+            quality.isEmpty ? "\(icon) + Server"
+                            : "\(icon) + Server \(quality)")
+    }
+
+    /// Detail lines in the photo's exact order, Arabic labels
+    /// with English technical values; unstated lines omitted.
+    private func streamDetailLines(_ info: StreamInfo) -> [String] {
+        // Isolate English values so bidi ordering inside the
+        // Arabic line can't scramble "71.2 GB" / "Movies Anywhere".
+        func en(_ value: String) -> String {
+            "\u{2066}\(value)\u{2069}"
         }
+        var lines: [String] = []
+        var first: [String] = []
+        if !info.qualityLabel.isEmpty {
+            first.append(store.tr("الدقة: \(en(info.qualityLabel))",
+                                  "Resolution: \(info.qualityLabel)"))
+        }
+        if !info.sourceLabel.isEmpty {
+            first.append(store.tr("الجودة: \(en(info.sourceLabel))",
+                                  "Quality: \(info.sourceLabel)"))
+        }
+        if !info.codecLabel.isEmpty {
+            first.append(store.tr("الترميز: \(en(info.codecLabel))",
+                                  "Codec: \(info.codecLabel)"))
+        }
+        if !first.isEmpty {
+            lines.append("📦 " + first.joined(separator: " | "))
+        }
+        if info.hdr != .unknown {
+            lines.append("🎞️ " + store.tr(
+                "الصورة: \(en(info.hdr.label))",
+                "Picture: \(info.hdr.label)"))
+        }
+        if !info.audioLabels.isEmpty || !info.audioChannels.isEmpty {
+            var audio: [String] = []
+            if !info.audioLabels.isEmpty {
+                let formats = info.audioLabels.joined(separator: ", ")
+                audio.append(store.tr("الصوت: \(en(formats))",
+                                      "Audio: \(formats)"))
+            }
+            if !info.audioChannels.isEmpty {
+                audio.append(store.tr(
+                    "القنوات: \(en(info.audioChannels))",
+                    "Channels: \(info.audioChannels)"))
+            }
+            lines.append("🔊 " + audio.joined(separator: " | "))
+        }
+        if let sizeGB = info.sizeGB {
+            let size = String(format: "%.1f GB", sizeGB)
+            lines.append("💾 " + store.tr("الحجم: \(en(size))",
+                                         "Size: \(size)"))
+        }
+        if !info.platformLabel.isEmpty {
+            lines.append("🧩 " + store.tr(
+                "المنصة: \(en(info.platformLabel))",
+                "Platform: \(info.platformLabel)"))
+        }
+        return lines
+    }
+
+    /// Only the states the photo can't express: a torrent with
+    /// no Debrid provider, or a link that can't play at all.
+    private func streamCardNote(_ stream: AddonStream) -> String? {
+        if stream.isDebridResolvable,
+           store.settings.debridProvider == .none {
+            return store.tr(
+                "رابط تورنت — فعّل Debrid من الإعدادات ← الحسابات عشان يشتغل",
+                "Torrent stream — enable Debrid in Settings → Accounts to play it")
+        }
+        if !stream.isPlayable && !stream.isDebridResolvable {
+            return store.tr(
+                "رابط غير مباشر — غير قابل للتشغيل في Wamda",
+                "No direct URL — not playable in Wamda")
+        }
+        return nil
+    }
+
+    /// Top-left pill badges in the photo's order and colours:
+    /// resolution (red 4K), source (green REMUX), audio
+    /// (cyan DTS-HD MA / blue Atmos), channels (dark 5.1).
+    /// No HDR/codec/size badges — the photo keeps those in
+    /// the detail lines only.
+    private func streamCardBadges(_ info: StreamInfo) -> some View {
+        HStack(spacing: 10) {
+            if !info.qualityLabel.isEmpty {
+                streamCardBadge(
+                    info.qualityLabel,
+                    fill: info.qualityRank == 4
+                        ? Color(red: 0.85, green: 0.16, blue: 0.22)
+                        : Color(red: 0.45, green: 0.30, blue: 0.75))
+            }
+            if !info.sourceLabel.isEmpty {
+                streamCardBadge(
+                    info.sourceLabel,
+                    fill: info.sourceLabel == "REMUX"
+                        ? Color(red: 0.13, green: 0.72, blue: 0.38)
+                        : Color(red: 0.20, green: 0.45, blue: 0.50))
+            }
+            if !info.audioBadgeLabel.isEmpty {
+                streamCardBadge(
+                    info.audioBadgeLabel,
+                    fill: info.audioBadgeLabel.hasPrefix("DTS")
+                        ? Color(red: 0.10, green: 0.62, blue: 0.78)
+                        : Color(red: 0.16, green: 0.36, blue: 0.92))
+            }
+            if !info.audioChannels.isEmpty {
+                streamCardBadge(
+                    info.audioChannels,
+                    fill: Color(red: 0.10, green: 0.13, blue: 0.24),
+                    bordered: true)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func streamCardBadge(_ title: String, fill: Color,
+                                 bordered: Bool = false)
+        -> some View {
+        Text(title)
+            .font(.system(size: 23, weight: .bold))
+            .foregroundColor(.white)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            .background(Capsule().fill(fill))
+            .overlay(
+                Capsule().stroke(
+                    bordered ? Color.white.opacity(0.55)
+                             : Color.clear,
+                    lineWidth: 1.5))
     }
 
     /// Sends one stream to Infuse via its x-callback-url API. First
@@ -2322,15 +2491,6 @@ struct DetailView: View {
             return numbers[0] * 60
         }
         return numbers[0]
-    }
-
-    private func qualityHint(_ stream: AddonStream) -> String? {
-        let text = stream.displayName.lowercased()
-        if text.contains("2160") || text.contains("4k") { return "4K" }
-        if text.contains("1080") { return "1080p" }
-        if text.contains("720") { return "720p" }
-        if text.contains("480") { return "480p" }
-        return nil
     }
 
     // MARK: Loading

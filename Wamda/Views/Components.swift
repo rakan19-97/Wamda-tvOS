@@ -1257,7 +1257,7 @@ struct ScreensaverPostersView: View {
         return Array(result.prefix(30))
     }
 
-    private func slide(at position: Int) -> Slide? {
+    private func slideAt(_ position: Int) -> Slide? {
         guard !slides.isEmpty else { return nil }
         let count = slides.count
         return slides[((position % count) + count) % count]
@@ -1278,7 +1278,7 @@ struct ScreensaverPostersView: View {
                     WamdaLogoView(size: 72)
                     ClockCapsuleView()
                 }
-            } else if let slide = slide(at: index) {
+            } else if let slide = slideAt(index) {
                 // True crossfade: the outgoing slide stays
                 // mounted underneath while the incoming one
                 // (preloaded before the switch, see advanceLoop)
@@ -1287,7 +1287,7 @@ struct ScreensaverPostersView: View {
                 // until the new backdrop downloaded — a hard
                 // cut, not a fade.
                 if let previousIndex,
-                   let previous = slide(at: previousIndex),
+                   let previous = slideAt(previousIndex),
                    previous.id != slide.id {
                     slideArtwork(previous)
                 }
@@ -1364,7 +1364,7 @@ struct ScreensaverPostersView: View {
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 8_000_000_000)
             guard !Task.isCancelled, slides.count > 1,
-                  let next = slide(at: index + 1) else {
+                  let next = slideAt(index + 1) else {
                 continue
             }
             // Preload the incoming backdrop BEFORE switching,
