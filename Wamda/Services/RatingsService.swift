@@ -50,12 +50,41 @@ enum RatingsService {
     private struct CacheEntry: Codable {
         var ratings: [TitleRating]
         var fetchedAt: Double
+        /// False when some linked+enabled source did not answer
+        /// (timeout/error): such an entry expires in minutes,
+        /// not days. Older entries decode as complete.
+        var complete: Bool = true
+        enum CodingKeys: String, CodingKey {
+            case ratings, fetchedAt, complete
+        }
+        init(ratings: [TitleRating], fetchedAt: Double,
+             complete: Bool = true) {
+            self.ratings = ratings
+            self.fetchedAt = fetchedAt
+            self.complete = complete
+        }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            ratings = try c.decode([TitleRating].self,
+                                   forKey: .ratings)
+            fetchedAt = try c.decode(Double.self,
+                                     forKey: .fetchedAt)
+            complete = try c.decodeIfPresent(
+                Bool.self, forKey: .complete) ?? true
+        }
     }
     private static let cacheKey = "wamda.ratingsCache"
-    /// 48 h: long enough to be instant on revisit, short enough
-    /// that a transient partial fetch (one source timing out)
-    /// does not hide that source for a week (item 33).
+    /// Complete entries: 48 h, instant on revisit.
     private static let maxAge: Double = 48 * 3600
+    /// Partial/empty entries: 30 min. The old code cached a
+    /// partial row (one source timed out, the rest answered)
+    /// for the full 48 h, hiding the missing source for two
+    /// days; and never cached an empty row at all, refetching
+    /// every source on every open of an unrated title.
+    private static let partialMaxAge: Double = 30 * 60
+    /// Serializes cache read-modify-write: concurrent detail
+    /// opens used to overwrite each other's entries.
+    private static let cacheLock = NSLock()
 
     /// Which services are currently linked (key/account present).
     @MainActor
@@ -106,7 +135,9 @@ enum RatingsService {
     /// Drop cached ratings (key saved/removed in Settings) so the
     /// boxes immediately reflect the new linked state.
     static func clearCache() {
+        cacheLock.lock()
         UserDefaults.standard.removeObject(forKey: cacheKey)
+        cacheLock.unlock()
     }
 
     @MainActor
@@ -115,33 +146,49 @@ enum RatingsService {
         let settings = store.settings
         var result: [TitleRating] = []
 
-        let cacheID = "\(meta.type):\(meta.id)|"
+        // Canonical identity: the same title reached via a
+        // tmdb: catalog id and via its tt… id shares one entry
+        // instead of fetching (and caching) twice.
+        let identity = meta.resolvedIMDbID ?? meta.id
+        let cacheID = "\(meta.type):\(identity)|"
             + linkedSignature(store: store)
         var cached = loadCache()[cacheID]
-        if let entry = cached,
-           Date().timeIntervalSince1970 - entry.fetchedAt > maxAge {
-            cached = nil
+        if let entry = cached {
+            let age = Date().timeIntervalSince1970 - entry.fetchedAt
+            let limit = entry.complete && !entry.ratings.isEmpty
+                ? maxAge : partialMaxAge
+            if age > limit { cached = nil }
         }
         var remote = cached?.ratings ?? []
         if cached == nil {
+            let expected = expectedSources(store: store)
             remote = await fetchRemote(meta: meta, store: store)
-            if !remote.isEmpty {
-                var all = loadCache()
-                all[cacheID] = CacheEntry(
-                    ratings: remote,
-                    fetchedAt: Date().timeIntervalSince1970)
-                if all.count > 300 {
-                    all = Dictionary(uniqueKeysWithValues:
-                        all.sorted { $0.value.fetchedAt > $1.value.fetchedAt }
-                            .prefix(300).map { ($0.key, $0.value) })
-                }
-                saveCache(all)
+            // Complete = every linked+enabled remote source
+            // answered. IMDb may legitimately come from meta
+            // alone, so it never makes an entry partial.
+            let answered = Set(remote.map(\.source))
+            let complete = expected
+                .subtracting([.imdb])
+                .isSubset(of: answered)
+            cacheLock.lock()
+            var all = loadCache()
+            all[cacheID] = CacheEntry(
+                ratings: remote,
+                fetchedAt: Date().timeIntervalSince1970,
+                complete: complete)
+            if all.count > 300 {
+                all = Dictionary(uniqueKeysWithValues:
+                    all.sorted { $0.value.fetchedAt > $1.value.fetchedAt }
+                        .prefix(300).map { ($0.key, $0.value) })
             }
+            saveCache(all)
+            cacheLock.unlock()
         }
 
         // IMDb: add-on meta wins; OMDb fills the gap when linked.
         if settings.showIMDbRating {
-            if let rating = meta.imdbRating {
+            if let rating = meta.imdbRating,
+               rating.value > 0, rating.value <= 10 {
                 result.append(TitleRating(
                     source: .imdb,
                     display: String(format: "%.1f/10",
@@ -169,6 +216,32 @@ enum RatingsService {
             (order.firstIndex(of: $0.source) ?? 9)
                 < (order.firstIndex(of: $1.source) ?? 9)
         }
+    }
+
+    /// Remote sources that are linked AND enabled right now —
+    /// the set a fetch is expected to answer for.
+    @MainActor
+    private static func expectedSources(store: AppStore)
+        -> Set<TitleRating.Source> {
+        let settings = store.settings
+        var expected: Set<TitleRating.Source> = []
+        if settings.showIMDbRating { expected.insert(.imdb) }
+        if settings.showRottenTomatoesRating,
+           isLinked(.rottenTomatoes, store: store) {
+            expected.insert(.rottenTomatoes)
+        }
+        if settings.showMetacriticRating,
+           isLinked(.metacritic, store: store) {
+            expected.insert(.metacritic)
+        }
+        if settings.showTraktRating, store.trakt.isConnected {
+            expected.insert(.trakt)
+        }
+        if settings.showTMDBRating,
+           isLinked(.tmdb, store: store) {
+            expected.insert(.tmdb)
+        }
+        return expected
     }
 
     @MainActor
@@ -201,9 +274,14 @@ enum RatingsService {
                 display: String(format: "%.1f/10", vote))
         }()
         async let omdb: [TitleRating] = {
+            // No OMDb key = no OMDb fetch, and crucially no
+            // TMDB external_ids lookup just to resolve an id
+            // nobody will use (that request blocked the row).
             guard settings.showIMDbRating
                     || settings.showRottenTomatoesRating
                     || settings.showMetacriticRating,
+                  let key = KeychainStore.load(
+                    KeychainStore.Keys.omdbAPIKey), !key.isEmpty,
                   let imdbID = await resolvedIMDbID(meta: meta)
             else { return [] }
             return await omdbRatings(imdbID: imdbID)
@@ -285,7 +363,7 @@ enum RatingsService {
             guard let url = URL(string: urlString) else { return nil }
             request = URLRequest(url: url)
         }
-        request.timeoutInterval = 15
+        request.timeoutInterval = 8
         guard let (data, response) = try? await URLSession.shared
                 .data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
@@ -308,16 +386,19 @@ enum RatingsService {
                 "https://www.omdbapi.com/?i=\(imdbID)&apikey=\(encoded)")
         else { return [] }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 15
+        request.timeoutInterval = 8
         guard let (data, response) = try? await URLSession.shared
                 .data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data)
-                as? [String: Any] else { return [] }
+                as? [String: Any],
+              (json["Response"] as? String) != "False"
+        else { return [] }
         var result: [TitleRating] = []
         for entry in (json["Ratings"] as? [[String: Any]]) ?? [] {
             guard let source = entry["Source"] as? String,
-                  let value = entry["Value"] as? String else { continue }
+                  let value = entry["Value"] as? String,
+                  value != "N/A", !value.isEmpty else { continue }
             if source == "Internet Movie Database" {
                 // OMDb value looks like "8.8/10".
                 result.append(TitleRating(

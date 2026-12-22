@@ -17,19 +17,44 @@ enum KeychainStore {
 
     /// Returns false when the Keychain rejected the write (e.g.
     /// stripped entitlements) instead of failing silently.
+    /// Updates in place first: the old delete-then-add order
+    /// destroyed the previous secret whenever the add failed.
+    /// Success is verified by reading the value back, so a
+    /// "saved" key that is not actually readable (access-group
+    /// mismatch after re-signing) is reported as failure.
     @discardableResult
     static func save(_ value: String, for key: String) -> Bool {
+        guard !value.isEmpty else { return delete(key) }
         let data = Data(value.utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: key
         ]
-        SecItemDelete(query as CFDictionary)
-        var add = query
-        add[kSecValueData as String] = data
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        // Update carries only the value: changing accessibility
+        // via SecItemUpdate is rejected on some OS versions,
+        // which would fail every overwrite of an existing key.
+        let attributes: [String: Any] = [
+            kSecValueData as String: data
+        ]
+        var status = SecItemUpdate(query as CFDictionary,
+                                   attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            var add = query
+            for (name, attribute) in attributes {
+                add[name] = attribute
+            }
+            add[kSecAttrAccessible as String] =
+                kSecAttrAccessibleAfterFirstUnlock
+            status = SecItemAdd(add as CFDictionary, nil)
+            if status == errSecDuplicateItem {
+                // Raced with another writer: update what is there.
+                status = SecItemUpdate(query as CFDictionary,
+                                       attributes as CFDictionary)
+            }
+        }
+        guard status == errSecSuccess else { return false }
+        return load(key) == value
     }
 
     static func load(_ key: String) -> String? {
@@ -41,18 +66,28 @@ enum KeychainStore {
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        guard SecItemCopyMatching(query as CFDictionary, &item)
+                == errSecSuccess,
+              let data = item as? Data,
+              let value = String(data: data, encoding: .utf8),
+              !value.isEmpty else { return nil }
+        return value
     }
 
-    static func delete(_ key: String) {
+    /// True only when the item is gone afterwards (already-absent
+    /// counts). Callers that report "disconnected / key removed"
+    /// must check this instead of assuming the delete worked.
+    @discardableResult
+    static func delete(_ key: String) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: key
         ]
-        SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess
+                || status == errSecItemNotFound else { return false }
+        return load(key) == nil
     }
 
     enum Keys {
@@ -93,6 +128,9 @@ enum AccountError: LocalizedError, Sendable {
     case notConnected(AccountProvider)
     case server(String)
     case network(String)
+    /// The credential could not be written to (or removed from)
+    /// the Keychain, so claiming "connected" would be a lie.
+    case keychainWriteFailed
     /// Nuvio has no verifiable public account API; the UI explains
     /// the working alternatives instead of inventing endpoints.
     case nuvioNoPublicAPI
@@ -107,6 +145,8 @@ enum AccountError: LocalizedError, Sendable {
             return "حساب \(provider.label) غير مرتبط بعد."
         case .server(let message):
             return "رد الخادم بخطأ: \(message)"
+        case .keychainWriteFailed:
+            return "تعذر حفظ بيانات الحساب في Keychain على هذا الجهاز، فما اعتبرنا الحساب مرتبطًا. جرّب مرة ثانية."
         case .network(let message):
             return "تعذر الاتصال بالخادم. تأكد من الإنترنت وحاول مرة ثانية. (\(message))"
         case .nuvioNoPublicAPI:
@@ -120,7 +160,9 @@ enum AccountError: LocalizedError, Sendable {
 protocol AccountService {
     var provider: AccountProvider { get }
     var state: AccountConnectionState { get }
-    func disconnect()
+    /// False when a stored credential could not be removed.
+    @discardableResult
+    func disconnect() -> Bool
     /// Manifest URLs of the account's add-on collection.
     func fetchAddonManifestURLs() async throws -> [String]
 }
@@ -167,8 +209,16 @@ struct StremioAccountService: AccountService {
            let userEmail = user["email"] as? String, !userEmail.isEmpty {
             label = userEmail
         }
-        KeychainStore.save(authKey, for: KeychainStore.Keys.stremioAuthKey)
-        KeychainStore.save(label, for: KeychainStore.Keys.stremioAccountLabel)
+        guard KeychainStore.save(
+                authKey, for: KeychainStore.Keys.stremioAuthKey)
+        else { throw AccountError.keychainWriteFailed }
+        // The label is cosmetic; failing to store it must not
+        // discard a working authKey, but a stale label from a
+        // previous account must not survive either.
+        if !KeychainStore.save(
+            label, for: KeychainStore.Keys.stremioAccountLabel) {
+            KeychainStore.delete(KeychainStore.Keys.stremioAccountLabel)
+        }
         return label
     }
 
@@ -185,11 +235,20 @@ struct StremioAccountService: AccountService {
             throw AccountError.server("استجابة مجموعة الإضافات غير مفهومة")
         }
         var urls: [String] = []
+        var seen = Set<String>()
         for addon in addons {
-            if let url = addon["transportUrl"] as? String,
-               !url.isEmpty, !urls.contains(url) {
-                urls.append(url)
+            guard let raw = addon["transportUrl"] as? String else {
+                continue
             }
+            let url = raw.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            guard !url.isEmpty, seen.insert(url).inserted else {
+                continue
+            }
+            urls.append(url)
+            // A corrupt/hostile collection must not turn into an
+            // unbounded import loop.
+            if urls.count >= 100 { break }
         }
         return urls
     }
@@ -203,9 +262,13 @@ struct StremioAccountService: AccountService {
         disconnect()
     }
 
-    func disconnect() {
-        KeychainStore.delete(KeychainStore.Keys.stremioAuthKey)
-        KeychainStore.delete(KeychainStore.Keys.stremioAccountLabel)
+    @discardableResult
+    func disconnect() -> Bool {
+        let removedKey = KeychainStore.delete(
+            KeychainStore.Keys.stremioAuthKey)
+        let removedLabel = KeychainStore.delete(
+            KeychainStore.Keys.stremioAccountLabel)
+        return removedKey && removedLabel
     }
 
     private static func post(path: String,
@@ -216,7 +279,12 @@ struct StremioAccountService: AccountService {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        do {
+            request.httpBody = try JSONSerialization.data(
+                withJSONObject: body)
+        } catch {
+            throw AccountError.server("تعذر تجهيز طلب الحساب")
+        }
         request.timeoutInterval = 30
         let data: Data
         let response: URLResponse
@@ -257,7 +325,8 @@ struct NuvioAccountService: AccountService {
 
     var state: AccountConnectionState { .disconnected }
 
-    func disconnect() {
+    @discardableResult
+    func disconnect() -> Bool {
         KeychainStore.delete(KeychainStore.Keys.accountToken(.nuvio))
     }
 

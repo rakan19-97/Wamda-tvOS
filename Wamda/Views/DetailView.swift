@@ -28,6 +28,24 @@ struct DetailView: View {
     @State private var sortOrderLoaded = false
     @State private var qualityFilter: Int? = nil   // qualityRank
     @State private var hdrFilter: HDRKind? = nil
+    @State private var remuxOnlyFilter = false
+    @State private var filtersLoaded = false
+    /// Parsed+scored streams, computed once per stream load /
+    /// settings change. `rankedStreams` used to re-parse every
+    /// stream's name/title/description on EVERY render pass
+    /// (focus moves included) — the detail page's main lag.
+    @State private var cachedRanked: [RankedStream] = []
+    @State private var rankedSignature = ""
+    /// Detail/streams failure + retry (a failed load used to
+    /// leave a silent preview-only page with no way back).
+    @State private var detailFailed = false
+    @State private var detailRetryToken = 0
+    @State private var streamsFailed = false
+    @State private var streamsRetryToken = 0
+    /// Cached default episode (in-progress / first unwatched):
+    /// computing it scans progress aliases for every episode,
+    /// far too heavy to redo on each render via activeVideoID.
+    @State private var defaultVideoID: String?
     @State private var ratings: [TitleRating] = []
     @State private var trailerPreviewActive = false
     @State private var trailerFocusTask: Task<Void, Never>?
@@ -86,9 +104,33 @@ struct DetailView: View {
                          verdict: next)
     }
 
+    /// A trailer that can actually play in-app: a direct media
+    /// URL, not a YouTube watch page wearing an https URL
+    /// (isPlayable alone accepted those, and the player then
+    /// failed on an HTML page). Best stated quality wins.
+    static func isDirectTrailer(_ stream: AddonStream) -> Bool {
+        guard stream.isPlayable, let urlString = stream.url,
+              let url = URL(string: urlString),
+              let host = url.host?.lowercased() else { return false }
+        if host.contains("youtube.") || host == "youtu.be"
+            || host.contains("vimeo.com") {
+            return false
+        }
+        let path = url.path.lowercased()
+        if path.hasSuffix(".html") || path.hasSuffix(".htm") {
+            return false
+        }
+        return true
+    }
+
     /// Direct-URL trailer from add-on meta, if any.
     private var directTrailer: AddonStream? {
-        detail?.trailerStreams?.first { $0.isPlayable }
+        detail?.trailerStreams?
+            .filter(Self.isDirectTrailer)
+            .max {
+                StreamParser.parse($0).qualityRank
+                    < StreamParser.parse($1).qualityRank
+            }
     }
     /// YouTube-only trailer id (no direct playback route in-app).
     private var youtubeTrailerID: String? {
@@ -98,34 +140,72 @@ struct DetailView: View {
         directTrailer != nil || youtubeTrailerID != nil
     }
 
-    private var rankedStreams: [RankedStream] {
-        StreamRanker.rank(groups: streamGroups, settings: store.settings)
+    private var rankedStreams: [RankedStream] { cachedRanked }
+
+    /// Recompute the parsed/scored cache when the groups or a
+    /// ranking-relevant setting changed (called on stream
+    /// arrival and on appear after returning from Settings).
+    private func refreshRankedCache(force: Bool = false) {
+        let settings = store.settings
+        let signature = [
+            streamGroups.map {
+                $0.addon.id + ":\($0.streams.count)"
+            }.joined(separator: ","),
+            "\(settings.preferredQuality)",
+            "\(settings.preferRemuxStreams)",
+            "\(settings.preferDolbyVision)",
+            "\(settings.preferredAudioCodec)",
+            settings.preferredAudioLanguage,
+            "\(settings.maxStreamSizeGB)",
+            "\(settings.playerPreference)",
+            "\(settings.autoPreferredHDR)",
+            "\(settings.debridProvider)",
+        ].joined(separator: "|")
+        guard force || signature != rankedSignature else { return }
+        rankedSignature = signature
+        cachedRanked = StreamRanker.rank(
+            groups: streamGroups, settings: settings)
+    }
+
+    /// The on-page filter chips (quality / HDR / remux-only).
+    /// Play, episode press, «إعداداتي» and the list all obey
+    /// the same predicate — Play used to ignore the chips.
+    private func passesChipFilters(_ ranked: RankedStream) -> Bool {
+        if let qualityFilter,
+           ranked.info.qualityRank != qualityFilter {
+            return false
+        }
+        if let hdrFilter, ranked.info.hdr != hdrFilter {
+            return false
+        }
+        if remuxOnlyFilter, !ranked.info.isRemux {
+            return false
+        }
+        return true
     }
 
     private var displayedStreams: [RankedStream] {
-        var items = rankedStreams
-        if let qualityFilter {
-            items = items.filter { $0.info.qualityRank == qualityFilter }
-        }
-        if let hdrFilter {
-            items = items.filter { $0.info.hdr == hdrFilter }
-        }
-        return StreamRanker.sorted(items, order: sortOrder)
+        StreamRanker.sorted(
+            rankedStreams.filter(passesChipFilters),
+            order: sortOrder)
     }
 
     private var bestStream: RankedStream? {
         // Server memory: if last chosen signature is available again
-        // and passes auto filters, prefer it (auto-restore).
-        if let memory = store.serverMemory(metaID: preview.id) {
+        // and passes auto + chip filters, prefer it (auto-restore).
+        if let memory = store.serverMemory(metaID: preview.id),
+           !memory.signature.isEmpty {
             let remembered = rankedStreams.filter { ranked in
                 StreamRanker.isAutoCandidate(
                     stream: ranked.stream, settings: store.settings)
-                    && StreamRanker.signature(
-                        addonName: ranked.addonName,
-                        info: ranked.info) == memory.signature
+                    && passesChipFilters(ranked)
+                    && ranked.signature == memory.signature
                     && StreamRanker.passesAutoFilters(
                         info: ranked.info, settings: store.settings)
-            }.max { $0.score < $1.score }
+            }.enumerated().max {
+                ($0.element.score, -$0.offset)
+                    < ($1.element.score, -$1.offset)
+            }?.element
             if let remembered { return remembered }
             // Same quality/HDR as last time on this show (item 38):
             // next episode auto-selects the remembered quality even
@@ -138,17 +218,31 @@ struct DetailView: View {
                 let sameQuality = rankedStreams.filter { ranked in
                     StreamRanker.isAutoCandidate(
                         stream: ranked.stream, settings: store.settings)
+                        && passesChipFilters(ranked)
                         && ranked.info.qualityLabel == parts[1]
                         && (parts[3].isEmpty
                             || ranked.info.hdr.rawValue == parts[3])
                         && StreamRanker.passesAutoFilters(
                             info: ranked.info, settings: store.settings)
-                }.max { $0.score < $1.score }
+                }.enumerated().max {
+                    ($0.element.score, -$0.offset)
+                        < ($1.element.score, -$1.offset)
+                }?.element
                 if let sameQuality { return sameQuality }
             }
         }
-        return StreamRanker.best(groups: streamGroups,
-                                 settings: store.settings)
+        // Best auto candidate that also passes the chip
+        // filters, earliest in add-on order on ties.
+        return rankedStreams.filter { ranked in
+            StreamRanker.isAutoCandidate(
+                stream: ranked.stream, settings: store.settings)
+                && passesChipFilters(ranked)
+                && StreamRanker.passesAutoFilters(
+                    info: ranked.info, settings: store.settings)
+        }.enumerated().max {
+            ($0.element.score, -$0.offset)
+                < ($1.element.score, -$1.offset)
+        }?.element
     }
 
     /// Move focus into the stream list («إعداداتي» card first,
@@ -219,9 +313,10 @@ struct DetailView: View {
         guard !speedTesting else { return }
         // Direct streams only: a Debrid (infoHash) pick has no URL
         // to sample until resolved.
-        guard let candidate = rankedStreams
-                .filter({ $0.stream.isPlayable })
-                .max(by: { $0.score < $1.score }),
+        guard let candidate = bestStream
+                ?? displayedStreams
+                    .filter({ $0.stream.isPlayable })
+                    .max(by: { $0.score < $1.score }),
               let urlString = candidate.stream.url,
               let url = URL(string: urlString) else {
             speedTestText = store.tr(
@@ -260,19 +355,95 @@ struct DetailView: View {
     private var videos: [MetaVideo] { detail?.videos ?? [] }
     private var isSeries: Bool { !videos.isEmpty }
 
+    /// Every local key one episode's progress/watched state
+    /// may be stored under: the add-on video id, the IMDb-form
+    /// request id, and the Trakt-canonical id. Reading only
+    /// `video.id` showed no progress (or another episode's)
+    /// whenever Trakt/Infuse had written under the canonical
+    /// form and the metadata add-on keyed videos differently.
+    private func episodeKeys(_ video: MetaVideo) -> [String] {
+        var keys = [video.id]
+        let requestID = video.streamRequestID(
+            imdbID: detail?.resolvedIMDbID
+                ?? preview.resolvedIMDbID)
+        if !keys.contains(requestID) { keys.append(requestID) }
+        if let canonical = TraktIdentity.parse(
+            videoID: requestID, metaID: preview.id,
+            type: preview.type)?.localVideoID,
+           !keys.contains(canonical) {
+            keys.append(canonical)
+        }
+        return keys
+    }
+
+    private func episodeProgress(_ video: MetaVideo) -> Double {
+        for key in episodeKeys(video) {
+            if let value = store.activeProfile.progress[key],
+               value > 0 {
+                return value
+            }
+        }
+        return 0
+    }
+
+    private func isEpisodeWatched(_ video: MetaVideo) -> Bool {
+        episodeKeys(video).contains {
+            store.isWatched(videoID: $0)
+        }
+    }
+
+    private func toggleEpisodeWatched(_ video: MetaVideo) {
+        if isEpisodeWatched(video) {
+            // Clear every alias, or the mark resurrects from
+            // the canonical key on the next render.
+            for key in episodeKeys(video)
+            where store.isWatched(videoID: key) {
+                store.setWatched(
+                    videoID: key, watched: false,
+                    metaID: preview.id, type: preview.type)
+            }
+        } else {
+            store.setWatched(
+                videoID: video.id, watched: true,
+                metaID: preview.id, type: preview.type)
+        }
+    }
+
+    /// Default episode: the one in progress, else the first
+    /// unwatched, else the first — in broadcast order, across
+    /// seasons (opening a show mid-season-2 used to default
+    /// to S1E1 and load its streams/subtitles).
+    private var defaultVideo: MetaVideo? {
+        let regular = videos.filter { ($0.season ?? 1) >= 1 }
+        let pool = regular.isEmpty ? videos : regular
+        if let inProgress = pool.first(where: {
+            let progress = episodeProgress($0)
+            return progress > 0 && progress < 0.95
+                && !isEpisodeWatched($0)
+        }) {
+            return inProgress
+        }
+        return pool.first { !isEpisodeWatched($0) } ?? pool.first
+    }
+
+    private func refreshDefaultEpisode() {
+        defaultVideoID = defaultVideo?.id
+    }
+
     /// Local identity of the active item: selected episode,
-    /// else the item itself. Watched/progress/playback key on
-    /// this; add-on stream requests use `streamRequestID`.
+    /// else the default episode, else the item itself.
     private var activeVideoID: String {
-        // Default episode = first of the default season (first
-        // season >= 1; Season 0 specials only if nothing else),
-        // matching what the episodes row shows selected.
-        selectedVideoID ?? seasonVideos.first?.id
+        selectedVideoID ?? defaultVideoID
             ?? videos.first?.id ?? preview.id
     }
 
     private var activeVideo: MetaVideo? {
         videos.first { $0.id == activeVideoID }
+    }
+
+    private var activeWatched: Bool {
+        if let activeVideo { return isEpisodeWatched(activeVideo) }
+        return store.isWatched(videoID: activeVideoID)
     }
 
     /// ID add-ons are queried with for streams/subtitles, or
@@ -321,8 +492,98 @@ struct DetailView: View {
         guard let video else { return }
         pendingAutoPlayNext = true
         playback = nil
+        selectEpisode(video)
+    }
+
+    /// Single episode-switch path: per-episode state that must
+    /// not leak into the next episode is reset here (the
+    /// previous episode's subtitle file, Arabic-subtitle flag,
+    /// notes and speed result used to carry over).
+    private func selectEpisode(_ video: MetaVideo) {
         selectedVideoID = video.id
-        if let season = video.season { selectedSeason = season }
+        if let season = video.season,
+           seasons.contains(season) {
+            selectedSeason = season
+        }
+        arabicSubtitles = nil
+        actionNote = nil
+        mySettingsNote = nil
+        speedTestText = nil
+        restoreSubtitleChoice()
+    }
+
+    /// Subtitle-file memory is per EPISODE (files are
+    /// episode-specific); the remembered subtitle LANGUAGE
+    /// stays per show in server memory.
+    private var subtitleMemoryKey: String {
+        isSeries ? preview.id + "|" + activeVideoID : preview.id
+    }
+
+    private func restoreSubtitleChoice() {
+        selectedSubtitleURL = store
+            .serverMemory(metaID: subtitleMemoryKey)?.subtitleURL
+    }
+
+    // MARK: Global stream filters
+    //
+    // Quality/HDR/remux chips persist across titles (they used
+    // to reset on every detail page); sort already lives in
+    // Settings and is written back on change below.
+
+    private func loadGlobalFilters() {
+        let defaults = UserDefaults.standard
+        let quality = defaults.integer(
+            forKey: "wamda.detailQualityFilter")
+        qualityFilter = (1...4).contains(quality) ? quality : nil
+        hdrFilter = defaults.string(
+            forKey: "wamda.detailHDRFilter")
+            .flatMap(HDRKind.init(rawValue:))
+        remuxOnlyFilter = defaults.bool(
+            forKey: "wamda.detailRemuxOnly")
+    }
+
+    private func saveGlobalFilters() {
+        let defaults = UserDefaults.standard
+        defaults.set(qualityFilter ?? 0,
+                     forKey: "wamda.detailQualityFilter")
+        if let hdrFilter {
+            defaults.set(hdrFilter.rawValue,
+                         forKey: "wamda.detailHDRFilter")
+        } else {
+            defaults.removeObject(
+                forKey: "wamda.detailHDRFilter")
+        }
+        defaults.set(remuxOnlyFilter,
+                     forKey: "wamda.detailRemuxOnly")
+    }
+
+    /// Shown when no metadata add-on answered: the preview
+    /// still renders, but episodes/cast/ratings need a retry
+    /// instead of a silent dead page.
+    private var detailRetryBanner: some View {
+        HStack(spacing: 24) {
+            Text(store.tr(
+                "ما قدرنا نجلب تفاصيل هذا العنوان من إضافاتك (الحلقات/الطاقم/التقييمات).",
+                "Could not load this title's details from your add-ons (episodes/cast/ratings)."))
+                .font(.system(size: 27))
+                .foregroundColor(.white)
+                .fixedSize(horizontal: false, vertical: true)
+            Button {
+                detailFailed = false
+                detailRetryToken += 1
+            } label: {
+                DetailPillLabel(
+                    title: store.tr("إعادة المحاولة", "Retry"),
+                    symbol: "arrow.clockwise",
+                    palette: store.palette)
+            }
+            .buttonStyle(SnowyGlassFocusButtonStyle(
+                cornerRadius: 38, scale: 1.04))
+        }
+        .padding(24)
+        .frostedGlass(cornerRadius: 20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .focusSection()
     }
 
     var body: some View {
@@ -336,7 +597,12 @@ struct DetailView: View {
                 // section spacing — nothing competes.
                 VStack(alignment: .leading, spacing: 48) {
                     header(proxy)
+                    if detailFailed { detailRetryBanner }
                     if isSeries { episodesSection(proxy) }
+                    // Full cast (the header row is only the
+                    // first 8 circles; this section existed but
+                    // was never placed on the page).
+                    if !castMembers.isEmpty { castSection }
                     similarSection
                     streamsSection
                         .id("streams")
@@ -399,10 +665,15 @@ struct DetailView: View {
                 sortOrderLoaded = true
                 sortOrder = store.settings.streamSortOrder
             }
+            if !filtersLoaded {
+                filtersLoaded = true
+                loadGlobalFilters()
+            }
+            refreshRankedCache()
+            refreshDefaultEpisode()
             if !subtitleChoiceLoaded {
                 subtitleChoiceLoaded = true
-                selectedSubtitleURL = store
-                    .serverMemory(metaID: preview.id)?.subtitleURL
+                restoreSubtitleChoice()
             }
         }
         .onChange(of: focusedAction) { _, action in
@@ -414,11 +685,15 @@ struct DetailView: View {
         .onChange(of: playback) { _, newValue in
             if newValue != nil { stopTrailerPreview() }
         }
-        .task { await loadDetail() }
+        .task(id: detailRetryToken) { await loadDetail() }
         // Keyed on the request ID, not the local video ID: a
         // series issues no request at all until an episode is
         // known (nil), and switching episode cancels/restarts.
-        .task(id: streamRequestID) { await loadStreams() }
+        // The retry token lets the streams retry button re-run
+        // the same episode's load.
+        .task(id: "\(streamRequestID ?? "-")|\(streamsRetryToken)") {
+            await loadStreams()
+        }
     }
 
     /// Detail artwork as a full-screen background (both layouts),
@@ -428,11 +703,16 @@ struct DetailView: View {
     private var detailBackdrop: some View {
         ZStack {
             Color.black
+            // Banner: the WHOLE artwork, uncropped (.fit —
+            // .fill was cropping it to the screen), at the
+            // highest quality the source offers regardless of
+            // the poster-quality/detail toggles.
             PosterImage(urlString: meta.background ?? meta.poster,
                         title: meta.name, kind: .backdrop,
                         fallbackURLString: meta.poster,
-                        qualityOverride: detailQuality,
-                        maxPixelSize: 3840)
+                        qualityOverride: .uhd4k,
+                        maxPixelSize: 3840,
+                        contentMode: .fit)
                 .ignoresSafeArea()
             if trailerPreviewActive, let trailer = directTrailer,
                let url = trailer.url.flatMap(URL.init(string:)) {
@@ -489,10 +769,13 @@ struct DetailView: View {
         // column itself follows the UI direction (Arabic aligns
         // to the right edge of the column).
         return HStack(alignment: .bottom, spacing: 48) {
+            // Poster: whole and uncropped, quality follows the
+            // poster-quality setting again (the forced detail
+            // max-quality + .fill crop was the regression).
             PosterImage(urlString: meta.poster, title: meta.name,
                         fallbackURLString: meta.background,
-                        qualityOverride: detailQuality,
-                        maxPixelSize: 1024)
+                        maxPixelSize: posterWidth * 2,
+                        contentMode: .fit)
                 .frame(width: posterWidth,
                        height: posterWidth * 1.5)
                 .clipShape(RoundedRectangle(cornerRadius: 24,
@@ -546,19 +829,33 @@ struct DetailView: View {
         if let year = meta.displayYear, !year.isEmpty {
             parts.append(year)
         }
-        // IMDb renders as a yellow star beside this line
-        // (metaLineIMDb), only when no IMDb ratings box is
-        // present, so it never appears twice on the page.
+        // The rating beside this line is metaLineRating
+        // (IMDb/TMDB-labelled, toggle-respecting).
         return parts.joined(separator: "  •  ")
     }
 
-    /// IMDb value for the meta line's yellow star, when the
-    /// ratings boxes don't already carry IMDb.
-    private var metaLineIMDb: String? {
-        guard let rating = meta.imdbRating,
-              !ratings.contains(where: { $0.source == .imdb })
-        else { return nil }
-        return String(format: "%.1f", rating.value)
+    /// Meta-line rating, only while the ratings row has not
+    /// loaded. The old yellow IMDb star ignored the
+    /// hide-IMDb setting, duplicated the IMDb box once
+    /// ratings arrived, and — for tmdb:-keyed previews, whose
+    /// `imdbRating` field actually carries the TMDB vote —
+    /// labelled a TMDB score as IMDb. Now: IMDb only from
+    /// loaded detail with IMDb enabled; a tmdb: preview score
+    /// is labelled TMDB and follows the TMDB toggle.
+    private var metaLineRating: (label: String, value: String)? {
+        guard ratings.isEmpty else { return nil }
+        if let rating = detail?.imdbRating,
+           store.settings.showIMDbRating,
+           rating.value > 0, rating.value <= 10 {
+            return ("IMDb", String(format: "%.1f", rating.value))
+        }
+        if detail == nil, preview.id.hasPrefix("tmdb:"),
+           store.settings.showTMDBRating,
+           let rating = preview.imdbRating,
+           rating.value > 0, rating.value <= 10 {
+            return ("TMDB", String(format: "%.1f", rating.value))
+        }
+        return nil
     }
 
     /// Director / status / certification when the add-on sent
@@ -594,16 +891,24 @@ struct DetailView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 1320, alignment: .leading)
 
-            if !metaLine.isEmpty || metaLineIMDb != nil {
+            if !metaLine.isEmpty || metaLineRating != nil {
                 HStack(spacing: 18) {
                     if !metaLine.isEmpty {
                         Text(metaLine)
                             .lineLimit(1)
                             .minimumScaleFactor(0.7)
                     }
-                    if let metaLineIMDb {
-                        IMDbStarRating(text: metaLineIMDb,
-                                       size: 29)
+                    if let metaLineRating {
+                        if metaLineRating.label == "IMDb" {
+                            IMDbStarRating(
+                                text: metaLineRating.value,
+                                size: 29)
+                        } else {
+                            Text("TMDB \(metaLineRating.value)")
+                                .foregroundColor(Color(
+                                    red: 0.05, green: 0.71,
+                                    blue: 0.85))
+                        }
                     }
                 }
                 .font(.system(size: 29, weight: .semibold))
@@ -778,9 +1083,13 @@ struct DetailView: View {
                             proxy.scrollTo("streams", anchor: .top)
                         }
                         if !focusStreamList(allowPending: false) {
-                            actionNote = store.tr(
-                                "ما في رابط جاهز للتشغيل التلقائي حاليًا، ولا رابط قابل للتشغيل في قائمة المصادر.",
-                                "No stream is ready for auto-play right now, and no playable stream is in the source list.")
+                            actionNote = streamGroups.isEmpty
+                                ? store.tr(
+                                    "ما في رابط جاهز للتشغيل التلقائي حاليًا، ولا رابط قابل للتشغيل في قائمة المصادر.",
+                                    "No stream is ready for auto-play right now, and no playable stream is in the source list.")
+                                : store.tr(
+                                    "ما في رابط يطابق فلاترك الحالية (\(mySettingsFilterSummary)). غيّر الفلاتر في قائمة المصادر أو اختر رابطًا يدويًا.",
+                                    "No stream matches your current filters (\(mySettingsFilterSummary)). Change the filters in the source list or pick a stream manually.")
                         }
                     }
                 } label: {
@@ -853,24 +1162,27 @@ struct DetailView: View {
 
                 // علّم كمشاهَد — eye icon.
                 Button {
-                    let watched = store.isWatched(
-                        videoID: activeVideoID)
-                    store.setWatched(
-                        videoID: activeVideoID, watched: !watched,
-                        metaID: preview.id, type: preview.type)
+                    if let activeVideo {
+                        toggleEpisodeWatched(activeVideo)
+                    } else {
+                        store.setWatched(
+                            videoID: activeVideoID,
+                            watched: !store.isWatched(
+                                videoID: activeVideoID),
+                            metaID: preview.id, type: preview.type)
+                    }
                 } label: {
                     DetailIconLabel(
-                        symbol: store.isWatched(videoID: activeVideoID)
+                        symbol: activeWatched
                             ? "eye.fill" : "eye.slash",
                         palette: store.palette,
                         isPrimary: false,
-                        isActive: store.isWatched(
-                            videoID: activeVideoID))
+                        isActive: activeWatched)
                 }
                 .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 56, scale: 1.05))
                 .focused($focusedAction, equals: .watched)
                 .accessibilityLabel(
-                    store.isWatched(videoID: activeVideoID)
+                    activeWatched
                         ? store.tr("شفته", "Watched")
                         : store.tr("علّم كمشاهَد", "Mark Watched"))
 
@@ -1020,7 +1332,8 @@ struct DetailView: View {
         Task { @MainActor in
             let info = await TrailerService
                 .trailer(for: preview, store: store)
-            if let found = info?.directStream, found.isPlayable {
+            if let found = info?.directStream,
+               Self.isDirectTrailer(found) {
                 actionNote = nil
                 presentTrailer(found)
             } else if let ytID = info?.youtubeID ?? youtubeTrailerID {
@@ -1101,6 +1414,11 @@ struct DetailView: View {
         if let selectedSeason, seasons.contains(selectedSeason) {
             return selectedSeason
         }
+        if let season = videos.first(
+            where: { $0.id == defaultVideoID })?.season,
+           seasons.contains(season) {
+            return season
+        }
         return seasons.first ?? 1
     }
 
@@ -1120,8 +1438,11 @@ struct DetailView: View {
                         Button {
                             selectedSeason = season
                             if let first = videos.first(where: {
-                                ($0.season ?? 1) == season }) {
-                                selectedVideoID = first.id
+                                ($0.season ?? 1) == season
+                            }) {
+                                // videos are broadcast-sorted
+                                // on load, so this is E1.
+                                selectEpisode(first)
                             }
                         } label: {
                             SeasonChipLabel(
@@ -1148,11 +1469,17 @@ struct DetailView: View {
             .focusSection()
 
             // Horizontal landscape episode cards (reference layout).
+            // Finale badges precomputed once for the season —
+            // per-card computation rescanned every episode of
+            // the show on every render pass.
+            let finaleByVideoID = finaleBadges()
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top,
                            spacing: WamdaMetrics.itemSpacing) {
                     ForEach(seasonVideos) { video in
-                        episodeCard(video, proxy: proxy)
+                        episodeCard(
+                            video, proxy: proxy,
+                            finale: finaleByVideoID[video.id])
                     }
                 }
                 .padding(.horizontal, 24)
@@ -1177,14 +1504,37 @@ struct DetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// Season/series finale label per video id, computed in
+    /// one pass over the (broadcast-sorted) episode list.
+    private func finaleBadges() -> [String: String] {
+        var lastBySeason: [Int: MetaVideo] = [:]
+        for video in videos {
+            if let season = video.season {
+                lastBySeason[season] = video
+            }
+        }
+        guard let maxSeason = lastBySeason.keys.max()
+        else { return [:] }
+        let status = (detail?.status ?? "").lowercased()
+        let ended = status.contains("ended")
+            || status.contains("cancel")
+            || status.contains("منتهي")
+        var result: [String: String] = [:]
+        for (season, video) in lastBySeason {
+            result[video.id] = season == maxSeason && ended
+                ? store.tr("نهاية المسلسل", "Series finale")
+                : store.tr("آخر حلقة بالموسم", "Season finale")
+        }
+        return result
+    }
+
     private func episodeCard(_ video: MetaVideo,
-                             proxy: ScrollViewProxy) -> some View {
-        let watched = store.isWatched(videoID: video.id)
+                             proxy: ScrollViewProxy,
+                             finale: String? = nil) -> some View {
+        let watched = isEpisodeWatched(video)
         let hideDetails = store.settings.hideSpoilers && !watched
-        let progress = store.activeProfile.progress[video.id] ?? 0
-        let isSelected = selectedVideoID == video.id
-            || (selectedVideoID == nil
-                && video.id == seasonVideos.first?.id)
+        let progress = episodeProgress(video)
+        let isSelected = video.id == activeVideoID
         return Button {
             // Press = play (Rakan: episode press must work):
             // already-active episode with streams ready plays its
@@ -1198,11 +1548,7 @@ struct DetailView: View {
                 playStream(best.stream, addonName: best.addonName)
             } else {
                 pendingAutoPlayNext = true
-                selectedVideoID = video.id
-                if let season = video.season,
-                   seasons.contains(season) {
-                    selectedSeason = season
-                }
+                selectEpisode(video)
                 // Same episode but streams still loading: the
                 // .task(id:) will not re-run, loadStreams already
                 // in flight picks the flag up on completion.
@@ -1229,9 +1575,9 @@ struct DetailView: View {
                             fallbackURLString: hideDetails
                                 ? meta.poster
                                 : (meta.background ?? meta.poster),
-                            // Episode stills always max quality.
-                            qualityOverride: .uhd4k,
-                            maxPixelSize: 1600)
+                            qualityOverride: detailQuality,
+                            maxPixelSize: 960,
+                            contentMode: .fit)
                             .frame(width: 480, height: 270)
                         if hideDetails {
                             Color.black.opacity(0.45)
@@ -1296,9 +1642,7 @@ struct DetailView: View {
                         .minimumScaleFactor(0.85)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(width: 480, alignment: .leading)
-                    if let detail,
-                       let finale = DiscoveryService.finaleBadge(
-                           video: video, detail: detail) {
+                    if let finale {
                         Text(finale)
                             .font(.system(size: 24, weight: .bold))
                             .foregroundColor(.black)
@@ -1343,11 +1687,7 @@ struct DetailView: View {
                 // (after its streams load, if needed).
                 pendingAutoPlayNext = false
                 let episodeChanged = video.id != activeVideoID
-                selectedVideoID = video.id
-                if let season = video.season,
-                   seasons.contains(season) {
-                    selectedSeason = season
-                }
+                selectEpisode(video)
                 withAnimation {
                     proxy.scrollTo("streams", anchor: .top)
                 }
@@ -1364,9 +1704,7 @@ struct DetailView: View {
                       systemImage: "server.rack")
             }
             Button {
-                store.setWatched(
-                    videoID: video.id, watched: !watched,
-                    metaID: preview.id, type: preview.type)
+                toggleEpisodeWatched(video)
             } label: {
                 Label(watched
                       ? store.tr("علّم كغير مشاهَدة",
@@ -1392,20 +1730,36 @@ struct DetailView: View {
         return candidates.first
     }
 
-    private func airDateText(_ released: String) -> String {
-        let parser = ISO8601DateFormatter()
-        let dayParser = DateFormatter()
-        dayParser.dateFormat = "yyyy-MM-dd"
-        dayParser.locale = Locale(identifier: "en_US_POSIX")
-        let date = parser.date(from: released)
-            ?? dayParser.date(from: String(released.prefix(10)))
-        guard let date else { return released }
+    // Formatters are expensive to build; per-card/per-render
+    // construction was part of the detail-page lag.
+    private static let isoParser = ISO8601DateFormatter()
+    private static let dayParser: DateFormatter = {
         let formatter = DateFormatter()
-        formatter.locale = Locale(
-            identifier: store.settings.language == .arabic
-                ? "ar" : "en")
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return formatter
+    }()
+    private static let arabicDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ar")
         formatter.dateStyle = .medium
-        return formatter.string(from: date)
+        return formatter
+    }()
+    private static let englishDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en")
+        formatter.dateStyle = .medium
+        return formatter
+    }()
+
+    private func airDateText(_ released: String) -> String {
+        let date = Self.isoParser.date(from: released)
+            ?? Self.dayParser.date(
+                from: String(released.prefix(10)))
+        guard let date else { return released }
+        return (store.settings.language == .arabic
+                ? Self.arabicDateFormatter
+                : Self.englishDateFormatter).string(from: date)
     }
 
     private func episodeLabel(_ video: MetaVideo) -> String {
@@ -1493,7 +1847,10 @@ struct DetailView: View {
                     .padding(.horizontal, 24)
                     .padding(.vertical, 24)
                 }
-                .environment(\.layoutDirection, .leftToRight)
+                .defaultScrollAnchor(.leading)
+                .environment(\.layoutDirection,
+                             store.settings.language
+                                .layoutDirection)
                 .padding(.horizontal, -24)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .focusSection()
@@ -1528,7 +1885,9 @@ struct DetailView: View {
     // MARK: Streams
 
     private var streamsSection: some View {
-        VStack(alignment: .leading, spacing: 20) {
+        // Filter+sort once per render, not per group.
+        let displayed = displayedStreams
+        return VStack(alignment: .leading, spacing: 20) {
             Text(store.tr("المصدر — روابط المشاهدة من إضافاتك", "Source — streams from your add-ons"))
                 .font(.system(size: 38, weight: .bold))
                 .foregroundColor(.white)
@@ -1561,14 +1920,55 @@ struct DetailView: View {
                               "No add-ons installed yet."))
                     .font(.system(size: 27))
                     .foregroundColor(store.palette.secondaryText)
-            } else if isLoadingStreams {
-                ProgressView()
             } else if streamGroups.isEmpty {
-                Text(store.tr("إضافاتك ما رجّعت روابط لهذا العنوان.",
-                              "Your add-ons returned no streams for this title."))
-                    .font(.system(size: 27))
-                    .foregroundColor(store.palette.secondaryText)
+                if isLoadingStreams {
+                    ProgressView()
+                } else {
+                    // Distinguish "add-ons timed out" (retry
+                    // helps) from "no streams exist".
+                    VStack(alignment: .leading, spacing: 18) {
+                        Text(streamsFailed
+                             ? store.tr(
+                                "إضافاتك ما ردّت في الوقت المحدد. تحقق من الاتصال وجرّب مرة ثانية.",
+                                "Your add-ons did not answer in time. Check the connection and retry.")
+                             : store.tr(
+                                "إضافاتك ما رجّعت روابط لهذا العنوان.",
+                                "Your add-ons returned no streams for this title."))
+                            .font(.system(size: 27))
+                            .foregroundColor(
+                                store.palette.secondaryText)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                        Button {
+                            streamsFailed = false
+                            streamsRetryToken += 1
+                        } label: {
+                            DetailPillLabel(
+                                title: store.tr(
+                                    "إعادة جلب الروابط",
+                                    "Reload Streams"),
+                                symbol: "arrow.clockwise",
+                                palette: store.palette)
+                        }
+                        .buttonStyle(SnowyGlassFocusButtonStyle(
+                            cornerRadius: 38, scale: 1.04))
+                    }
+                    .focusSection()
+                }
             } else {
+                if isLoadingStreams {
+                    // Progressive: arrived groups are already
+                    // playable below while the rest load.
+                    HStack(spacing: 14) {
+                        ProgressView()
+                        Text(store.tr(
+                            "جارٍ جلب روابط إضافية من باقي إضافاتك…",
+                            "Still loading streams from your other add-ons…"))
+                            .font(.system(size: 25))
+                            .foregroundColor(
+                                store.palette.secondaryText)
+                    }
+                }
                 mySettingsCard
                 if let mySettingsNote {
                     Text(mySettingsNote)
@@ -1611,7 +2011,7 @@ struct DetailView: View {
                         .frame(maxWidth: 1500, alignment: .leading)
                 }
                 streamControls
-                if displayedStreams.isEmpty {
+                if displayed.isEmpty {
                     Text(store.tr(
                         "ما في روابط تطابق الفلترة الحالية.",
                         "No streams match the current filters."))
@@ -1626,11 +2026,14 @@ struct DetailView: View {
                         // not name: same-named add-ons (two
                         // configs of one service) each keep their
                         // own group instead of merging/duplicating.
-                        let groupStreams = displayedStreams.filter {
+                        let groupStreams = displayed.filter {
                             $0.addonID == group.addon.id
                         }
                         if !groupStreams.isEmpty {
-                        VStack(alignment: .leading, spacing: 18) {
+                        // Lazy: hundreds of stream cards in a
+                        // plain VStack all laid out up front.
+                        LazyVStack(alignment: .leading,
+                                   spacing: 18) {
                             ForEach(groupStreams) { ranked in
                                 streamRow(ranked)
                             }
@@ -1652,7 +2055,7 @@ struct DetailView: View {
             Button {
                 selectedSubtitleURL = nil
                 store.rememberSubtitleChoice(
-                    metaID: preview.id, subtitle: nil)
+                    metaID: subtitleMemoryKey, subtitle: nil)
             } label: {
                 Label(store.tr("تلقائي (اللغة المفضلة)",
                                "Automatic (preferred language)"),
@@ -1663,7 +2066,8 @@ struct DetailView: View {
                 Button {
                     selectedSubtitleURL = subtitle.url
                     store.rememberSubtitleChoice(
-                        metaID: preview.id, subtitle: subtitle)
+                        metaID: subtitleMemoryKey,
+                        subtitle: subtitle)
                 } label: {
                     Label(subtitle.pickerLabel,
                           systemImage: selectedSubtitleURL == subtitle.url
@@ -1694,6 +2098,9 @@ struct DetailView: View {
     }
 
     private var chosenSubtitle: AddonSubtitle? {
+        // Only a file from THIS episode's subtitle list: a
+        // remembered URL from another episode must never be
+        // handed to the player for this one.
         if let selectedSubtitleURL {
             return subtitles.first { $0.url == selectedSubtitleURL }
         }
@@ -1732,10 +2139,7 @@ struct DetailView: View {
                 stream: ranked.stream, settings: store.settings)
                 && StreamRanker.passesAutoFilters(
                     info: ranked.info, settings: store.settings)
-                && (qualityFilter == nil
-                    || ranked.info.qualityRank == qualityFilter)
-                && (hdrFilter == nil
-                    || ranked.info.hdr == hdrFilter)
+                && passesChipFilters(ranked)
         }
         // Server memory wins inside the matching set (same rule
         // as bestStream), else the highest-ranked match.
@@ -1743,7 +2147,10 @@ struct DetailView: View {
            candidates.contains(where: { $0.id == best.id }) {
             return best
         }
-        return candidates.max { $0.score < $1.score }
+        return candidates.enumerated().max {
+            ($0.element.score, -$0.offset)
+                < ($1.element.score, -$1.offset)
+        }?.element
     }
 
     /// Human summary of the filters the card matched against.
@@ -1758,6 +2165,9 @@ struct DetailView: View {
             case 1: return "SD"
             default: return store.tr("أي جودة", "Any quality")
             }
+        }
+        if remuxOnlyFilter {
+            parts.append(store.tr("ريمكس فقط", "Remux only"))
         }
         if let qualityFilter {
             parts.append(rankLabel(qualityFilter))
@@ -1907,59 +2317,70 @@ struct DetailView: View {
             filterRow(title: store.tr("الترتيب", "Sort")) {
                 filterChip(store.tr("إعداداتي", "My Settings"),
                            selected: sortOrder == .smart) {
-                    sortOrder = .smart
+                    setSortOrder(.smart)
                 }
                 filterChip(store.tr("الجودة", "Quality"),
                            selected: sortOrder == .quality) {
-                    sortOrder = .quality
+                    setSortOrder(.quality)
                 }
                 filterChip(store.tr("الحجم", "Size"),
                            selected: sortOrder == .size) {
-                    sortOrder = .size
+                    setSortOrder(.size)
                 }
                 filterChip(store.tr("حسب الإضافة", "By Add-on"),
                            selected: sortOrder == .addonOrder) {
-                    sortOrder = .addonOrder
+                    setSortOrder(.addonOrder)
                 }
             }
             filterRow(title: store.tr("فلتر الجودة",
                                       "Quality Filter")) {
                 filterChip(store.tr("الكل", "All"),
                            selected: qualityFilter == nil) {
-                    qualityFilter = nil
+                    qualityFilter = nil; saveGlobalFilters()
                 }
                 filterChip("4K", selected: qualityFilter == 4) {
-                    qualityFilter = 4
+                    qualityFilter = 4; saveGlobalFilters()
                 }
                 filterChip("1080p", selected: qualityFilter == 3) {
-                    qualityFilter = 3
+                    qualityFilter = 3; saveGlobalFilters()
                 }
                 filterChip("720p", selected: qualityFilter == 2) {
-                    qualityFilter = 2
+                    qualityFilter = 2; saveGlobalFilters()
                 }
                 filterChip("SD", selected: qualityFilter == 1) {
-                    qualityFilter = 1
+                    qualityFilter = 1; saveGlobalFilters()
                 }
             }
             filterRow(title: "HDR") {
                 filterChip(store.tr("الكل", "All"),
                            selected: hdrFilter == nil) {
-                    hdrFilter = nil
+                    hdrFilter = nil; saveGlobalFilters()
                 }
                 filterChip("Dolby Vision",
                            selected: hdrFilter == .dolbyVision) {
-                    hdrFilter = .dolbyVision
+                    hdrFilter = .dolbyVision; saveGlobalFilters()
                 }
                 filterChip("HDR10+",
                            selected: hdrFilter == .hdr10Plus) {
-                    hdrFilter = .hdr10Plus
+                    hdrFilter = .hdr10Plus; saveGlobalFilters()
                 }
                 filterChip("HDR10",
                            selected: hdrFilter == .hdr10) {
-                    hdrFilter = .hdr10
+                    hdrFilter = .hdr10; saveGlobalFilters()
                 }
                 filterChip("HLG", selected: hdrFilter == .hlg) {
-                    hdrFilter = .hlg
+                    hdrFilter = .hlg; saveGlobalFilters()
+                }
+            }
+            filterRow(title: store.tr("المصدر", "Source")) {
+                filterChip(store.tr("الكل", "All"),
+                           selected: !remuxOnlyFilter) {
+                    remuxOnlyFilter = false
+                    saveGlobalFilters()
+                }
+                filterChip("REMUX", selected: remuxOnlyFilter) {
+                    remuxOnlyFilter = true
+                    saveGlobalFilters()
                 }
             }
         }
@@ -1967,6 +2388,12 @@ struct DetailView: View {
         .background(store.palette.surface.opacity(0.55))
         .cornerRadius(20)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func setSortOrder(_ order: StreamSortOrder) {
+        sortOrder = order
+        // Global: the choice survives leaving the title.
+        store.settings.streamSortOrder = order
     }
 
     private func filterRow<Content: View>(
@@ -2054,69 +2481,93 @@ struct DetailView: View {
                             addonName: String? = nil) {
         guard stream.isPlayable || stream.isDebridResolvable
         else { return }
-        // Existing title/metadata parsing: dvProfileLabel is
-        // "Profile 7 FEL" when the stream name/title/description
-        // carries a Profile 7 / P7 FEL / FEL hint.
         let info = StreamParser.parse(stream)
-        // ذاكرة السيرفر: remember signature + subtitle choice.
-        if let addonName {
+        // Snapshot everything episode-specific NOW. The async
+        // path below (Debrid resolve, Trakt pull) used to read
+        // activeVideoID/subtitles/effectiveSubtitle AFTER the
+        // awaits, so switching episode mid-resolve played the
+        // stream as the wrong episode with the wrong subtitle
+        // file and resume position.
+        let videoID = activeVideoID
+        let episode = activeVideo
+        let subtitleList = subtitles
+        let preferredSubtitle = effectiveSubtitle
+        let subtitleLanguage = chosenSubtitle?.lang
+            ?? store.serverMemory(metaID: preview.id)?
+                .subtitleLanguage
+            ?? store.settings.preferredSubtitleLanguage
+        let title = meta.name
+        let poster = meta.poster
+        let genres = meta.genres ?? []
+        let hasNext = nextVideo != nil
+        let hasPrevious = previousVideo != nil
+        let runtimeMinutes = parsedRuntimeMinutes
+        // Server memory is written only AFTER the stream
+        // actually starts (below): remembering before Debrid
+        // resolution / Infuse handoff poisoned the memory with
+        // servers that never played.
+        func rememberAfterSuccess() {
+            guard let addonName else { return }
             store.rememberServer(
                 metaID: preview.id, addonName: addonName,
-                info: info,
-                subtitleLanguage: chosenSubtitle?.lang
-                    ?? store.serverMemory(metaID: preview.id)?
-                        .subtitleLanguage
-                    ?? store.settings.preferredSubtitleLanguage)
+                info: info, subtitleLanguage: subtitleLanguage)
         }
         Task { @MainActor in
             guard let ready = await debridResolved(stream)
             else { return }
             // Every play path funnels through here (Play,
             // «إعداداتي», episode press, stream row,
-            // comparison), so
-            // this is the one routing decision: the external-
-            // Infuse preference as before, plus — only when the
-            // user turned it on (default off) — Dolby Vision
-            // Profile 7/FEL streams, which Infuse presents
-            // natively. playInInfuse forwards the resume
-            // position and the chosen/preferred subtitle file
-            // exactly as the manual Infuse button does.
-            // Everything else stays on the internal player.
+            // comparison), so this is the one routing decision:
+            // the external-Infuse preference, plus — only when
+            // the user turned it on — Dolby Vision Profile
+            // 7/FEL streams, which Infuse presents natively.
             let routeToInfuse =
                 store.settings.playerPreference == .externalInfuse
                 || (store.settings.routeProfile7ToInfuse
                     && info.dvProfileLabel == "Profile 7 FEL")
             if routeToInfuse {
-                await playInInfuse(ready)
+                if await playInInfuse(
+                    ready, videoID: videoID, episode: episode,
+                    subtitleList: subtitleList,
+                    preferredSubtitle: preferredSubtitle) {
+                    rememberAfterSuccess()
+                }
             } else {
                 await store.trakt.pullSync(force: true)
-                let canonicalID = TraktIdentity.parse(
-                    videoID: activeVideoID, metaID: preview.id,
-                    type: preview.type)?.localVideoID
-                let fraction = store.activeProfile
-                    .progress[activeVideoID]
-                    ?? canonicalID.flatMap {
-                        store.activeProfile.progress[$0] }
+                let fraction: Double?
+                if let episode {
+                    fraction = episodeProgress(episode)
+                } else {
+                    let canonicalID = TraktIdentity.parse(
+                        videoID: videoID, metaID: preview.id,
+                        type: preview.type)?.localVideoID
+                    fraction = store.activeProfile.progress[videoID]
+                        ?? canonicalID.flatMap {
+                            store.activeProfile.progress[$0] }
+                }
                 let resume = (fraction ?? 0) > 0
+                    && (fraction ?? 0) < 0.95
                     ? (fraction ?? 0)
-                        * Double(parsedRuntimeMinutes ?? 0) * 60
+                        * Double(runtimeMinutes ?? 0) * 60
                     : 0
                 playback = PlaybackRequest(
                     stream: ready,
-                    title: meta.name,
+                    title: title,
                     type: preview.type,
-                    videoID: activeVideoID,
+                    videoID: videoID,
                     metaID: preview.id,
-                    poster: meta.poster,
+                    poster: poster,
                     resumeSeconds: resume,
-                    subtitles: subtitles,
-                    genres: meta.genres ?? [],
-                    hasNextEpisode: nextVideo != nil,
-                    hasPreviousEpisode: previousVideo != nil,
-                    preferredSubtitleURL: effectiveSubtitle?.url
-                        ?? selectedSubtitleURL,
+                    subtitles: subtitleList,
+                    genres: genres,
+                    hasNextEpisode: hasNext,
+                    hasPreviousEpisode: hasPrevious,
+                    // Never a remembered URL from another
+                    // episode: only this episode's chosen file.
+                    preferredSubtitleURL: preferredSubtitle?.url,
                     preferredSubtitleTrackName:
-                        effectiveSubtitle?.trackName)
+                        preferredSubtitle?.trackName)
+                rememberAfterSuccess()
             }
         }
     }
@@ -2250,9 +2701,18 @@ struct DetailView: View {
             // Per-stream external player, long-press (the old
             // side button broke the full-width card).
             Button {
+                let addonName = ranked.addonName
+                let info = ranked.info
                 Task { @MainActor in
-                    if let ready = await debridResolved(stream) {
-                        await playInInfuse(ready)
+                    if let ready = await debridResolved(stream),
+                       await playInInfuse(ready) {
+                        store.rememberServer(
+                            metaID: preview.id,
+                            addonName: addonName, info: info,
+                            subtitleLanguage: chosenSubtitle?.lang
+                                ?? store.serverMemory(
+                                    metaID: preview.id)?
+                                    .subtitleLanguage)
                     }
                 }
             } label: {
@@ -2421,25 +2881,46 @@ struct DetailView: View {
     /// Proxy headers cannot be passed — warned about when present.
     /// On return (wamda://success) AppStore pulls Trakt again so
     /// Wamda reflects what Infuse scrobbled.
+    /// Returns true only when Infuse actually opened, so
+    /// callers can defer server memory until success.
     @MainActor
-    private func playInInfuse(_ stream: AddonStream) async {
-        guard stream.isPlayable, let streamURL = stream.url else { return }
+    @discardableResult
+    private func playInInfuse(
+        _ stream: AddonStream,
+        videoID: String? = nil,
+        episode: MetaVideo? = nil,
+        subtitleList: [AddonSubtitle]? = nil,
+        preferredSubtitle: AddonSubtitle? = nil
+    ) async -> Bool {
+        // Snapshot before any await (see playStream).
+        let videoID = videoID ?? activeVideoID
+        let episode = episode ?? activeVideo
+        let subtitleList = subtitleList ?? subtitles
+        let preferredSubtitle = preferredSubtitle
+            ?? effectiveSubtitle
+        guard stream.isPlayable, let streamURL = stream.url
+        else { return false }
         guard ExternalPlayerService.isInfuseAvailable else {
             externalPlayerMessage = store.tr(
                 "Infuse غير مثبّت على هذا الجهاز. ثبّته من App Store (إصدار 8.4.7 أو أحدث) أو شغّل الرابط بمشغّل Wamda الداخلي.",
                 "Infuse is not installed on this device. Install it from the App Store (8.4.7 or later), or play this stream with Wamda's built-in player.")
-            return
+            return false
         }
 
         await store.trakt.pullSync(force: true)
 
-        // Trakt may store progress under the canonical IMDb/TMDB id
-        // even when the add-on video id differs slightly; check both.
-        let canonicalID = TraktIdentity.parse(
-            videoID: activeVideoID, metaID: preview.id,
-            type: preview.type)?.localVideoID
-        let fraction = store.activeProfile.progress[activeVideoID]
-            ?? canonicalID.flatMap { store.activeProfile.progress[$0] }
+        // Progress under any of the episode's identity aliases.
+        let fraction: Double?
+        if let episode {
+            fraction = episodeProgress(episode)
+        } else {
+            let canonicalID = TraktIdentity.parse(
+                videoID: videoID, metaID: preview.id,
+                type: preview.type)?.localVideoID
+            fraction = store.activeProfile.progress[videoID]
+                ?? canonicalID.flatMap {
+                    store.activeProfile.progress[$0] }
+        }
         var positionSeconds: Int?
         if let fraction, fraction > 0,
            let runtimeMinutes = parsedRuntimeMinutes {
@@ -2454,9 +2935,9 @@ struct DetailView: View {
         let preferred = store.serverMemory(metaID: preview.id)?
             .subtitleLanguage
             ?? store.settings.preferredSubtitleLanguage
-        let subtitle = effectiveSubtitle ?? subtitles.first {
+        let subtitle = preferredSubtitle ?? subtitleList.first {
             $0.lang.lowercased().hasPrefix(preferred.lowercased())
-        } ?? subtitles.first
+        } ?? subtitleList.first
 
         let opened = await ExternalPlayerService.openInInfuse(
             streamURL: streamURL,
@@ -2468,6 +2949,7 @@ struct DetailView: View {
             externalPlayerMessage = store.tr(
                 "ما قدرنا نفتح Infuse. تأكد إنه مثبّت ومحدّث، أو جرّب مشغّل Wamda الداخلي.",
                 "Could not open Infuse. Make sure it is installed and up to date, or try Wamda's built-in player.")
+            return false
         } else if !stream.requestHeaders.isEmpty {
             externalPlayerMessage = store.tr(
                 "تنبيه: هذا الرابط يحتاج هيدرز خاصة ما تنتقل لـ Infuse، فممكن يفشل هناك. مشغّل Wamda الداخلي يدعمها.",
@@ -2475,6 +2957,7 @@ struct DetailView: View {
         } else {
             externalPlayerMessage = nil
         }
+        return true
     }
 
     /// Runtime in minutes parsed from meta text like "142 min" / "2h 22m".
@@ -2498,22 +2981,53 @@ struct DetailView: View {
     @MainActor
     private func loadDetail() async {
         let client = store.addonClient
-        // Arabic-preferring merged meta from ALL metadata add-ons
-        // (same add-ons show Arabic in Stremio; first-answer was English).
-        if let loaded = await client.bestMeta(
+        // Arabic-preferring merged meta from ALL metadata
+        // add-ons, delivered progressively: the page renders
+        // the first good answer while slower add-ons merge in,
+        // instead of blocking on the slowest one.
+        let loaded = await client.bestMeta(
             addons: store.enabledAddons, type: preview.type,
-            id: preview.id, preview: preview) {
-            detail = loaded
-            ratings = await RatingsService.ratings(for: loaded, store: store)
-            Task {
-                castMembers = await DiscoveryService.cast(for: loaded)
-                castLoaded = true
-            }
-            Task {
-                similarTitles = await DiscoveryService.similar(
-                    for: loaded, store: store)
-                similarLoaded = true
-            }
+            id: preview.id, preview: preview,
+            onPartial: { partial in
+                var partial = partial
+                partial.videos = AddonClient.sortedVideos(
+                    partial.videos)
+                detail = partial
+                if defaultVideoID == nil {
+                    refreshDefaultEpisode()
+                }
+            })
+        guard !Task.isCancelled else { return }
+        guard var loaded else {
+            // Failure is visible and retryable, not a silent
+            // preview-only page.
+            detailFailed = detail == nil
+            castLoaded = true
+            similarLoaded = true
+            return
+        }
+        detailFailed = false
+        loaded.videos = AddonClient.sortedVideos(loaded.videos)
+        detail = loaded
+        // Episode identity is known now: restore that
+        // episode's subtitle-file choice (onAppear ran before
+        // the episode list existed).
+        refreshDefaultEpisode()
+        if subtitleChoiceLoaded { restoreSubtitleChoice() }
+        // Ratings, cast and similar in parallel — ratings used
+        // to be awaited before cast/similar even started.
+        Task { @MainActor in
+            ratings = await RatingsService.ratings(
+                for: loaded, store: store)
+        }
+        Task { @MainActor in
+            castMembers = await DiscoveryService.cast(for: loaded)
+            castLoaded = true
+        }
+        Task { @MainActor in
+            similarTitles = await DiscoveryService.similar(
+                for: loaded, store: store)
+            similarLoaded = true
         }
     }
 
@@ -2522,13 +3036,14 @@ struct DetailView: View {
         // Capture the requested ID up front. Every result is
         // discarded if the selection has moved on since —
         // `.task(id:)` cancellation alone is not enough because
-        // the client's per-add-on `try?` swallows cancellation
-        // and still returns (partial/stale) groups, which used
-        // to overwrite the new episode's streams.
+        // the client's per-add-on error handling can still
+        // return (partial/stale) groups, which used to
+        // overwrite the new episode's streams.
         guard let requestedID = streamRequestID else {
             // Series with no episode selected/known yet: issue
             // no series-level request (see streamRequestID).
             streamGroups = []
+            cachedRanked = []
             subtitles = []
             isLoadingStreams = false
             return
@@ -2540,39 +3055,64 @@ struct DetailView: View {
             return
         }
         isLoadingStreams = true
-        // Previous episode's streams must not stay playable
-        // (Play/bestStream) while this episode loads.
+        streamsFailed = false
+        // Previous episode's streams/subtitles must not stay
+        // playable while this episode loads.
         streamGroups = []
+        cachedRanked = []
+        rankedSignature = ""
         subtitles = []
+        arabicSubtitles = nil
         let client = store.addonClient
-        let groups = await client.allStreams(
-            addons: store.enabledAddons, type: preview.type,
-            videoID: requestedID)
-        guard !Task.isCancelled,
-              streamRequestID == requestedID else { return }
-        streamGroups = groups
-        let fetchedSubtitles = await client.allSubtitles(
-            addons: store.enabledAddons, type: preview.type,
-            videoID: requestedID)
-        guard !Task.isCancelled,
-              streamRequestID == requestedID else { return }
-        subtitles = fetchedSubtitles
-        // Arabic availability from already-fetched subtitles first,
-        // else cached add-on query (title + episode ids).
-        if subtitles.contains(where: {
-            DiscoveryService.isArabicLanguage($0.lang)
-        }) {
-            arabicSubtitles = true
-        } else {
-            var ids = [preview.id]
-            if requestedID != preview.id { ids.append(requestedID) }
-            let available = await DiscoveryService
-                .arabicSubtitlesAvailable(
-                    store: store, type: preview.type, videoIDs: ids)
-            guard !Task.isCancelled,
-                  streamRequestID == requestedID else { return }
-            arabicSubtitles = available
+        // Subtitles load in the background: they used to be
+        // awaited after streams (plus an Arabic-availability
+        // re-query of every subtitle add-on), keeping
+        // isLoadingStreams true and Play blocked long after
+        // the streams themselves had arrived.
+        Task { @MainActor in
+            let fetched = await client.allSubtitles(
+                addons: store.enabledAddons, type: preview.type,
+                videoID: requestedID)
+            guard streamRequestID == requestedID else { return }
+            subtitles = fetched
+            if fetched.contains(where: {
+                DiscoveryService.isArabicLanguage($0.lang)
+            }) {
+                arabicSubtitles = true
+            } else {
+                // Title-level check (cached) as a background
+                // extra; never blocks streams/Play.
+                var ids = [preview.id]
+                if requestedID != preview.id {
+                    ids.append(requestedID)
+                }
+                let available = await DiscoveryService
+                    .arabicSubtitlesAvailable(
+                        store: store, type: preview.type,
+                        videoIDs: ids)
+                guard streamRequestID == requestedID else {
+                    return
+                }
+                arabicSubtitles = available ? true : nil
+            }
         }
+        // Streams arrive progressively per add-on; the list and
+        // Play work on the first answers.
+        let result = await client.allStreamsResult(
+            addons: store.enabledAddons, type: preview.type,
+            videoID: requestedID,
+            onPartial: { groups in
+                guard streamRequestID == requestedID else { return }
+                streamGroups = groups
+                refreshRankedCache(force: true)
+            })
+        guard !Task.isCancelled,
+              streamRequestID == requestedID else { return }
+        streamGroups = result.groups
+        refreshRankedCache(force: true)
+        streamsFailed = result.groups.isEmpty
+            && result.candidates > 0
+            && result.failures == result.candidates
         isLoadingStreams = false
         // Consume the pending intents exactly once: a flag left
         // set after this load would steal focus on the next

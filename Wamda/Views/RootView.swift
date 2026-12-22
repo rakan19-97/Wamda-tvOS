@@ -183,7 +183,6 @@ struct RootView: View {
     /// restore focus to the CURRENT section's chrome item instead
     /// of the system default (which read as "focus jumps Home").
     @FocusState private var chromeFocus: String?
-    @FocusState private var guestExitFocused: Bool
     /// Home claims initial focus (hero banner) exactly once per
     /// launch; returning to Home from another section keeps
     /// focus in the chrome the user is navigating.
@@ -400,7 +399,7 @@ struct RootView: View {
             .sheet(item: Binding(
                 get: { store.pinChallenge },
                 set: { store.pinChallenge = $0 })) { challenge in
-                PINEntryView(challenge: challenge)
+                AttemptLimitedPINView(challenge: challenge)
                     .environmentObject(store)
             }
         }
@@ -431,11 +430,6 @@ struct RootView: View {
                     .animation(.easeInOut(duration: 0.35),
                                value: chromeOpacity)
                     .allowsHitTesting(false)
-            }
-        }
-        .overlay(alignment: .bottom) {
-            if store.isGuestMode {
-                guestBar
             }
         }
         // قائمتي fly animation: above the NavigationStack so it
@@ -469,9 +463,15 @@ struct RootView: View {
             // launch, over Home. Guarded so a later re-appear
             // (cover dismissal) never re-presents or yanks
             // focus.
-            if !store.settings.splashEnabled,
-               !launchProfilePickerShown {
-                presentLaunchProfilePicker()
+            if !store.settings.splashEnabled {
+                // Splash off must still complete the splash
+                // gate: splashDone stayed false forever, so
+                // screensaverAllowed never became true and
+                // the screensaver never fired (splash-off bug).
+                splashDone = true
+                if !launchProfilePickerShown {
+                    presentLaunchProfilePicker()
+                }
             }
         }
         .onChange(of: store.myListPulseCount) { _, _ in
@@ -488,9 +488,15 @@ struct RootView: View {
             ScreensaverPostersView {
                 screensaverActive = false
                 idle.note()
-                // Restore focus to the current section's chrome
-                // item, never the default first item (Home).
-                chromeFocus = section.rawValue
+                // Focus restore: on Home, claiming the chrome
+                // here stole focus from the poster/banner the
+                // user left; Home's focus-loss watchdog now
+                // restores that exact stop. Other sections
+                // have no such owner, so land on their chrome
+                // item (never the default first item).
+                if section != .home {
+                    chromeFocus = section.rawValue
+                }
             }
             .environmentObject(store)
         }
@@ -553,7 +559,7 @@ struct RootView: View {
         }
         .onChange(of: showProfileSwitcher) { _, shown in
             idle.note()
-            if !shown {
+            if !shown, navPath.isEmpty, section != .settings {
                 // Sheet dismissal returns focus to the profile
                 // button that opened it (guest-mode exit focus,
                 // set on its own delay, still wins after this).
@@ -570,9 +576,24 @@ struct RootView: View {
             if challengeID == nil, pendingHomeFocusAfterPIN {
                 pendingHomeFocusAfterPIN = false
                 focusHomeAfterLaunchPicker()
+            } else if challengeID == nil,
+                      navPath.isEmpty,
+                      section != .settings,
+                      !showLaunchProfilePicker {
+                // PIN sheet resolved (success or cancel) from
+                // the profile switcher: dismissal dropped
+                // focus; restore it to the current section's
+                // chrome item. Settings keeps its own focus
+                // owner, so it is excluded.
+                DispatchQueue.main.async {
+                    if store.pinChallenge == nil {
+                        chromeFocus = section.rawValue
+                    }
+                }
             }
         }
         .onChange(of: chromeFocus) { _, newValue in
+            idle.note()
             // Single focus owner: chrome took focus, Home
             // must resign its state (and vice versa below),
             // or the stale state snaps focus back.
@@ -586,23 +607,14 @@ struct RootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(
             for: .wamdaHomeClaimedFocus)) { _ in
+            // Every Home focus move posts this; it is the
+            // reliable activity signal for the screensaver
+            // timer (the focused UIView identity is usually
+            // the same hosting view across SwiftUI moves, so
+            // polling it let the screensaver fire mid-use).
+            idle.note()
             if chromeFocus != nil {
                 chromeFocus = nil
-            }
-        }
-        .onChange(of: store.isGuestMode) { _, isGuest in
-            idle.note()
-            if isGuest {
-                // The exit button must be reachable the moment
-                // guest mode starts (item 1): land focus on it
-                // once the profile sheet has dismissed.
-                Task { @MainActor in
-                    try? await Task.sleep(
-                        nanoseconds: 600_000_000)
-                    if store.isGuestMode {
-                        guestExitFocused = true
-                    }
-                }
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -612,6 +624,19 @@ struct RootView: View {
         }
         .onChange(of: store.settings.screensaverMinutes) {
             _, _ in idle.note()
+        }
+        .onChange(of: store.settings.splashEnabled) { _, enabled in
+            if !enabled { splashDone = true }
+        }
+        .onChange(of: store.activeProfileID) { _, _ in
+            idle.note()
+            // Profile switch refilter: the screensaver pool
+            // was published under the previous profile (an
+            // adult pool must never play over a kids
+            // profile). Clear it; Home/Browse republish
+            // kids-filtered items for the new profile.
+            store.publishHomeCatalogItems([])
+            if screensaverActive { screensaverActive = false }
         }
         .onReceive(NotificationCenter.default.publisher(
             for: .wamdaFocusChrome)) { _ in
@@ -635,7 +660,8 @@ struct RootView: View {
     /// sheet/PIN entry, or while the user is in Settings/Search
     /// (idle-on-a-setting must not yank them out — item 15).
     private var screensaverAllowed: Bool {
-        splashDone
+        (!store.settings.splashEnabled || splashDone)
+            && navPath.isEmpty
             && !store.isPlaybackActive
             && !showLaunchProfilePicker
             && !showProfileSwitcher
@@ -722,47 +748,6 @@ struct RootView: View {
         ClockCapsuleView()
     }
 
-    // MARK: Guest bar (item 1: exit reachable)
-
-    private var guestBar: some View {
-        HStack(spacing: 24) {
-            Label(store.tr(
-                "وضع الضيف — ما ينحفظ تاريخ ولا قائمة ولا تقييم",
-                "Guest mode — no history, list, or ratings saved"),
-                systemImage: "person.crop.circle.badge.questionmark")
-                .font(WamdaTypography.font(
-                    store.settings, size: 27, weight: .semibold))
-                .foregroundColor(.white)
-                .lineLimit(2)
-                .minimumScaleFactor(0.8)
-            Button {
-                store.exitGuestMode()
-                // This bar disappears on exit; return focus to
-                // the profile/chrome item instead of dropping it.
-                chromeFocus = profileFocusTarget
-            } label: {
-                Text(store.tr("إنهاء وضع الضيف", "Exit Guest Mode"))
-                    .font(WamdaTypography.font(
-                        store.settings, size: 27, weight: .bold))
-                    .foregroundColor(store.palette.primaryText)
-                    .lineLimit(1)
-                    .padding(.horizontal, 28)
-                    .padding(.vertical, 12)
-                    .background(store.palette.surface)
-                    .cornerRadius(14)
-            }
-            .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.06))
-            .focused($guestExitFocused)
-        }
-        .padding(.horizontal, 34)
-        .padding(.vertical, 18)
-        .background(Color.black.opacity(0.85))
-        .cornerRadius(18)
-        .padding(.horizontal, 90)
-        .padding(.bottom, 60)
-        .focusSection()
-    }
-
     // MARK: Layout insets
 
     /// Non-banner sections clear the overlay sidebar entirely.
@@ -797,7 +782,9 @@ struct RootView: View {
                      chromeFaded: $homeChromeFaded,
                      focusBlocked: showLaunchProfilePicker
                         || (store.settings.splashEnabled
-                            && !splashDone))
+                            && !splashDone),
+                     deferHeavyLoad: store.settings.splashEnabled
+                        && !splashDone)
         case .series:
             CatalogTypeView(catalogType: "series")
         case .movies:
@@ -955,8 +942,7 @@ struct RootView: View {
                 .stroke(
                     LinearGradient(
                         colors: [Color.white.opacity(0.55),
-                                 store.palette.focusRingColor
-                                    .opacity(0.45)],
+                                 Color.white.opacity(0.18)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing),
                     lineWidth: 1.5))
@@ -976,9 +962,7 @@ struct RootView: View {
                         showProfileSwitcher = true
                     } label: {
                         Label(
-                            store.isGuestMode
-                                ? store.tr("ضيف", "Guest")
-                                : store.activeProfile.name,
+                            store.activeProfile.name,
                             systemImage: "person.crop.circle")
                     }
                 }
@@ -1065,9 +1049,7 @@ struct RootView: View {
         } label: {
             ProfileChipLabel(
                 avatar: store.activeProfile.avatar,
-                name: store.isGuestMode
-                    ? store.tr("ضيف", "Guest")
-                    : store.activeProfile.name,
+                name: store.activeProfile.name,
                 palette: store.palette,
                 fontChoice: store.settings.fontChoice,
                 textScale: store.settings.textScale)
@@ -1298,10 +1280,24 @@ struct RootView: View {
             suffix += 1
         }
         store.addProfile(name: name)
+        // Never switch directly: from a kids profile (or to
+        // a PIN profile) creating a profile was a PIN bypass
+        // straight into a fresh adult profile. Route through
+        // the same challenge as every other switch; cancelling
+        // leaves the new profile unused, still locked out.
+        dismissLaunchProfilePicker(focusHome: false)
         if let created = store.profiles.last {
-            store.switchProfile(to: created.id)
+            DispatchQueue.main.async {
+                store.requestSwitchProfile(to: created.id)
+                if store.pinChallenge != nil {
+                    pendingHomeFocusAfterPIN = true
+                } else {
+                    focusHomeAfterLaunchPicker()
+                }
+            }
+        } else {
+            focusHomeAfterLaunchPicker()
         }
-        dismissLaunchProfilePicker()
     }
 
     private func dismissLaunchProfilePicker(
@@ -1447,12 +1443,16 @@ struct NavPillLabel: View {
         // white border + glow (scale comes from the button
         // style); selected keeps its quieter inner pill.
         // This moving glass capsule IS the nav indicator.
+        // Icy glass cursor (reverted): white fill, white
+        // outline, white glow. The accent-coloured outline
+        // (palette.focusRingColor/focusFillColor) is gone
+        // from the top bar specifically.
         .background(
             Capsule(style: .continuous)
                 .fill(isFocused
-                      ? store.palette.focusFillColor
+                      ? Color.white.opacity(0.22)
                       : (isSelected
-                         ? store.palette.surfaceElevated
+                         ? Color.white.opacity(0.14)
                          : Color.clear)))
         .overlay(
             Capsule(style: .continuous)
@@ -1460,16 +1460,14 @@ struct NavPillLabel: View {
                     LinearGradient(
                         colors: [
                             Color.white.opacity(
-                                isFocused ? 0.95 : 0),
-                            store.palette.focusRingColor
-                                .opacity(isFocused ? 0.85 : 0)],
+                                isFocused ? 0.98 : 0),
+                            Color.white.opacity(
+                                isFocused ? 0.45 : 0)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing),
-                    lineWidth: isFocused
-                        ? store.palette.focusBorderWidth * 0.7
-                        : 0))
+                    lineWidth: isFocused ? 2.5 : 0))
         .shadow(color: isFocused
-                ? store.palette.focusGlowColor : .clear,
+                ? Color.white.opacity(0.35) : .clear,
                 radius: 14, y: 3)
         .animation(.easeOut(
             duration: store.palette.focusAnimationDuration),
@@ -1676,6 +1674,8 @@ struct CatalogTypeView: View {
                 + ":\($0.manifest.catalogs?.count ?? 0)"
         }.joined(separator: ",")
             + "|\(catalogType)|\(reloadToken)"
+            + "|\(store.activeProfileID)"
+            + "|\(store.settings.language.rawValue)"
     }
 
     var body: some View {
@@ -1799,6 +1799,13 @@ struct CatalogTypeView: View {
         }
         .task(id: loadSignature) {
             await load()
+        }
+        .onChange(of: store.activeProfileID) { _, _ in
+            // Refilter immediately: rows loaded under the
+            // previous profile (adult titles) must not sit
+            // on screen in a kids profile while refetching.
+            rows = []
+            lastFocusedItemID = nil
         }
     }
 
@@ -1948,6 +1955,170 @@ struct CatalogTypeView: View {
         }
         if rows.isEmpty, let firstError {
             loadError = firstError
+        }
+    }
+}
+
+// MARK: - PIN entry with attempt limiting
+//
+// PINLockView's pad allowed unlimited guesses at a 4-digit
+// PIN (10,000 combinations, no delay). This pad is the one
+// RootView presents: 5 wrong attempts lock entry for 60 s,
+// persisted in UserDefaults so dismissing/reopening the
+// sheet (or relaunching) does not reset the count. Success
+// clears the record. Verification itself is unchanged
+// (store.verifyPINChallenge against the Keychain hashes).
+private struct AttemptLimitedPINView: View {
+    @EnvironmentObject private var store: AppStore
+    let challenge: AppStore.PINChallenge
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var pin = ""
+    @State private var showError = false
+    @State private var lockSecondsRemaining = 0
+    @FocusState private var focusedDigit: String?
+
+    private static let attemptsKey = "wamda.pinFailedAttempts"
+    private static let lockUntilKey = "wamda.pinLockUntil"
+    private static let maxAttempts = 5
+    private static let lockDuration: TimeInterval = 60
+
+    private var isLocked: Bool { lockSecondsRemaining > 0 }
+
+    var body: some View {
+        VStack(spacing: 36) {
+            Image(systemName: isLocked
+                  ? "lock.slash.fill" : "lock.fill")
+                .font(.system(size: 64))
+                .foregroundColor(Color.white)
+            Text(store.tr(challenge.titleArabic,
+                          challenge.titleEnglish))
+                .font(.system(size: 52, weight: .bold))
+                .foregroundColor(store.palette.primaryText)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 20) {
+                ForEach(0..<4, id: \.self) { index in
+                    Circle()
+                        .fill(index < pin.count
+                              ? Color.white
+                              : Color.white.opacity(0.2))
+                        .frame(width: 30, height: 30)
+                }
+            }
+            if isLocked {
+                Text(store.tr(
+                    "محاولات كثيرة خاطئة — جرّب بعد \(lockSecondsRemaining) ثانية",
+                    "Too many wrong attempts — try again in \(lockSecondsRemaining)s"))
+                    .foregroundColor(.red)
+                    .font(.system(size: 27, weight: .semibold))
+            } else if showError {
+                Text(store.tr(
+                    "الرقم السري غير صحيح، جرّب مرة ثانية",
+                    "Incorrect PIN, try again"))
+                    .foregroundColor(.red)
+                    .font(.system(size: 27))
+            }
+            VStack(spacing: 18) {
+                ForEach([[1, 2, 3], [4, 5, 6], [7, 8, 9]],
+                        id: \.self) { row in
+                    HStack(spacing: 18) {
+                        ForEach(row, id: \.self) { digit in
+                            digitButton("\(digit)")
+                        }
+                    }
+                }
+                HStack(spacing: 18) {
+                    Button {
+                        pin = ""
+                        showError = false
+                    } label: {
+                        Text(store.tr("مسح", "Clear"))
+                            .frame(width: 150, height: 96)
+                            .frostedGlass(cornerRadius: 18,
+                                          opacity: 0.55)
+                    }
+                    digitButton("0")
+                    Button {
+                        store.pinChallenge = nil
+                        dismiss()
+                    } label: {
+                        Text(store.tr("إلغاء", "Cancel"))
+                            .frame(width: 150, height: 96)
+                            .frostedGlass(cornerRadius: 18,
+                                          opacity: 0.55)
+                    }
+                }
+            }
+            .font(.system(size: 34, weight: .semibold))
+            .foregroundColor(store.palette.primaryText)
+            .buttonStyle(WamdaScaleFocusButtonStyle(
+                scale: 1.06, cornerRadius: 18))
+            .disabled(isLocked)
+            .opacity(isLocked ? 0.45 : 1)
+        }
+        .padding(.horizontal, 72)
+        .padding(.vertical, 56)
+        .frostedGlass(cornerRadius: 32, opacity: 0.72)
+        .padding(.horizontal, 90)
+        .padding(.vertical, 60)
+        .defaultFocus($focusedDigit, "5")
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .presentationBackground(.clear)
+        .task { await refreshLockCountdown() }
+    }
+
+    private func digitButton(_ digit: String) -> some View {
+        Button {
+            guard !isLocked, pin.count < 4 else { return }
+            pin += digit
+            showError = false
+            guard pin.count == 4 else { return }
+            if store.verifyPINChallenge(pin) {
+                Self.clearAttempts()
+                dismiss()
+            } else {
+                pin = ""
+                showError = true
+                Self.recordFailure()
+                Task { await refreshLockCountdown() }
+            }
+        } label: {
+            Text(digit)
+                .frame(width: 150, height: 96)
+                .frostedGlass(cornerRadius: 18, opacity: 0.55)
+        }
+        .focused($focusedDigit, equals: digit)
+    }
+
+    private static func recordFailure() {
+        let defaults = UserDefaults.standard
+        let attempts = defaults.integer(forKey: attemptsKey) + 1
+        if attempts >= maxAttempts {
+            defaults.set(Date().addingTimeInterval(lockDuration)
+                            .timeIntervalSince1970,
+                         forKey: lockUntilKey)
+            defaults.set(0, forKey: attemptsKey)
+        } else {
+            defaults.set(attempts, forKey: attemptsKey)
+        }
+    }
+
+    private static func clearAttempts() {
+        UserDefaults.standard.removeObject(forKey: attemptsKey)
+        UserDefaults.standard.removeObject(forKey: lockUntilKey)
+    }
+
+    @MainActor
+    private func refreshLockCountdown() async {
+        while !Task.isCancelled {
+            let until = UserDefaults.standard
+                .double(forKey: Self.lockUntilKey)
+            let remaining = Int(
+                (until - Date().timeIntervalSince1970)
+                    .rounded(.up))
+            lockSecondsRemaining = max(remaining, 0)
+            if remaining <= 0 { return }
+            try? await Task.sleep(nanoseconds: 500_000_000)
         }
     }
 }

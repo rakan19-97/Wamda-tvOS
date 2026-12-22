@@ -45,6 +45,8 @@ struct AddonClient {
         case emptyResponse
         case invalidManifest(String)
         case badResponse(String)
+        case tooLarge(String)
+        case timedOut(String)
 
         var errorDescription: String? {
             switch self {
@@ -55,6 +57,10 @@ struct AddonClient {
                 return "الرابط ما رجّع manifest إضافة صالح (تأكد أنه رابط manifest.json من صفحة إعداد الإضافة): \(url)"
             case .badResponse(let url):
                 return "الإضافة رجّعت ردًا غير مفهوم: \(url)"
+            case .tooLarge(let url):
+                return "رد الإضافة أكبر من الحد المسموح: \(url)"
+            case .timedOut(let url):
+                return "الإضافة ما ردّت في الوقت المحدد: \(url)"
             }
         }
     }
@@ -62,7 +68,8 @@ struct AddonClient {
     // MARK: Manifest
 
     func fetchManifest(manifestURL: String) async throws -> AddonManifest {
-        let manifest: AddonManifest = try await get(manifestURL)
+        let manifest: AddonManifest = try await get(
+            manifestURL, timeout: 12, maxBytes: 2_000_000)
         // Tolerant decoding accepts ANY JSON object (an error
         // page, a configure-page API…), which used to import a
         // nameless empty add-on that never produced anything.
@@ -122,10 +129,13 @@ struct AddonClient {
         let url = resourceURL(
             addon: addon, resource: "catalog",
             type: type, id: catalogID, extra: extra)
-        let response: CatalogResponse = try await get(url)
+        let response: CatalogResponse = try await get(
+            url, timeout: 15, maxBytes: 12_000_000)
         // Drop id-less/name-less rows: duplicate empty IDs
-        // collide in SwiftUI lists and posters vanish.
-        return response.metas.compactMap { meta in
+        // collide in SwiftUI lists and posters vanish. The cap
+        // keeps a runaway catalog from flooding layout/memory;
+        // rows/search cap far below this anyway.
+        return response.metas.prefix(1000).compactMap { meta in
             guard !meta.id.isEmpty, !meta.name.isEmpty
             else { return nil }
             var copy = meta
@@ -137,17 +147,25 @@ struct AddonClient {
     func meta(addon: InstalledAddon, type: String, id: String) async throws -> MetaDetail {
         // Collect every answer this add-on gives (declared-
         // language, plain, extra-arg retry, query retry) and
-        // MERGE them field-by-field preferring Arabic. The old
-        // flow returned the first declared-language answer even
-        // when it was English, and only retried when BOTH name
-        // and description lacked Arabic — the common case
-        // (Arabic title, English synopsis, or vice versa) never
-        // retried, which is exactly "some titles missing Arabic".
+        // MERGE them field-by-field preferring Arabic. Retries
+        // are bounded three ways the old flow lacked: a total
+        // time budget (four sequential 20 s requests per add-on
+        // blocked the detail page for over a minute), a stop
+        // when a retry stops improving the Arabic score (an
+        // add-on that simply has no Arabic synopsis was asked
+        // four times on every open), and no retry at all for a
+        // merely-absent description beyond one extra attempt.
         var answers: [MetaDetail] = []
         var lastError: Error?
+        let started = Date()
         func fetch(_ url: String) async {
+            guard !Task.isCancelled,
+                  Date().timeIntervalSince(started) < 16 else {
+                return
+            }
             do {
-                let response: MetaResponse = try await get(url)
+                let response: MetaResponse = try await get(
+                    url, timeout: 12, maxBytes: 8_000_000)
                 if !response.meta.id.isEmpty
                     || !response.meta.name.isEmpty {
                     answers.append(response.meta)
@@ -155,6 +173,9 @@ struct AddonClient {
             } catch {
                 lastError = error
             }
+        }
+        func arabicScore() -> Int {
+            Self.mergedMeta(answers).map(Self.metaArabicScore) ?? -1
         }
         let plainURL = resourceURL(
             addon: addon, resource: "meta", type: type, id: id)
@@ -173,13 +194,16 @@ struct AddonClient {
            preferredLanguage.lowercased().hasPrefix("ar") {
             // Undeclared surface but a non-Arabic field remains:
             // the add-on may still honour the extra arg or a
-            // language query (both are how Stremio-ecosystem
-            // add-ons localize when they don't declare it).
+            // language query. Each further retry only happens
+            // when the previous one actually improved things
+            // (or nothing has answered yet — last resort).
+            let beforeExtra = arabicScore()
             await fetch(resourceURL(
                 addon: addon, resource: "meta",
                 type: type, id: id,
                 extra: ["language": preferredLanguage]))
-            if needsArabicRetry(answers) {
+            if needsArabicRetry(answers),
+               answers.isEmpty || arabicScore() > beforeExtra {
                 let separator = plainURL.contains("?") ? "&" : "?"
                 await fetch(plainURL
                     + separator + "language=\(preferredLanguage)")
@@ -191,15 +215,27 @@ struct AddonClient {
         return merged
     }
 
-    /// True while any headline field still lacks Arabic (name
-    /// OR description) — either one missing is worth a retry.
+    /// True while a headline field is present but not Arabic
+    /// (name OR description — either missing Arabic is worth a
+    /// retry). A description that is simply absent everywhere
+    /// is not, on its own: the old rule retried the full chain
+    /// for every title an add-on had no synopsis for.
     private func needsArabicRetry(_ answers: [MetaDetail]) -> Bool {
         guard let preferredLanguage,
-              preferredLanguage.lowercased().hasPrefix("ar"),
-              let best = Self.mergedMeta(answers)
+              preferredLanguage.lowercased().hasPrefix("ar")
         else { return false }
-        return Self.arabicScore(best.name) == 0
-            || Self.arabicScore(best.description ?? "") == 0
+        if answers.isEmpty { return true }
+        guard let best = Self.mergedMeta(answers) else {
+            return true
+        }
+        if Self.arabicScore(best.name) == 0 { return true }
+        if let description = best.description,
+           !description.trimmingCharacters(
+               in: .whitespacesAndNewlines).isEmpty,
+           Self.arabicScore(description) == 0 {
+            return true
+        }
+        return false
     }
 
     /// Field-by-field merge of meta answers, Arabic preferred,
@@ -246,10 +282,17 @@ struct AddonClient {
         }
         merged.videos = mergedVideos(
             merged.videos, other.videos)
-        if castScore(other.castCredits)
-            > castScore(merged.castCredits) {
-            merged.castCredits = other.castCredits
+        // Cast is a UNION, not winner-takes-all: the richer-
+        // photo answer used to replace a longer name-only list
+        // wholesale, truncating the full cast to whichever
+        // add-on had photos. Fill photo/role gaps by name and
+        // append people only the other answer knew.
+        merged.castCredits = mergedCast(
+            merged.castCredits, other.castCredits)
+        if merged.cast?.values.isEmpty ?? true {
             merged.cast = other.cast
+        }
+        if merged.director?.values.isEmpty ?? true {
             merged.director = other.director
         }
         // Fill gaps from any answer, Arabic or not.
@@ -258,11 +301,24 @@ struct AddonClient {
             merged.background = other.background
         }
         if missing(merged.logo) { merged.logo = other.logo }
-        if merged.recommendations?.isEmpty ?? true {
-            merged.recommendations = other.recommendations
+        // Recommendations/trailers union too: a direct-URL
+        // trailer in any answer must survive a YouTube-only
+        // answer that happened to merge first.
+        var recIDs = Set((merged.recommendations ?? []).map(\.id))
+        for rec in other.recommendations ?? []
+        where recIDs.insert(rec.id).inserted {
+            merged.recommendations = (merged.recommendations ?? [])
+                + [rec]
         }
-        if merged.trailerStreams?.isEmpty ?? true {
-            merged.trailerStreams = other.trailerStreams
+        var trailerKeys = Set((merged.trailerStreams ?? []).map {
+            $0.url ?? $0.ytId ?? ""
+        })
+        for trailer in other.trailerStreams ?? [] {
+            let key = trailer.url ?? trailer.ytId ?? ""
+            if !key.isEmpty, trailerKeys.insert(key).inserted {
+                merged.trailerStreams = (merged.trailerStreams ?? [])
+                    + [trailer]
+            }
         }
         if merged.imdbRating == nil {
             merged.imdbRating = other.imdbRating
@@ -279,6 +335,80 @@ struct AddonClient {
         if missing(merged.status) { merged.status = other.status }
     }
 
+    /// Union of two cast lists by (case-insensitive) name,
+    /// filling photo/role gaps; order = first list, then
+    /// newcomers. Directors stay where their source put them.
+    static func mergedCast(_ base: [MetaCastCredit],
+                           _ other: [MetaCastCredit])
+        -> [MetaCastCredit] {
+        var result = base
+        var indexByName: [String: Int] = [:]
+        for (index, credit) in result.enumerated() {
+            indexByName[credit.name.lowercased()] = index
+        }
+        for credit in other {
+            let key = credit.name.lowercased()
+            guard let index = indexByName[key] else {
+                indexByName[key] = result.count
+                result.append(credit)
+                continue
+            }
+            if result[index].photoURL == nil {
+                result[index].photoURL = credit.photoURL
+            }
+            if result[index].role == nil {
+                result[index].role = credit.role
+            }
+            result[index].isDirector = result[index].isDirector
+                || credit.isDirector
+        }
+        return result
+    }
+
+    /// Episodes in broadcast order (season, then episode,
+    /// then air date), duplicates of one season/episode
+    /// collapsed to the richer copy. Add-ons return videos in
+    /// arbitrary order and merged answers appended missing
+    /// episodes at the end, so the row (and next/previous)
+    /// ran out of order.
+    static func sortedVideos(_ videos: [MetaVideo]?)
+        -> [MetaVideo]? {
+        guard let videos, !videos.isEmpty else { return videos }
+        var byKey: [String: MetaVideo] = [:]
+        var order: [String] = []
+        for video in videos {
+            let key: String
+            if let season = video.season,
+               let episode = video.episodeNumber {
+                key = "s\(season)e\(episode)"
+            } else {
+                key = video.id
+            }
+            if let existing = byKey[key] {
+                func richness(_ v: MetaVideo) -> Int {
+                    (v.thumbnail != nil ? 2 : 0)
+                        + ((v.overview ?? v.description) != nil
+                           ? 1 : 0)
+                        + arabicScore(v.displayTitle)
+                }
+                if richness(video) > richness(existing) {
+                    byKey[key] = video
+                }
+            } else {
+                byKey[key] = video
+                order.append(key)
+            }
+        }
+        return order.compactMap { byKey[$0] }.sorted { a, b in
+            let seasonA = a.season ?? 1, seasonB = b.season ?? 1
+            if seasonA != seasonB { return seasonA < seasonB }
+            let epA = a.episodeNumber ?? Int.max
+            let epB = b.episodeNumber ?? Int.max
+            if epA != epB { return epA < epB }
+            return (a.released ?? "") < (b.released ?? "")
+        }
+    }
+
     /// Per-episode merge: the Arabic answer's titles/synopses
     /// over the richer answer's stills/dates, matched by
     /// season+episode (then id). Wholesale replacement used
@@ -286,9 +416,11 @@ struct AddonClient {
     static func mergedVideos(_ base: [MetaVideo]?,
                              _ other: [MetaVideo]?)
         -> [MetaVideo]? {
-        guard let other, !other.isEmpty else { return base }
+        guard let other, !other.isEmpty else {
+            return sortedVideos(base)
+        }
         guard var result = base, !result.isEmpty else {
-            return other
+            return sortedVideos(other)
         }
         func key(_ video: MetaVideo) -> String {
             if let season = video.season,
@@ -334,7 +466,7 @@ struct AddonClient {
             }
             result[index] = current
         }
-        return result
+        return sortedVideos(result)
     }
 
     /// Best meta across EVERY enabled meta add-on, merged
@@ -347,7 +479,9 @@ struct AddonClient {
     /// first-answer loop.
     func bestMeta(addons: [InstalledAddon], type: String,
                   id: String,
-                  preview: MetaPreview? = nil) async -> MetaDetail? {
+                  preview: MetaPreview? = nil,
+                  onPartial: (@MainActor (MetaDetail) -> Void)? = nil)
+        async -> MetaDetail? {
         // Candidate IDs: the catalog id, plus the IMDb id when
         // the preview carries one separately. A tmdb:-keyed
         // catalog item never matched a meta add-on declaring
@@ -370,17 +504,41 @@ struct AddonClient {
             jobs.append((addon, queryID))
         }
         guard !jobs.isEmpty else { return nil }
+        // Progressive + early exit: each answer is merged and
+        // handed to the caller as it lands (the page renders
+        // the first good answer instead of waiting for the
+        // slowest add-on), and once the merged meta is complete
+        // Arabic with episodes for a series, the remaining
+        // add-ons are cancelled instead of blocking the page.
+        // Each add-on also has its own overall deadline.
         let fetched = await withTaskGroup(
             of: (Int, MetaDetail?).self
         ) { group in
             for (index, job) in jobs.enumerated() {
                 group.addTask {
-                    (index, try? await self.meta(
-                        addon: job.0, type: type, id: job.1))
+                    (index, try? await self.withDeadline(18) {
+                        try await self.meta(
+                            addon: job.0, type: type, id: job.1)
+                    })
                 }
             }
             var collected: [(Int, MetaDetail?)] = []
-            for await result in group { collected.append(result) }
+            for await result in group {
+                collected.append(result)
+                let answers = collected.sorted { $0.0 < $1.0 }
+                    .compactMap { $0.1 }
+                if let mergedSoFar = Self.mergedMeta(answers) {
+                    if let onPartial {
+                        await onPartial(mergedSoFar)
+                    }
+                    if Self.isCompleteMeta(
+                        mergedSoFar, type: type,
+                        preferredLanguage: preferredLanguage) {
+                        group.cancelAll()
+                        break
+                    }
+                }
+            }
             return collected.sorted { $0.0 < $1.0 }
                 .compactMap { $0.1 }
         }
@@ -417,6 +575,21 @@ struct AddonClient {
             }
         }
         return merged
+    }
+
+    /// Complete enough that waiting for more add-ons cannot
+    /// improve the headline page: Arabic name + synopsis (when
+    /// Arabic is preferred) and episodes for a series.
+    static func isCompleteMeta(_ meta: MetaDetail, type: String,
+                               preferredLanguage: String?) -> Bool {
+        if type == "series", meta.videos?.isEmpty ?? true {
+            return false
+        }
+        guard let preferredLanguage,
+              preferredLanguage.lowercased().hasPrefix("ar")
+        else { return true }
+        return arabicScore(meta.name) > 0
+            && arabicScore(meta.description ?? "") > 0
     }
 
     // MARK: Arabic scoring (item 21)
@@ -501,8 +674,12 @@ struct AddonClient {
 
     func streams(addon: InstalledAddon, type: String, videoID: String) async throws -> [AddonStream] {
         let url = resourceURL(addon: addon, resource: "stream", type: type, id: videoID)
-        let response: StreamResponse = try await get(url)
-        return response.streams
+        let response: StreamResponse = try await get(
+            url, timeout: 25, maxBytes: 8_000_000)
+        // Cap runaway answers: parsing/rendering thousands of
+        // streams blocked the detail page; add-ons order best
+        // first, so the tail is never the useful part.
+        return Array(response.streams.prefix(600))
     }
 
     func subtitles(
@@ -514,8 +691,9 @@ struct AddonClient {
         let url = resourceURL(
             addon: addon, resource: "subtitles",
             type: type, id: id, extra: extra)
-        let response: SubtitlesResponse = try await get(url)
-        return response.subtitles
+        let response: SubtitlesResponse = try await get(
+            url, timeout: 12, maxBytes: 4_000_000)
+        return Array(response.subtitles.prefix(300))
     }
 
     // MARK: Aggregation helpers
@@ -527,8 +705,33 @@ struct AddonClient {
     func allStreams(
         addons: [InstalledAddon],
         type: String,
-        videoID: String
+        videoID: String,
+        onPartial: (@MainActor (
+            [(addon: InstalledAddon, streams: [AddonStream])]
+        ) -> Void)? = nil
     ) async -> [(addon: InstalledAddon, streams: [AddonStream])] {
+        await allStreamsResult(
+            addons: addons, type: type, videoID: videoID,
+            onPartial: onPartial).groups
+    }
+
+    /// `allStreams` plus how many candidate add-ons failed, so
+    /// the detail page can tell "no streams exist" apart from
+    /// "every add-on timed out" and offer a retry for the
+    /// second. Groups are also delivered progressively via
+    /// `onPartial` as each add-on answers — Play and the list
+    /// work on the first answers instead of blocking on the
+    /// slowest add-on.
+    func allStreamsResult(
+        addons: [InstalledAddon],
+        type: String,
+        videoID: String,
+        onPartial: (@MainActor (
+            [(addon: InstalledAddon, streams: [AddonStream])]
+        ) -> Void)? = nil
+    ) async -> (groups: [(addon: InstalledAddon,
+                          streams: [AddonStream])],
+                failures: Int, candidates: Int) {
         // Parallel across add-ons (item 17), result order kept as
         // installed order, and each add-on's own stream order
         // (its filter/sort configuration) kept exactly as
@@ -544,24 +747,41 @@ struct AddonClient {
                 && (addon.manifest.resource(named: "stream")?
                     .matches(type: type, id: videoID) ?? false)
         }
+        let candidateCount = candidates.count
         return await withTaskGroup(
-            of: (Int, InstalledAddon, [AddonStream]).self
+            of: (Int, InstalledAddon, [AddonStream], Bool).self
         ) { group in
             for (index, addon) in candidates {
                 group.addTask {
-                    let streams = (try? await self.streams(
-                        addon: addon, type: type,
-                        videoID: videoID)) ?? []
-                    return (index, addon, streams)
+                    do {
+                        let streams = try await self.streams(
+                            addon: addon, type: type,
+                            videoID: videoID)
+                        return (index, addon, streams, false)
+                    } catch {
+                        return (index, addon, [], true)
+                    }
                 }
             }
-            var collected: [(Int, InstalledAddon, [AddonStream])] = []
-            for await result in group { collected.append(result) }
-            return collected
-                .sorted { $0.0 < $1.0 }
-                .map { (addon: $0.1,
-                        streams: Self.deduplicated($0.2)) }
-                .filter { !$0.streams.isEmpty }
+            var collected: [(Int, InstalledAddon,
+                             [AddonStream], Bool)] = []
+            func snapshot()
+                -> [(addon: InstalledAddon,
+                     streams: [AddonStream])] {
+                collected.sorted { $0.0 < $1.0 }
+                    .map { (addon: $0.1,
+                            streams: Self.deduplicated($0.2)) }
+                    .filter { !$0.streams.isEmpty }
+            }
+            for await result in group {
+                collected.append(result)
+                if let onPartial {
+                    await onPartial(snapshot())
+                }
+            }
+            return (groups: snapshot(),
+                    failures: collected.filter { $0.3 }.count,
+                    candidates: candidateCount)
         }
     }
 
@@ -770,7 +990,33 @@ struct AddonClient {
 
     // MARK: Transport
 
-    private func get<T: Decodable>(_ urlString: String) async throws -> T {
+    /// Overall-deadline race: URLSession's timeoutInterval is
+    /// an *idle* timeout, so a slow-drip add-on could hold a
+    /// request (and every page waiting on it) for minutes.
+    /// This bounds the whole operation and cancels the loser.
+    func withDeadline<T>(_ seconds: Double,
+                         _ operation: @escaping () async throws -> T)
+        async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(
+                    nanoseconds: UInt64(seconds * 1_000_000_000))
+                throw ClientError.timedOut("")
+            }
+            guard let first = try await group.next() else {
+                throw ClientError.emptyResponse
+            }
+            group.cancelAll()
+            return first
+        }
+    }
+
+    private func get<T: Decodable>(
+        _ urlString: String,
+        timeout: Double = 15,
+        maxBytes: Int = 8_000_000
+    ) async throws -> T {
         guard let url = URL(string: urlString) else {
             throw ClientError.badURL(urlString)
         }
@@ -787,10 +1033,28 @@ struct AddonClient {
             request.setValue(acceptLanguage,
                              forHTTPHeaderField: "Accept-Language")
         }
-        request.timeoutInterval = 20
-        let (data, response) = try await session.data(for: request)
+        request.timeoutInterval = timeout
+        let session = self.session
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await withDeadline(timeout) {
+                try await session.data(for: request)
+            }
+        } catch let error as ClientError {
+            if case .timedOut = error {
+                throw ClientError.timedOut(urlString)
+            }
+            throw error
+        }
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw ClientError.httpStatus(http.statusCode, urlString)
+        }
+        // Size cap before decode: an add-on (or a wrong URL
+        // serving a media file / error page) must not hand the
+        // JSON decoder tens of megabytes on the detail path.
+        if data.count > maxBytes
+            || response.expectedContentLength > Int64(maxBytes) {
+            throw ClientError.tooLarge(urlString)
         }
         guard !data.isEmpty else { throw ClientError.emptyResponse }
         do {

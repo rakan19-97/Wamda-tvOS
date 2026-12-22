@@ -8,6 +8,14 @@
 # fails here instead of silently shipping a white placeholder icon.
 #
 # Masters (text-only repo): Assets/icon-wide.jpg.b64 (1280x768).
+# The wide master is the FULL arched بوابة الضوء doorway (arch and
+# floor visible), recomposed 2026-12-22 from the agreed square master
+# Assets/icon-square.jpg.b64 by fitting it to frame height and
+# extending the stone walls sideways. The previous wide master was a
+# zoomed centre crop (arch cut off) and, unchanged since 2026-12-20,
+# is why the home-screen logo looked identical across updates while
+# only the in-app lockup changed: generation was faithfully
+# rebuilding the same old image every time, not a device cache.
 # Catalog layout is the standard Xcode tvOS template:
 #   AppIcon.brandassets/Contents.json        (no scale at top level)
 #   App Icon.imagestack/Layer N.imagestacklayer/Content.imageset/
@@ -30,7 +38,21 @@ fi
 base64 -D -i "$MASTER_B64" -o "$TMP/icon-wide.jpg"
 # Build-log proof of WHICH logo master shipped (icon-cache
 # complaints are undiagnosable without it).
-echo "icon master: $(shasum -a 256 "$MASTER_B64" | awk '{print $1}')"
+MASTER_SHA="$(shasum -a 256 "$MASTER_B64" | awk '{print $1}')"
+echo "icon master: $MASTER_SHA"
+# Guard against silently reverting to the pre-2026-12-22 zoom-crop
+# master (the "logo never changes" bug). A future intentional logo
+# change updates this hash list in the same commit as the master.
+if [ "$MASTER_SHA" = "bfa8af173f42230628950eecae1c8ef40baff6e0b5d2938a88ef62ea25081e14" ]; then
+  echo "error: icon master is the OLD zoom-crop logo; refusing to ship it" >&2
+  exit 1
+fi
+mw="$(sips -g pixelWidth "$TMP/icon-wide.jpg" | awk '/pixelWidth/ {print $2}')"
+mh="$(sips -g pixelHeight "$TMP/icon-wide.jpg" | awk '/pixelHeight/ {print $2}')"
+if [ "$mw" != "1280" ] || [ "$mh" != "768" ]; then
+  echo "error: icon master is ${mw}x${mh}, expected 1280x768" >&2
+  exit 1
+fi
 
 SMALL1="$BRAND/App Icon.imagestack/Layer 1.imagestacklayer/Content.imageset"
 SMALL2="$BRAND/App Icon.imagestack/Layer 2.imagestacklayer/Content.imageset"
@@ -39,6 +61,15 @@ LARGE2="$BRAND/App Icon - Large.imagestack/Layer 2.imagestacklayer/Content.image
 TOP="$BRAND/Top Shelf Image.imageset"
 TOPWIDE="$BRAND/Top Shelf Image Wide.imageset"
 mkdir -p "$SMALL1" "$SMALL2" "$LARGE1" "$LARGE2" "$TOP" "$TOPWIDE"
+
+# Delete every previously generated PNG first: if generation then
+# fails, the build fails instead of actool silently reusing a stale
+# cached icon from an earlier build.
+rm -f "$SMALL1/layer.png" "$SMALL1/layer@2x.png" \
+      "$SMALL2/layer.png" "$SMALL2/layer@2x.png" \
+      "$LARGE1/layer.png" "$LARGE2/layer.png" \
+      "$TOP/image.png" "$TOP/image@2x.png" \
+      "$TOPWIDE/image.png" "$TOPWIDE/image@2x.png"
 
 # Remove stray PNGs an older workflow may have written directly into
 # the .imagestacklayer folders (actool only reads Content.imageset;

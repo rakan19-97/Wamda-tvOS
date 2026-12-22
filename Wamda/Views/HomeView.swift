@@ -70,6 +70,12 @@ struct HomeView: View {
     /// focus: Home must not claim focus behind them. When it
     /// clears, the pending launch claim runs.
     var focusBlocked: Bool = false
+    /// True only while the launch splash is on screen:
+    /// catalog fetching, poster decoding and hero rotation
+    /// behind the splash made its animation lag. Heavy work
+    /// starts when the splash finishes (the profile picker
+    /// then covers the load). Local rows still render.
+    var deferHeavyLoad: Bool = false
     @EnvironmentObject private var store: AppStore
     @Environment(\.wamdaLeadingChromeInset)
     private var leadingChromeInset
@@ -493,8 +499,23 @@ struct HomeView: View {
 
         func new(_ entries: [PoolItem],
                  excluding: Set<String>) -> [MetaPreview] {
+            // "New" means recent: a known-old title never
+            // belongs here, even when an add-on's "new"
+            // catalog lists it (newly ADDED old movies were
+            // filling مسلسلات/أفلام جديدة). Unknown year is
+            // kept only from a declared new catalog.
+            let currentYear = Calendar.current.component(
+                .year, from: Date())
+            func isRecent(_ entry: PoolItem) -> Bool {
+                guard let year = entry.item.yearValue
+                else { return false }
+                return year >= currentYear - 2
+            }
             let fromNewCatalogs = entries
                 .filter { $0.newRank != nil }
+                .filter {
+                    $0.item.yearValue == nil || isRecent($0)
+                }
                 .sorted {
                     ($0.newRank ?? Int.max)
                         < ($1.newRank ?? Int.max)
@@ -503,13 +524,11 @@ struct HomeView: View {
             if fromNewCatalogs.count >= 4 {
                 ranked = fromNewCatalogs
             } else {
-                // Fallback: newest years in the pool. Recent
-                // only when enough recent titles exist —
-                // never label a 1998 title "جديد".
-                let currentYear = Calendar.current.component(
-                    .year, from: Date())
-                let byYear = entries
-                    .filter { $0.item.yearValue != nil }
+                // Fallback: recent years only. When fewer
+                // than a row's worth exist the row is omitted
+                // (minimum in `add`) — never pad it with old
+                // titles labelled "جديد".
+                ranked = entries.filter(isRecent)
                     .sorted { a, b in
                         let aYear = a.item.yearValue ?? 0
                         let bYear = b.item.yearValue ?? 0
@@ -518,11 +537,6 @@ struct HomeView: View {
                         }
                         return pickScore(a) > pickScore(b)
                     }
-                let recent = byYear.filter {
-                    ($0.item.yearValue ?? 0)
-                        >= currentYear - 2
-                }
-                ranked = recent.count >= 6 ? recent : byYear
             }
             let withoutExcluded = ranked.filter {
                 !excluding.contains(
@@ -732,8 +746,12 @@ struct HomeView: View {
     private var visibleRows: [HomeRowConfig] {
         var rows = store.settings.homeRows.filter { !$0.isHidden }
         // Existing installs may lack the smart rows; append missing
-        // ones when their toggles are on.
-        let existing = Set(rows.map(\.id))
+        // ones when their toggles are on. `existing` must be
+        // read from ALL configured rows, hidden included:
+        // reading it from the visible subset re-appended a
+        // hidden Continue Watching / smart row as a fresh
+        // visible built-in, so hiding it never stuck.
+        let existing = Set(store.settings.homeRows.map(\.id))
         for builtIn in HomeRowConfig.builtIns()
         where (builtIn.id.hasPrefix("row.smart.")
                || builtIn.kind == .continueWatching)
@@ -760,7 +778,12 @@ struct HomeView: View {
         // Fallback catalog rows (rebuilt from add-ons when the
         // configured rows produced nothing) join after the
         // configured/synthesized ones, de-duplicated by id.
+        // Hidden configured rows stay hidden here too: a
+        // fallback row with a hidden row's id (custom catalog
+        // row the user hid) must not resurrect it.
         let knownIDs = Set(rows.map(\.id))
+            .union(store.settings.homeRows
+                .filter { $0.isHidden }.map(\.id))
         rows.append(contentsOf: fallbackCatalogRows.filter {
             !knownIDs.contains($0.id)
         })
@@ -854,8 +877,12 @@ struct HomeView: View {
     /// Real title, real backdrop, real synopsis — and not a
     /// utility entry an add-on injected into its catalog.
     private static func isBannerWorthy(_ item: MetaPreview) -> Bool {
+        // Every movie/series spelling the pool accepts;
+        // requiring exactly "movie"/"series" silently
+        // excluded film/tv/show catalogs from the banner.
         let type = item.type.lowercased()
-        guard type == "movie" || type == "series" else {
+        guard ["movie", "film", "series", "tv", "show"]
+            .contains(type) else {
             return false
         }
         guard !item.isAnimeLike else { return false }
@@ -912,7 +939,8 @@ struct HomeView: View {
     /// under the cursor, and resting on it previews its
     /// trailer instead. Manual left/right always works.
     private var rotationPaused: Bool {
-        focus != nil || previewTrailer != nil
+        focusBlocked || deferHeavyLoad
+            || focus != nil || previewTrailer != nil
             || heroCandidates.count < 2
             || !store.settings.showHeroBanner
     }
@@ -943,6 +971,16 @@ struct HomeView: View {
                 + ":\($0.manifest.catalogs?.count ?? 0)"
         }.joined(separator: ",")
             + "|\(store.activeProfileID)|\(reloadToken)|"
+            // Language: catalogs are fetched in the UI
+            // language, so switching it must refetch (row
+            // titles alone changing left English posters/
+            // synopses on an Arabic Home and vice versa).
+            // Kids flag/limit: toggling kids on the same
+            // profile must refilter, not just profile switch.
+            + "\(store.settings.language.rawValue)|"
+            + "\(store.activeProfile.isKidsProfile ? 1 : 0)|"
+            + "\(store.settings.kidsMaxCertification.rawValue)|"
+            + "\(deferHeavyLoad ? 1 : 0)|"
             + store.settings.homeRows.map {
                 "\($0.id):\($0.isHidden ? 1 : 0)"
             }.joined(separator: ",")
@@ -1093,6 +1131,7 @@ struct HomeView: View {
         }
         .task(id: catalogLoadSignature) {
             loadLocalRows()
+            guard !deferHeavyLoad else { return }
             await loadCatalogRows()
         }
         .task(id: localRowsSignature) {
@@ -1111,7 +1150,8 @@ struct HomeView: View {
                 }
             }
         }
-        .task {
+        .task(id: deferHeavyLoad) {
+            guard !deferHeavyLoad else { return }
             // Refresh Trakt progress (incl. Infuse) when entering Home;
             // throttled inside TraktService.
             await store.trakt.pullSync()
@@ -1174,6 +1214,30 @@ struct HomeView: View {
             refreshCuratedRows()
         }
         .onChange(of: store.activeProfileID) { _, _ in
+            // Refilter NOW, not when refetches land: banner,
+            // curated/platform rows, continue row and
+            // recommendations were built for the previous
+            // profile (adult banner/rows sat over a kids
+            // profile until catalogs returned).
+            heroIndex = 0
+            recommendations = []
+            recommendationsLoaded = false
+            platformExtraItems = [:]
+            loadLocalRows()
+            refreshHeroCandidates()
+            refreshCuratedRows()
+            if let lastHomeFocus,
+               validatedRestoreTarget() == nil {
+                self.lastHomeFocus = nil
+            }
+        }
+        .onChange(of: store.activeProfile.isKidsProfile) { _, _ in
+            loadLocalRows()
+            refreshHeroCandidates()
+            refreshCuratedRows()
+        }
+        .onChange(of: store.settings.kidsMaxCertification) { _, _ in
+            refreshHeroCandidates()
             refreshCuratedRows()
         }
         .onDisappear {
@@ -1594,7 +1658,8 @@ struct HomeView: View {
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: 1240, alignment: .leading)
             HStack(spacing: 14) {
-                Text(meta.type == "series"
+                Text(["series", "tv", "show"]
+                        .contains(meta.type.lowercased())
                      ? store.tr("مسلسل", "Series")
                      : store.tr("فيلم", "Movie"))
                 if let year = meta.displayYear {
@@ -2154,7 +2219,10 @@ struct HomeView: View {
         recommendationsLoaded = true
         let recs = await store.trakt.fetchRecommendations(limit: 14)
         guard !recs.isEmpty else { return }
-        let client = AddonClient()
+        let client = AddonClient(
+            preferredLanguage:
+                store.settings.language == .arabic
+                    ? "ar" : "en")
         var resolved: [MetaPreview] = []
         for rec in recs.prefix(14) {
             var preview = MetaPreview(
@@ -2209,7 +2277,7 @@ struct HomeView: View {
                         id: item.metaID, type: item.type,
                         name: item.name, poster: item.poster))
                 }
-                rowItems[row.id] = items
+                rowItems[row.id] = store.kidsFiltered(items)
             case .library:
                 rowItems[row.id] = store.myListItems.map {
                     MetaPreview(id: $0.metaID, type: $0.type,
@@ -2468,12 +2536,20 @@ struct HomeView: View {
     /// they de-duplicate against configured rows.
     private func directCatalogRows() -> [HomeRowConfig] {
         var rows: [HomeRowConfig] = []
+        // Configured rows (hidden included) are never
+        // rebuilt as fallback: hiding a custom/catalog row
+        // then emptying the rest resurrected it here.
+        let configuredIDs = Set(
+            store.settings.homeRows.map(\.id))
         for addon in store.enabledAddons {
             for catalog in addon.manifest.catalogs ?? [] {
                 let requiresExtra = catalog.extra?.contains {
                     $0.isRequired == true
                 } ?? false
                 if requiresExtra { continue }
+                let rowID = "catalog|\(addon.manifestURL)"
+                    + "|\(catalog.type)|\(catalog.id)"
+                if configuredIDs.contains(rowID) { continue }
                 rows.append(HomeRowConfig(
                     id: "catalog|\(addon.manifestURL)"
                         + "|\(catalog.type)|\(catalog.id)",
@@ -2507,7 +2583,10 @@ struct HomeView: View {
     private func fetchCatalogJobs(
         _ jobs: [CatalogJob], generation: Int) async {
         guard !jobs.isEmpty else { return }
-        let client = AddonClient()
+        let client = AddonClient(
+            preferredLanguage:
+                store.settings.language == .arabic
+                    ? "ar" : "en")
         var firstError: String?
         await withTaskGroup(
             of: (String, [MetaPreview]?, String?).self) { group in
@@ -2563,7 +2642,10 @@ struct HomeView: View {
         for row in visibleRows where row.kind == .catalog {
             items.append(contentsOf: rowItems[row.id] ?? [])
         }
-        store.publishHomeCatalogItems(items)
+        // Screensaver pool: kids-filtered at publish time,
+        // so adult posters never play over a kids profile.
+        store.publishHomeCatalogItems(
+            store.kidsFiltered(items))
     }
 }
 

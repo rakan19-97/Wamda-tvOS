@@ -15,14 +15,22 @@ final class TopShelfProvider: TVTopShelfContentProvider {
         let items = TopShelfShared.loadItems()
         guard !items.isEmpty else { return nil }
 
+        // loadItems() already de-duplicates/sorts/caps, but the
+        // extension must never hand tvOS duplicate identifiers
+        // (it drops or mis-renders the whole section), so guard
+        // again here in case of an older shared payload.
+        var seenIdentifiers = Set<String>()
         let shelfItems: [TVTopShelfSectionedItem] = items.compactMap {
             item in
-            guard let url = item.deepLinkURL else { return nil }
+            guard seenIdentifiers.insert(item.id).inserted,
+                  let url = item.deepLinkURL else { return nil }
             let shelfItem = TVTopShelfSectionedItem(identifier: item.id)
             shelfItem.title = item.name
             shelfItem.imageShape = .poster
             if let poster = item.poster,
-               let imageURL = URL(string: poster) {
+               let imageURL = URL(string: poster),
+               imageURL.scheme == "https"
+                    || imageURL.scheme == "http" {
                 shelfItem.setImageURL(imageURL, for: .screenScale1x)
                 shelfItem.setImageURL(imageURL, for: .screenScale2x)
             }

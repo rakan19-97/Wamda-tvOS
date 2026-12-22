@@ -7,7 +7,15 @@ marble version was discarded).
 
 The repo is pushed as text only, so the icon master lives as base64
 text in `Assets/icon-wide.jpg.b64` (1280×768; `icon-square.jpg.b64`
-1024×1024 is kept as a spare master). The PNGs inside
+1024×1024 is the agreed full-arch source). Since 2026-12-22 the wide
+master shows the **whole arch and floor**, recomposed from the
+square master (fitted to frame height, stone walls extended
+sideways). Before that it was a zoomed centre crop with the arch cut
+off, unchanged since 2026-12-20 — generation rebuilt that same image
+every build, so the home-screen logo never changed across updates
+even when the in-app lockup did. `Scripts/generate-icon.sh` now
+deletes stale generated PNGs first, verifies the master is
+1280×768, logs its SHA-256, and refuses the old master hash. The PNGs inside
 `AppIcon.brandassets` are **generated on every build** by the
 "Generate App Icon" build phase (`Scripts/generate-icon.sh`, first
 phase of the Wamda target, before actool) and are not committed.

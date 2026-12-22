@@ -86,19 +86,26 @@ enum DebridService {
         return KeychainStore.load(key) != nil
     }
 
-    static func saveKey(_ key: String, for provider: DebridProvider) {
-        guard let storageKey = keychainKey(for: provider) else { return }
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// False when the Keychain rejected the write/removal —
+    /// the settings UI must not claim "key saved" then.
+    @discardableResult
+    static func saveKey(_ key: String,
+                        for provider: DebridProvider) -> Bool {
+        guard let storageKey = keychainKey(for: provider)
+        else { return false }
+        let trimmed = key.trimmingCharacters(
+            in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            KeychainStore.delete(storageKey)
-        } else {
-            KeychainStore.save(trimmed, for: storageKey)
+            return KeychainStore.delete(storageKey)
         }
+        return KeychainStore.save(trimmed, for: storageKey)
     }
 
-    static func deleteKey(for provider: DebridProvider) {
-        guard let storageKey = keychainKey(for: provider) else { return }
-        KeychainStore.delete(storageKey)
+    @discardableResult
+    static func deleteKey(for provider: DebridProvider) -> Bool {
+        guard let storageKey = keychainKey(for: provider)
+        else { return false }
+        return KeychainStore.delete(storageKey)
     }
 
     fileprivate static func apiKey(for provider: DebridProvider) throws -> String {
@@ -140,10 +147,14 @@ enum DebridService {
                         fileIdx: Int?,
                         allowUncachedAdd: Bool = false)
         async throws -> URL {
-        let hash = infoHash.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hash = normalizedInfoHash(infoHash)
         guard !hash.isEmpty else {
-            throw DebridError.server("رابط بدون infoHash")
+            throw DebridError.server("رابط بدون infoHash صالح")
         }
+        // A negative file index is corrupt add-on data; treat
+        // it as "no index" (largest-video fallback) instead of
+        // letting it alias some provider file id.
+        let fileIdx = fileIdx.flatMap { $0 >= 0 ? $0 : nil }
         switch provider {
         case .realDebrid:
             return try await RealDebrid.resolve(
@@ -172,6 +183,43 @@ enum DebridService {
 
     static func magnet(infoHash: String) -> String {
         "magnet:?xt=urn:btih:\(infoHash)"
+    }
+
+    /// Canonical infoHash: hex hashes lowercased (providers key
+    /// cache lookups by the lowercase form, so an uppercase hash
+    /// read as "not cached"), base32 kept as-is. Anything that
+    /// is neither shape is rejected instead of being sent as a
+    /// magnet that can never resolve.
+    static func normalizedInfoHash(_ raw: String) -> String {
+        let hash = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        let hex = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
+        if hash.count == 40,
+           hash.unicodeScalars.allSatisfy({ hex.contains($0) }) {
+            return hash.lowercased()
+        }
+        let base32 = CharacterSet(
+            charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+        if hash.count == 32,
+           hash.uppercased().unicodeScalars
+               .allSatisfy({ base32.contains($0) }) {
+            return hash.uppercased()
+        }
+        return ""
+    }
+
+    fileprivate static func isVideoFileName(_ name: String) -> Bool {
+        let lowered = name.lowercased()
+        // Samples/trailers are video files too — never the
+        // fallback pick for the actual title.
+        if lowered.contains("sample")
+            || lowered.contains("trailer") {
+            return false
+        }
+        let extensions = [".mkv", ".mp4", ".m4v", ".avi", ".mov",
+                          ".webm", ".ts", ".m2ts", ".wmv", ".mpg",
+                          ".mpeg", ".flv", ".ogv", ".iso"]
+        return extensions.contains { lowered.hasSuffix($0) }
     }
 
     // MARK: Shared HTTP helpers
@@ -294,7 +342,8 @@ private enum RealDebrid {
                         allowUncachedAdd: Bool) async throws -> URL {
         let key = try DebridService.apiKey(for: .realDebrid)
         if !allowUncachedAdd {
-            try await requireCached(infoHash: infoHash, key: key)
+            try await requireCached(infoHash: infoHash,
+                                    fileIdx: fileIdx, key: key)
         }
         let added = try await DebridService.request(
             "\(base)/torrents/addMagnet", method: "POST", bearer: key,
@@ -304,10 +353,22 @@ private enum RealDebrid {
             throw DebridError.server(
                 (added["error"] as? String) ?? "تعذر إضافة التورنت")
         }
-        // Select all files; the wanted one is picked from links after.
-        _ = try await DebridService.request(
-            "\(base)/torrents/selectFiles/\(torrentID)", method: "POST",
-            bearer: key, form: ["files": "all"], provider: .realDebrid)
+        // Select all files; the wanted one is picked from links
+        // after. Re-adding an already-downloaded torrent makes
+        // selectFiles fail (nothing left to select) — that must
+        // not abort a resolve whose links are already ready, so
+        // only auth failures are fatal here; the poll below
+        // reports the real state.
+        do {
+            _ = try await DebridService.request(
+                "\(base)/torrents/selectFiles/\(torrentID)",
+                method: "POST", bearer: key,
+                form: ["files": "all"], provider: .realDebrid)
+        } catch DebridError.invalidKey {
+            throw DebridError.invalidKey(.realDebrid)
+        } catch {
+            // Fall through to the status poll.
+        }
 
         // Poll briefly: cached torrents finish almost immediately.
         var info: [String: Any] = [:]
@@ -332,23 +393,70 @@ private enum RealDebrid {
         guard !links.isEmpty else {
             throw DebridError.notCached("لا توجد روابط جاهزة")
         }
-        // links[] follows the selected files order. Prefer the
-        // add-on's fileIdx, else the largest file.
-        var linkIndex = 0
-        if let fileIdx, files.indices.contains(fileIdx),
-           links.indices.contains(fileIdx) {
-            linkIndex = fileIdx
-        } else if !files.isEmpty {
-            var largest = 0
-            var largestBytes = -1.0
-            for (index, file) in files.enumerated() {
-                let bytes = DebridService.doubleValue(file["bytes"]) ?? 0
-                if bytes > largestBytes {
-                    largestBytes = bytes
-                    largest = index
-                }
+        // fileIdx indexes the torrent's file list. RD returns
+        // files[] with 1-based ids (array order is not a
+        // contract) and links[] covering ONLY the selected
+        // files, in selected order. The old code used fileIdx
+        // directly as a links[] index, so any unselected or
+        // non-video file before the wanted one shifted the pick
+        // onto the wrong file. Map properly: order files by id,
+        // take fileIdx, then find that file's position among
+        // the selected files — that position is the links[]
+        // index.
+        let orderedFiles: [[String: Any]]
+        if files.allSatisfy({
+            DebridService.intValue($0["id"]) != nil
+        }) {
+            orderedFiles = files.sorted {
+                (DebridService.intValue($0["id"]) ?? 0)
+                    < (DebridService.intValue($1["id"]) ?? 0)
             }
-            linkIndex = min(largest, links.count - 1)
+        } else {
+            orderedFiles = files
+        }
+        let hasSelectionInfo = orderedFiles.contains {
+            $0["selected"] != nil
+        }
+        let selectedPositions: [Int] = orderedFiles.indices.filter {
+            !hasSelectionInfo
+                || (DebridService.intValue(
+                    orderedFiles[$0]["selected"]) ?? 0) != 0
+        }
+        func linkIndex(forFilePosition position: Int) -> Int? {
+            guard let selectedIndex = selectedPositions
+                    .firstIndex(of: position),
+                  links.indices.contains(selectedIndex)
+            else { return nil }
+            return selectedIndex
+        }
+        var linkIndex: Int? = nil
+        if let fileIdx, orderedFiles.indices.contains(fileIdx) {
+            linkIndex = linkIndex(forFilePosition: fileIdx)
+        }
+        if linkIndex == nil {
+            // Fallback: largest selected VIDEO file (the old
+            // largest-anything pick could land on a sample or
+            // an archive); largest selected file of any kind
+            // only when no video file is present.
+            let candidates = selectedPositions.filter {
+                linkIndex(forFilePosition: $0) != nil
+            }
+            let videos = candidates.filter {
+                DebridService.isVideoFileName(
+                    orderedFiles[$0]["path"] as? String ?? "")
+            }
+            let pool = videos.isEmpty ? candidates : videos
+            if let largest = pool.max(by: {
+                (DebridService.doubleValue(
+                    orderedFiles[$0]["bytes"]) ?? 0)
+                    < (DebridService.doubleValue(
+                        orderedFiles[$1]["bytes"]) ?? 0)
+            }) {
+                linkIndex = linkIndex(forFilePosition: largest)
+            }
+        }
+        guard let linkIndex else {
+            throw DebridError.notCached("لا توجد روابط جاهزة")
         }
         let unrestricted = try await DebridService.request(
             "\(base)/unrestrict/link", method: "POST", bearer: key,
@@ -369,8 +477,8 @@ extension RealDebrid {
     /// unexpected payloads are treated as "unknown" and playback
     /// proceeds (the endpoint has been unreliable historically;
     /// blocking on it would break cached playback).
-    static func requireCached(infoHash: String, key: String)
-        async throws {
+    static func requireCached(infoHash: String, fileIdx: Int?,
+                              key: String) async throws {
         let json: [String: Any]
         do {
             json = try await DebridService.request(
@@ -385,12 +493,33 @@ extension RealDebrid {
             throw DebridError.uncachedNeedsConfirmation(.realDebrid)
         }
         // Shape: { "<hash>": { "rd": [ {...} ] } } when cached.
+        // Each rd variant maps RD file ids (1-based, as strings)
+        // to file info: the torrent being cached is not enough
+        // when the REQUESTED file is missing from every variant
+        // (partial cache), so check the file too when known.
         if let entry = json[infoHash.lowercased()] as? [String: Any]
             ?? json[infoHash] as? [String: Any] {
             let rd = entry["rd"] as? [Any] ?? []
             if rd.isEmpty {
                 throw DebridError.uncachedNeedsConfirmation(
                     .realDebrid)
+            }
+            if let fileIdx {
+                let wantedID = String(fileIdx + 1)
+                var sawFileMap = false
+                var fileCached = false
+                for variant in rd {
+                    guard let map = variant as? [String: Any],
+                          map.keys.contains(where: {
+                              Int($0) != nil
+                          }) else { continue }
+                    sawFileMap = true
+                    if map[wantedID] != nil { fileCached = true }
+                }
+                if sawFileMap, !fileCached {
+                    throw DebridError.uncachedNeedsConfirmation(
+                        .realDebrid)
+                }
             }
         }
         // Any other non-empty shape: unknown, proceed.
@@ -500,25 +629,49 @@ private enum TorBox {
         guard !files.isEmpty else {
             throw DebridError.notCached("لا توجد ملفات جاهزة")
         }
-        var chosen = files[0]
-        if let fileIdx {
-            // Stremio fileIdx is an INDEX into the torrent's
-            // file list; TorBox file ids are not guaranteed to
-            // equal that index (matching id first picked the
-            // wrong file when ids start at 1). Index first,
-            // id match only as a fallback.
-            if files.indices.contains(fileIdx) {
-                chosen = files[fileIdx]
-            } else if let match = files.first(where: {
-                DebridService.intValue($0["id"]) == fileIdx
-            }) {
-                chosen = match
+        // fileIdx indexes the torrent's file list in torrent
+        // order. TorBox assigns file ids in that order but the
+        // files[] array order is not guaranteed, so index into
+        // the id-sorted list — indexing the raw array picked
+        // the wrong episode whenever TorBox shuffled it. An id
+        // match (0- or 1-based) is the fallback, then the
+        // largest video file.
+        let orderedFiles: [[String: Any]]
+        if files.allSatisfy({
+            DebridService.intValue($0["id"]) != nil
+        }) {
+            orderedFiles = files.sorted {
+                (DebridService.intValue($0["id"]) ?? 0)
+                    < (DebridService.intValue($1["id"]) ?? 0)
             }
         } else {
-            chosen = files.max {
+            orderedFiles = files
+        }
+        var chosen: [String: Any]? = nil
+        if let fileIdx {
+            if orderedFiles.indices.contains(fileIdx) {
+                chosen = orderedFiles[fileIdx]
+            } else {
+                chosen = orderedFiles.first {
+                    let id = DebridService.intValue($0["id"])
+                    return id == fileIdx || id == fileIdx + 1
+                }
+            }
+        }
+        if chosen == nil {
+            let videos = orderedFiles.filter {
+                DebridService.isVideoFileName(
+                    $0["name"] as? String
+                        ?? $0["short_name"] as? String ?? "")
+            }
+            let pool = videos.isEmpty ? orderedFiles : videos
+            chosen = pool.max {
                 (DebridService.doubleValue($0["size"]) ?? 0)
                     < (DebridService.doubleValue($1["size"]) ?? 0)
-            } ?? files[0]
+            }
+        }
+        guard let chosen else {
+            throw DebridError.notCached("لا توجد ملفات جاهزة")
         }
         guard let fileID = DebridService.intValue(chosen["id"]) else {
             throw DebridError.server("ملف بدون معرّف")

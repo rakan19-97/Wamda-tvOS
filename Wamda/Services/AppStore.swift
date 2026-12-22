@@ -51,7 +51,26 @@ final class AppStore: ObservableObject {
                 DiscoveryService.clearTrailerCache()
                 homeCatalogItems = []
             }
+            // Cinema-mode setting seeds the session flag
+            // immediately (it used to stay dead until playback
+            // started, and a profile switch/import never
+            // re-seeded it at all).
+            if oldValue.cinemaModeEnabled
+                != settings.cinemaModeEnabled {
+                cinemaModeActive = settings.cinemaModeEnabled
+            }
             guard !isSwitchingProfile else { return }
+            // Trakt toggles act now, not at next launch/pull
+            // trigger: enabling sync pulls immediately.
+            if (!oldValue.traktSyncEnabled
+                    && settings.traktSyncEnabled)
+                || (!oldValue.traktPullEnabled
+                    && settings.traktPullEnabled
+                    && settings.traktSyncEnabled) {
+                Task { [weak self] in
+                    await self?.trakt.pullSync(force: true)
+                }
+            }
             if let index = profiles.firstIndex(where: { $0.id == activeProfileID }) {
                 // Avoid a persist loop: write through without re-triggering
                 // profiles.didSet more than necessary.
@@ -120,6 +139,10 @@ final class AppStore: ObservableObject {
     /// the overlay also draws its own arrival ring, which shows
     /// even over a pushed detail page where chrome is covered).
     @Published var myListPulseCount = 0
+    /// Last persistence failure, surfaced instead of silently
+    /// pretending a write landed (nil when the last flush
+    /// verified at least one durable copy of each payload).
+    @Published private(set) var persistenceError: String?
     /// Last known global frame of the قائمتي nav item (sidebar /
     /// top bar / minimal bar). Plain storage, not @Published:
     /// it is written from layout and only read at toggle time,
@@ -139,7 +162,13 @@ final class AppStore: ObservableObject {
 
     func notePosterFrame(metaID: String, frame: CGRect) {
         guard frame.width > 0, frame.height > 0 else { return }
-        if posterFrames.count > 400 { posterFrames.removeAll() }
+        if posterFrames.count > 400 {
+            // Drop half instead of all: clearing everything
+            // lost the flight source for the visible poster.
+            for key in Array(posterFrames.keys.prefix(200)) {
+                posterFrames.removeValue(forKey: key)
+            }
+        }
         posterFrames[metaID] = frame
     }
 
@@ -231,12 +260,12 @@ final class AppStore: ObservableObject {
     /// Current persistence schema; stamped on every flush.
     /// v3: compressed envelope + generation backup + add-on refs.
     static let persistenceSchemaVersion = 3
-    /// tvOS UserDefaults is capped (~512 KB recommended,
-    /// ~1 MB hard): an oversized domain is purged / the write
-    /// dropped, which presented as settings+add-ons resetting
-    /// after an update. No single blob may exceed this in
-    /// defaults; larger payloads live in the file copy only.
-    private static let defaultsBlobBudget = 340_000
+    /// tvOS UserDefaults is capped (~512 KB recommended for
+    /// the whole domain): an oversized domain is purged / the
+    /// write dropped, which presented as settings+add-ons
+    /// resetting after an update. Per-payload and aggregate
+    /// budgets live with `save(...)` below; larger payloads
+    /// live in the file copies only.
     /// False until init finishes loading; persist() is a no-op
     /// before that, so defaults can never overwrite stored data.
     private var isPersistenceArmed = false
@@ -339,7 +368,19 @@ final class AppStore: ObservableObject {
                 loadedAddons[index].isEnabled = ref.isEnabled
             }
         }
-        self.addons = loadedAddons
+        self.addons = Array(loadedAddons.prefix(100))
+        // Prune/dedupe whatever history accumulated (Trakt
+        // watched pulls, progress dicts, collections) before
+        // it is re-encoded on the first flush.
+        self.profiles = loadedProfiles.map {
+            Self.prunedProfile($0)
+        }
+        if let active = self.profiles.first(where: {
+            $0.id == active.id
+        }) {
+            self.settings = active.settings
+        }
+        self.cinemaModeActive = self.settings.cinemaModeEnabled
         trakt.store = self
         // Persistence arms only after a successful load; didSet
         // during init/migration can never write defaults over the
@@ -370,6 +411,9 @@ final class AppStore: ObservableObject {
         Task { @MainActor [weak self] in
             await self?.refreshAddonManifests()
         }
+        // The shelf may still show a previous session/profile's
+        // items; republish the active profile's list now.
+        publishTopShelf(force: true)
     }
 
     /// Add-on client speaking the active profile's language.
@@ -437,20 +481,56 @@ final class AppStore: ObservableObject {
     // MARK: Profiles
 
     func switchProfile(to id: String) {
-        guard let profile = profiles.first(where: { $0.id == id }) else { return }
+        guard id != activeProfileID,
+              let profile = profiles.first(where: { $0.id == id })
+        else { return }
+        // Land the outgoing profile's pending writes first.
+        flushPersistence(forceRotation: true)
         isSwitchingProfile = true
         kidsSettingsUnlocked = false
         activeProfileID = id
         settings = profile.settings
         isSwitchingProfile = false
+        cinemaModeActive = settings.cinemaModeEnabled
+        // Per-profile transient state must not leak across:
+        // catalog cache (kids/language filtering), poster
+        // frames, flight animation, Top Shelf contents.
+        homeCatalogItems = []
+        posterFrames.removeAll()
+        myListFlight = nil
+        trakt.profileDidSwitch()
         refreshCatalogRows()
         noteUserActivity()
         flushPersistence(forceRotation: true)
+        publishTopShelf(force: true)
+        if settings.traktSyncEnabled {
+            Task { [weak self] in
+                await self?.trakt.pullSync(force: true)
+            }
+        }
+    }
+
+    /// Settings of a specific profile (Trakt gates/merges are
+    /// attributed to the originating profile, not the active
+    /// one at completion time).
+    func profileSettings(id: String) -> CustomizationSettings? {
+        profiles.first { $0.id == id }?.settings
+    }
+
+    func setTraktSyncEnabled(_ enabled: Bool, profileID: String) {
+        updateProfile(id: profileID) { profile in
+            profile.settings.traktSyncEnabled = enabled
+        }
+        if profileID == activeProfileID,
+           settings.traktSyncEnabled != enabled {
+            settings.traktSyncEnabled = enabled
+        }
     }
 
     func addProfile(name: String) {
-        let trimmed = name.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return }
+        let trimmed = String(name.trimmingCharacters(
+            in: .whitespaces).prefix(40))
+        guard !trimmed.isEmpty, profiles.count < 12 else { return }
         // Auto-assign the next unused built-in avatar (صور تلقائية).
         let used = Set(profiles.map { $0.avatarID })
         let avatar = ProfileAvatars.nextUnused(usedIDs: used)
@@ -476,7 +556,8 @@ final class AppStore: ObservableObject {
         // Top Shelf deep link: wamda://title/<type>/<metaID>
         if url.host == "title" {
             let parts = url.pathComponents.filter { $0 != "/" }
-            if parts.count >= 2 {
+            if parts.count >= 2,
+               parts[0] == "movie" || parts[0] == "series" {
                 let metaID = parts.dropFirst().joined(separator: "/")
                     .removingPercentEncoding ?? parts[1]
                 // Reuse library/watchlist/continue metadata when known.
@@ -621,13 +702,22 @@ final class AppStore: ObservableObject {
     }
 
     func deleteProfile(id: String) {
-        guard profiles.count > 1 else { return }
+        guard profiles.count > 1,
+              profiles.contains(where: { $0.id == id }) else {
+            return
+        }
         ProfileSecurity.removePIN(profileID: id)
+        UserDefaults.standard.removeObject(
+            forKey: "wamda.trakt.lastSync." + id)
+        let wasActive = activeProfileID == id
         profiles.removeAll { $0.id == id }
-        if activeProfileID == id, let first = profiles.first {
+        if wasActive, let first = profiles.first {
+            // switchProfile's same-id guard needs a stale
+            // active id to differ from; it does (deleted id).
             switchProfile(to: first.id)
         }
         flushPersistence(forceRotation: true)
+        publishTopShelf(force: true)
     }
 
     // MARK: Library & watched state (active profile)
@@ -639,7 +729,11 @@ final class AppStore: ObservableObject {
     func toggleLibrary(_ item: MediaCollection.Item) {
         guard !isGuestMode else { return }
         updateActiveProfile { profile in
-            if let index = profile.library.firstIndex(where: { $0.metaID == item.metaID }) {
+            // Type is part of identity: tmdb:123 the movie and
+            // tmdb:123 the series must not toggle each other.
+            if let index = profile.library.firstIndex(where: {
+                $0.metaID == item.metaID && $0.type == item.type
+            }) {
                 profile.library.remove(at: index)
             } else {
                 profile.library.append(item)
@@ -654,53 +748,101 @@ final class AppStore: ObservableObject {
     func setWatched(videoID: String, watched: Bool,
                     metaID: String? = nil, type: String = "movie") {
         guard !isGuestMode else { return }
-        let isNewMark = watched && !isWatched(videoID: videoID)
+        let identity = TraktIdentity.parse(
+            videoID: videoID, metaID: metaID, type: type)
+        // Fold tt/tmdb alias spellings of the same episode/
+        // movie into one watched entry.
+        let aliases = identity?.allLocalVideoIDs ?? [videoID]
+        let wasWatched = aliases.contains {
+            activeProfile.watchedVideoIDs.contains($0)
+        }
         updateActiveProfile { profile in
             if watched {
+                profile.watchedVideoIDs.removeAll {
+                    aliases.contains($0) && $0 != videoID
+                }
                 if !profile.watchedVideoIDs.contains(videoID) {
                     profile.watchedVideoIDs.append(videoID)
                 }
                 // Finished titles leave continue-watching.
-                profile.continueItems.removeAll { $0.videoID == videoID }
+                profile.continueItems.removeAll {
+                    aliases.contains($0.videoID)
+                }
+                for alias in aliases {
+                    profile.progress.removeValue(forKey: alias)
+                    profile.progressUpdatedAt.removeValue(
+                        forKey: alias)
+                }
             } else {
-                profile.watchedVideoIDs.removeAll { $0 == videoID }
+                profile.watchedVideoIDs.removeAll {
+                    aliases.contains($0)
+                }
             }
         }
-        // Push the mark to Trakt once (not on every progress tick).
-        if isNewMark {
-            trakt.pushWatched(identity: TraktIdentity.parse(
-                videoID: videoID, metaID: metaID, type: type))
+        // Push mark AND unmark once (not on every progress
+        // tick). Unmarks previously never reached Trakt, so
+        // the next pull resurrected them.
+        if watched != wasWatched {
+            trakt.pushWatched(identity: identity, watched: watched)
         }
+        publishTopShelf()
     }
 
     func setProgress(videoID: String, fraction: Double,
                      metaID: String? = nil, type: String = "movie",
                      name: String? = nil, poster: String? = nil) {
-        guard !isGuestMode else { return }
+        guard !isGuestMode, fraction.isFinite else { return }
         let clamped = min(max(fraction, 0), 1)
         let now = Date().timeIntervalSince1970
+        let identity = TraktIdentity.parse(
+            videoID: videoID, metaID: metaID, type: type)
+        let aliases = identity?.allLocalVideoIDs ?? [videoID]
         updateActiveProfile { profile in
+            if clamped <= 0 || clamped >= 0.95 {
+                // Finished/reset: progress and the continue row
+                // go together. The old code stored >=0.95
+                // progress but left the stale continue item (and
+                // its Top Shelf entry) behind forever.
+                for alias in aliases {
+                    profile.progress.removeValue(forKey: alias)
+                    profile.progressUpdatedAt.removeValue(
+                        forKey: alias)
+                }
+                profile.continueItems.removeAll {
+                    aliases.contains($0.videoID)
+                }
+                return
+            }
+            for alias in aliases where alias != videoID {
+                profile.progress.removeValue(forKey: alias)
+                profile.progressUpdatedAt.removeValue(forKey: alias)
+            }
             profile.progress[videoID] = clamped
             profile.progressUpdatedAt[videoID] = now
-            if clamped > 0, clamped < 0.95 {
-                let item = ContinueItem(
-                    videoID: videoID,
-                    metaID: metaID ?? videoID,
-                    type: type,
-                    name: name ?? profile.continueItems
-                        .first { $0.videoID == videoID }?.name ?? videoID,
-                    poster: poster ?? profile.continueItems
-                        .first { $0.videoID == videoID }?.poster,
-                    progress: clamped,
-                    updatedAt: now)
-                if let index = profile.continueItems.firstIndex(
-                    where: { $0.videoID == videoID }) {
-                    profile.continueItems[index] = item
-                } else {
-                    profile.continueItems.append(item)
-                }
+            let existing = profile.continueItems.first {
+                aliases.contains($0.videoID)
+            }
+            let item = ContinueItem(
+                videoID: videoID,
+                metaID: metaID ?? existing?.metaID ?? videoID,
+                type: type,
+                name: name ?? existing?.name ?? videoID,
+                poster: poster ?? existing?.poster,
+                progress: clamped,
+                updatedAt: now)
+            profile.continueItems.removeAll {
+                aliases.contains($0.videoID)
+            }
+            profile.continueItems.append(item)
+            profile.continueItems.sort {
+                $0.updatedAt > $1.updatedAt
+            }
+            if profile.continueItems.count > 100 {
+                profile.continueItems = Array(
+                    profile.continueItems.prefix(100))
             }
         }
+        publishTopShelf()
     }
 
     // MARK: Watchlist (أبغى أشوفه, Trakt-synced)
@@ -716,24 +858,34 @@ final class AppStore: ObservableObject {
 
     func toggleMyList(_ item: MediaCollection.Item) {
         guard !isGuestMode else { return }
-        let adding = !isInMyList(metaID: item.metaID)
+        let adding = !activeProfile.library.contains {
+            $0.metaID == item.metaID && $0.type == item.type
+        } && !activeProfile.watchlist.contains {
+            $0.metaID == item.metaID && $0.type == item.type
+        }
         var stamped = item
         if stamped.addedAt == nil {
             stamped.addedAt = Date().timeIntervalSince1970
         }
         updateActiveProfile { profile in
             if adding {
-                if !profile.library.contains(
-                    where: { $0.metaID == item.metaID }) {
+                if !profile.library.contains(where: {
+                    $0.metaID == item.metaID && $0.type == item.type
+                }) {
                     profile.library.append(stamped)
                 }
-                if !profile.watchlist.contains(
-                    where: { $0.metaID == item.metaID }) {
+                if !profile.watchlist.contains(where: {
+                    $0.metaID == item.metaID && $0.type == item.type
+                }) {
                     profile.watchlist.append(stamped)
                 }
             } else {
-                profile.library.removeAll { $0.metaID == item.metaID }
-                profile.watchlist.removeAll { $0.metaID == item.metaID }
+                profile.library.removeAll {
+                    $0.metaID == item.metaID && $0.type == item.type
+                }
+                profile.watchlist.removeAll {
+                    $0.metaID == item.metaID && $0.type == item.type
+                }
                 profile.watchlistSyncedIDs.removeAll {
                     $0 == item.metaID
                 }
@@ -755,19 +907,24 @@ final class AppStore: ObservableObject {
         var seen = Set<String>()
         var result: [MediaCollection.Item] = []
         for item in activeProfile.watchlist + activeProfile.library
-        where seen.insert(item.metaID).inserted {
+        where seen.insert(item.type + "|" + item.metaID).inserted {
             result.append(item)
         }
         return result
     }
 
     func toggleWatchlist(_ item: MediaCollection.Item) {
-        let adding = !isInWatchlist(metaID: item.metaID)
+        guard !isGuestMode else { return }
+        let adding = !activeProfile.watchlist.contains {
+            $0.metaID == item.metaID && $0.type == item.type
+        }
         updateActiveProfile { profile in
             if adding {
                 profile.watchlist.append(item)
             } else {
-                profile.watchlist.removeAll { $0.metaID == item.metaID }
+                profile.watchlist.removeAll {
+                    $0.metaID == item.metaID && $0.type == item.type
+                }
                 profile.watchlistSyncedIDs.removeAll {
                     $0 == item.metaID
                 }
@@ -777,41 +934,83 @@ final class AppStore: ObservableObject {
             metaID: item.metaID, type: item.type, added: adding)
     }
 
-    /// Merge the Trakt watchlist: remote removals (previously synced,
-    /// now gone) drop locally; remote additions appear locally;
-    /// returns local items Trakt has not seen (caller pushes them).
-    func applyTraktWatchlist(remote: [MediaCollection.Item])
+    /// Merge the Trakt watchlist into a SPECIFIC profile:
+    /// remote removals (previously synced, now gone) drop
+    /// locally; remote additions appear locally; returns local
+    /// items Trakt has not seen (caller pushes them).
+    /// `aliases` maps a remote metaID to its other spellings
+    /// (tt… <-> tmdb:…) so a title already listed under the
+    /// other spelling is folded, not duplicated.
+    func applyTraktWatchlist(
+        remote: [MediaCollection.Item],
+        aliases: [String: [String]] = [:],
+        profileID: String? = nil)
         -> [MediaCollection.Item] {
         var unsynced: [MediaCollection.Item] = []
-        updateActiveProfile { profile in
-            let remoteIDs = Set(remote.map { $0.metaID })
+        let targetID = profileID ?? activeProfileID
+        updateProfile(id: targetID) { profile in
+            // Remote identity set including alias spellings.
+            var remoteKeys = Set<String>()
+            for item in remote {
+                remoteKeys.insert(item.type + "|" + item.metaID)
+                for alias in aliases[item.metaID] ?? [] {
+                    remoteKeys.insert(item.type + "|" + alias)
+                }
+            }
             let previouslySynced = Set(profile.watchlistSyncedIDs)
-            profile.watchlist.removeAll {
-                previouslySynced.contains($0.metaID)
-                    && !remoteIDs.contains($0.metaID)
+            profile.watchlist.removeAll { item in
+                previouslySynced.contains(item.metaID)
+                    && !remoteKeys.contains(
+                        item.type + "|" + item.metaID)
             }
-            for item in remote
-            where !profile.watchlist.contains(
-                where: { $0.metaID == item.metaID }) {
-                profile.watchlist.append(item)
+            for item in remote {
+                let spellings = [item.metaID]
+                    + (aliases[item.metaID] ?? [])
+                if let index = profile.watchlist.firstIndex(
+                    where: {
+                        $0.type == item.type
+                            && spellings.contains($0.metaID)
+                    }) {
+                    // Fold alias spelling to the remote one,
+                    // keeping local poster/name richness.
+                    if profile.watchlist[index].metaID
+                        != item.metaID {
+                        profile.watchlist[index].metaID = item.metaID
+                    }
+                } else {
+                    profile.watchlist.append(item)
+                }
+                // The library half of قائمتي folds too.
+                for index in profile.library.indices
+                where profile.library[index].type == item.type
+                    && spellings.contains(
+                        profile.library[index].metaID)
+                    && profile.library[index].metaID != item.metaID {
+                    profile.library[index].metaID = item.metaID
+                }
             }
-            // Keep local names/posters where Trakt only gave an id.
-            profile.watchlistSyncedIDs = Array(remoteIDs)
+            profile.watchlistSyncedIDs = Array(
+                Set(remote.map { $0.metaID }))
             unsynced = profile.watchlist.filter {
-                !remoteIDs.contains($0.metaID)
+                !remoteKeys.contains($0.type + "|" + $0.metaID)
             }
+            profile.watchlist = Self.cappedItems(
+                profile.watchlist, limit: 1000)
         }
         return unsynced
     }
 
-    func markWatchlistSynced(metaID: String, synced: Bool) {
-        updateActiveProfile { profile in
+    func markWatchlistSynced(metaID: String, synced: Bool,
+                             profileID: String? = nil) {
+        updateProfile(id: profileID ?? activeProfileID) { profile in
             if synced {
                 if !profile.watchlistSyncedIDs.contains(metaID) {
                     profile.watchlistSyncedIDs.append(metaID)
                 }
             } else {
-                profile.watchlistSyncedIDs.removeAll { $0 == metaID }
+                profile.watchlistSyncedIDs.removeAll {
+                    $0 == metaID
+                }
             }
         }
     }
@@ -822,18 +1021,41 @@ final class AppStore: ObservableObject {
         activeProfile.personalRatings[metaID]
     }
 
+    /// Type-qualified rating key. tmdb:123 the movie and
+    /// tmdb:123 the series are different titles; the legacy
+    /// bare-metaID key is kept in sync for existing readers.
+    private static func ratingKey(metaID: String,
+                                  type: String) -> String {
+        type + "|" + metaID
+    }
+
     /// Set/clear the personal 1...5 star rating; pushes to Trakt
     /// immediately (rating = stars x 2 on Trakt's 1...10 scale).
     func setPersonalRating(metaID: String, type: String, stars: Int?) {
         guard !isGuestMode else { return }
         updateActiveProfile { profile in
+            let key = Self.ratingKey(metaID: metaID, type: type)
             if let stars {
-                profile.personalRatings[metaID] = min(max(stars, 1), 5)
+                let value = min(max(stars, 1), 5)
+                profile.personalRatings[key] = value
+                profile.personalRatings[metaID] = value
             } else {
-                profile.personalRatings.removeValue(forKey: metaID)
+                profile.personalRatings.removeValue(forKey: key)
+                // Legacy key survives only if the other type
+                // with the same tmdb id still has a rating.
+                let otherType = type == "series" ? "movie" : "series"
+                if let other = profile.personalRatings[
+                    Self.ratingKey(metaID: metaID, type: otherType)] {
+                    profile.personalRatings[metaID] = other
+                } else {
+                    profile.personalRatings.removeValue(
+                        forKey: metaID)
+                }
             }
         }
-        trakt.pushPersonalRating(metaID: metaID, type: type, stars: stars)
+        trakt.pushPersonalRating(metaID: metaID, type: type,
+                                 stars: stars,
+                                 profileID: activeProfileID)
     }
 
     /// Set/clear the like/dislike verdict. Persists to
@@ -845,36 +1067,107 @@ final class AppStore: ObservableObject {
                     verdict: PersonalVerdict?) {
         guard !isGuestMode else { return }
         updateActiveProfile { profile in
+            let key = Self.ratingKey(metaID: metaID, type: type)
             if let verdict {
+                profile.verdicts[key] = verdict
                 profile.verdicts[metaID] = verdict
+                profile.personalRatings[key] =
+                    verdict.starsEquivalent
                 profile.personalRatings[metaID] =
                     verdict.starsEquivalent
             } else {
-                profile.verdicts.removeValue(forKey: metaID)
-                profile.personalRatings.removeValue(forKey: metaID)
-            }
-        }
-        trakt.pushPersonalRating(metaID: metaID, type: type,
-                                 stars: verdict?.starsEquivalent)
-    }
-
-    /// Merge ratings pulled from Trakt (remote wins for titles it
-    /// knows; local-only ratings are pushed up by the caller).
-    /// Verdicts mirror the remote stars (4-5 like, 1-2 dislike,
-    /// 3 = no verdict) so a verdict set in Infuse/Trakt shows here.
-    func applyTraktRatings(remote: [String: Int]) -> [String: Int] {
-        var localOnly: [String: Int] = [:]
-        updateActiveProfile { profile in
-            for (metaID, stars) in remote {
-                profile.personalRatings[metaID] = stars
-                if let verdict = PersonalVerdict(stars: stars) {
-                    profile.verdicts[metaID] = verdict
+                profile.verdicts.removeValue(forKey: key)
+                profile.personalRatings.removeValue(forKey: key)
+                let otherType = type == "series" ? "movie" : "series"
+                let otherKey = Self.ratingKey(
+                    metaID: metaID, type: otherType)
+                if let other = profile.verdicts[otherKey] {
+                    profile.verdicts[metaID] = other
+                    profile.personalRatings[metaID] =
+                        other.starsEquivalent
                 } else {
                     profile.verdicts.removeValue(forKey: metaID)
+                    profile.personalRatings.removeValue(
+                        forKey: metaID)
                 }
             }
-            localOnly = profile.personalRatings.filter {
-                remote[$0.key] == nil
+        }
+        trakt.pushPersonalRating(
+            metaID: metaID, type: type,
+            stars: verdict?.starsEquivalent,
+            profileID: activeProfileID)
+    }
+
+    /// Merge ratings pulled from Trakt into a specific
+    /// profile (remote wins for titles it knows; local-only
+    /// ratings are returned for the caller to push up).
+    /// Entries carry their type and alias spellings so a
+    /// tmdb-rated movie never overwrites the same-numbered
+    /// series, and a tt… remote rating folds a local tmdb:…
+    /// one instead of duplicating it.
+    func applyTraktRatings(
+        remote: [(metaID: String, type: String, stars: Int,
+                  aliases: [String])],
+        profileID: String? = nil) -> [String: Int] {
+        var localOnly: [String: Int] = [:]
+        updateProfile(id: profileID ?? activeProfileID) { profile in
+            var remoteKeys = Set<String>()
+            for entry in remote {
+                let spellings = [entry.metaID] + entry.aliases
+                for spelling in spellings {
+                    remoteKeys.insert(Self.ratingKey(
+                        metaID: spelling, type: entry.type))
+                    remoteKeys.insert(spelling)
+                }
+                // Clear alias spellings, then write canonical.
+                for spelling in entry.aliases {
+                    profile.personalRatings.removeValue(
+                        forKey: Self.ratingKey(
+                            metaID: spelling, type: entry.type))
+                    profile.verdicts.removeValue(
+                        forKey: Self.ratingKey(
+                            metaID: spelling, type: entry.type))
+                }
+                let key = Self.ratingKey(
+                    metaID: entry.metaID, type: entry.type)
+                profile.personalRatings[key] = entry.stars
+                profile.personalRatings[entry.metaID] = entry.stars
+                if let verdict = PersonalVerdict(
+                    stars: entry.stars) {
+                    profile.verdicts[key] = verdict
+                    profile.verdicts[entry.metaID] = verdict
+                } else {
+                    profile.verdicts.removeValue(forKey: key)
+                    profile.verdicts.removeValue(
+                        forKey: entry.metaID)
+                }
+            }
+            // Local-only: typed keys Trakt does not know.
+            // (Legacy bare keys duplicate typed ones and are
+            // not pushed separately.)
+            for (key, stars) in profile.personalRatings
+            where key.contains("|")
+                && !remoteKeys.contains(key) {
+                let metaID = String(key.drop(
+                    while: { $0 != "|" }).dropFirst())
+                if localOnly[metaID] == nil {
+                    localOnly[metaID] = stars
+                }
+            }
+            // Legacy-only ratings (pre-typed-key saves) still
+            // count as local-only so they get pushed once.
+            for (key, stars) in profile.personalRatings
+            where !key.contains("|")
+                && !remoteKeys.contains(key)
+                && profile.personalRatings[
+                    Self.ratingKey(metaID: key, type: "movie")]
+                    == nil
+                && profile.personalRatings[
+                    Self.ratingKey(metaID: key, type: "series")]
+                    == nil {
+                if localOnly[key] == nil {
+                    localOnly[key] = stars
+                }
             }
         }
         return localOnly
@@ -894,8 +1187,10 @@ final class AppStore: ObservableObject {
     func setOffsets(videoID: String, subtitleMs: Int, audioMs: Int) {
         guard !isGuestMode else { return }
         updateActiveProfile { profile in
-            profile.subtitleOffsetsMs[videoID] = subtitleMs
-            profile.audioOffsetsMs[videoID] = audioMs
+            profile.subtitleOffsetsMs[videoID] =
+                min(max(subtitleMs, -60_000), 60_000)
+            profile.audioOffsetsMs[videoID] =
+                min(max(audioMs, -60_000), 60_000)
         }
     }
 
@@ -904,12 +1199,16 @@ final class AppStore: ObservableObject {
                             type: String, name: String,
                             genres: [String], seconds: Double,
                             completed: Bool) {
-        guard !isGuestMode, seconds >= 20 || completed else { return }
+        guard !isGuestMode, seconds.isFinite,
+              seconds >= 20 || completed else { return }
         updateActiveProfile { profile in
             profile.watchHistory.append(WatchEvent(
                 videoID: videoID, metaID: metaID ?? videoID,
-                type: type, name: name, genres: genres,
-                seconds: seconds, completed: completed))
+                type: type,
+                name: String(name.prefix(200)),
+                genres: Array(genres.prefix(8)),
+                seconds: min(max(seconds, 0), 86_400),
+                completed: completed))
             // Cap history so persistence stays light.
             if profile.watchHistory.count > 500 {
                 profile.watchHistory.removeFirst(
@@ -920,38 +1219,81 @@ final class AppStore: ObservableObject {
 
     // MARK: Trakt pull merge (newest wins)
 
-    /// Merges Trakt /sync/playback + /sync/watched/* payloads into the
-    /// active profile. Playback progress applies only when Trakt's
-    /// paused_at is newer than the local write; watched marks clear
-    /// stale progress. Items without IMDb/TMDB ids are skipped.
+    /// Merges Trakt /sync/playback + /sync/watched/* payloads
+    /// into a SPECIFIC profile (the one that started the
+    /// pull). Playback progress applies only when Trakt's
+    /// paused_at is newer than the local write; watched marks
+    /// clear stale progress; tt/tmdb alias spellings fold into
+    /// one entry. Set/dictionary based throughout: the old
+    /// per-entry `contains` scans over watched/continue arrays
+    /// were O(n^2) on a large Trakt history and froze the UI
+    /// on the main actor.
     func applyTraktPull(playback: [[String: Any]],
                         watchedMovies: [[String: Any]],
-                        watchedShows: [[String: Any]]) {
-        updateActiveProfile { profile in
-            for entry in playback {
-                guard let parsed = Self.parseTraktPlayback(entry) else {
-                    continue
+                        watchedShows: [[String: Any]],
+                        profileID: String? = nil) {
+        updateProfile(id: profileID ?? activeProfileID) { profile in
+            var watchedSet = Set(profile.watchedVideoIDs)
+            var continueByVideoID: [String: ContinueItem] = [:]
+            for item in profile.continueItems {
+                continueByVideoID[item.videoID] = item
+            }
+
+            for entry in playback.prefix(500) {
+                guard let parsed = Self.parseTraktPlayback(entry)
+                else { continue }
+                let identity = parsed.identity
+                let videoID = identity.localVideoID
+                let aliases = identity.allLocalVideoIDs
+                let localAt = aliases.compactMap {
+                    profile.progressUpdatedAt[$0]
+                }.max() ?? 0
+                guard parsed.pausedAt >= localAt,
+                      parsed.fraction > 0,
+                      parsed.fraction < 0.95 else { continue }
+                for alias in aliases where alias != videoID {
+                    profile.progress.removeValue(forKey: alias)
+                    profile.progressUpdatedAt.removeValue(
+                        forKey: alias)
+                    continueByVideoID.removeValue(forKey: alias)
                 }
-                let videoID = parsed.identity.localVideoID
-                let localAt = profile.progressUpdatedAt[videoID] ?? 0
-                guard parsed.pausedAt >= localAt else { continue }
                 profile.progress[videoID] = parsed.fraction
                 profile.progressUpdatedAt[videoID] = parsed.pausedAt
-                let item = ContinueItem(
+                let poster = aliases.compactMap {
+                    continueByVideoID[$0]?.poster
+                }.first
+                continueByVideoID[videoID] = ContinueItem(
                     videoID: videoID,
-                    metaID: parsed.identity.localMetaID,
-                    type: parsed.identity.kind == .episode
+                    metaID: identity.localMetaID,
+                    type: identity.kind == .episode
                         ? "series" : "movie",
                     name: parsed.name,
-                    poster: profile.continueItems
-                        .first { $0.videoID == videoID }?.poster,
+                    poster: poster,
                     progress: parsed.fraction,
                     updatedAt: parsed.pausedAt)
-                if let index = profile.continueItems.firstIndex(
-                    where: { $0.videoID == videoID }) {
-                    profile.continueItems[index] = item
-                } else {
-                    profile.continueItems.append(item)
+            }
+
+            func applyWatched(_ identity: TraktIdentity,
+                              at: Double?) {
+                let videoID = identity.localVideoID
+                let aliases = identity.allLocalVideoIDs
+                for alias in aliases where alias != videoID {
+                    watchedSet.remove(alias)
+                }
+                watchedSet.insert(videoID)
+                // Clear progress only when the watch is at
+                // least as new as the saved position (a rewatch
+                // in progress stays in the row).
+                let progressAt = aliases.compactMap {
+                    profile.progressUpdatedAt[$0]
+                }.max() ?? 0
+                if (at ?? .infinity) >= progressAt {
+                    for alias in aliases {
+                        profile.progress.removeValue(forKey: alias)
+                        profile.progressUpdatedAt.removeValue(
+                            forKey: alias)
+                        continueByVideoID.removeValue(forKey: alias)
+                    }
                 }
             }
 
@@ -959,52 +1301,61 @@ final class AppStore: ObservableObject {
                 guard let movie = entry["movie"] as? [String: Any],
                       let identity = Self.identity(from: movie)
                 else { continue }
-                Self.applyWatched(identity.localVideoID,
-                                  at: Self.epoch(entry["last_watched_at"]),
-                                  to: &profile)
+                applyWatched(
+                    identity,
+                    at: Self.epoch(entry["last_watched_at"]))
             }
             for entry in watchedShows {
                 guard let show = entry["show"] as? [String: Any],
                       let showIdentity = Self.identity(from: show)
                 else { continue }
-                for season in entry["seasons"] as? [[String: Any]] ?? [] {
+                for season in entry["seasons"]
+                    as? [[String: Any]] ?? [] {
                     guard let seasonNumber =
                         (season["number"] as? NSNumber)?.intValue
                     else { continue }
                     for episode in season["episodes"]
                         as? [[String: Any]] ?? [] {
                         guard let episodeNumber =
-                            (episode["number"] as? NSNumber)?.intValue
+                            (episode["number"] as? NSNumber)?
+                                .intValue,
+                              let identity = TraktIdentity
+                                .fromTraktIDs(
+                                    imdb: showIdentity.imdb,
+                                    tmdb: showIdentity.tmdb,
+                                    season: seasonNumber,
+                                    episode: episodeNumber)
                         else { continue }
-                        let identity = TraktIdentity(
-                            kind: .episode, imdb: showIdentity.imdb,
-                            tmdb: showIdentity.tmdb,
-                            season: seasonNumber, episode: episodeNumber)
-                        Self.applyWatched(
-                            identity.localVideoID,
-                            at: Self.epoch(episode["last_watched_at"])
-                                ?? Self.epoch(entry["last_watched_at"]),
-                            to: &profile)
+                        applyWatched(
+                            identity,
+                            at: Self.epoch(
+                                episode["last_watched_at"])
+                                ?? Self.epoch(
+                                    entry["last_watched_at"]))
                     }
                 }
             }
 
-            profile.continueItems.sort { $0.updatedAt > $1.updatedAt }
+            // Preserve local append order for existing entries,
+            // then append newly learned ones; cap the tail
+            // (newest) so a huge Trakt history cannot blow the
+            // persistence budget.
+            var orderedWatched = profile.watchedVideoIDs.filter {
+                watchedSet.contains($0)
+            }
+            let existing = Set(orderedWatched)
+            orderedWatched += watchedSet.subtracting(existing)
+                .sorted()
+            profile.watchedVideoIDs = Array(
+                orderedWatched.suffix(20_000))
+            profile.continueItems = Array(
+                continueByVideoID.values
+                    .sorted { $0.updatedAt > $1.updatedAt }
+                    .prefix(100))
+            Self.pruneProgress(of: &profile)
         }
-    }
-
-    private static func applyWatched(_ videoID: String, at: Double?,
-                                     to profile: inout Profile) {
-        if !profile.watchedVideoIDs.contains(videoID) {
-            profile.watchedVideoIDs.append(videoID)
-        }
-        // Clear progress only when the watch is at least as new as the
-        // saved position (a rewatch in progress stays in the row).
-        let progressAt = profile.progressUpdatedAt[videoID] ?? 0
-        if (at ?? .infinity) >= progressAt {
-            profile.progress.removeValue(forKey: videoID)
-            profile.progressUpdatedAt.removeValue(forKey: videoID)
-            profile.continueItems.removeAll { $0.videoID == videoID }
+        if (profileID ?? activeProfileID) == activeProfileID {
+            publishTopShelf()
         }
     }
 
@@ -1042,23 +1393,56 @@ final class AppStore: ObservableObject {
         return nil
     }
 
-    private static func epoch(_ value: Any?) -> Double? {
-        guard let text = value as? String else { return nil }
+    // Shared formatters: allocating an ISO8601DateFormatter
+    // per history entry was a measurable part of the pull
+    // freeze. Main-actor use only (AppStore is @MainActor).
+    private static let isoFractional: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime,
                                    .withFractionalSeconds]
-        if let date = formatter.date(from: text) {
+        return formatter
+    }()
+    private static let isoPlain: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
+    private static func epoch(_ value: Any?) -> Double? {
+        guard let text = value as? String else { return nil }
+        if let date = isoFractional.date(from: text) {
             return date.timeIntervalSince1970
         }
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: text)?.timeIntervalSince1970
+        return isoPlain.date(from: text)?.timeIntervalSince1970
     }
 
-    private func updateActiveProfile(_ mutate: (inout Profile) -> Void) {
-        guard let index = profiles.firstIndex(where: { $0.id == activeProfileID }) else { return }
+    private func updateActiveProfile(
+        _ mutate: (inout Profile) -> Void) {
+        updateProfile(id: activeProfileID, mutate)
+    }
+
+    /// Mutate a specific profile by id. No-op when the profile
+    /// was deleted mid-operation (async Trakt merges).
+    @discardableResult
+    private func updateProfile(
+        id: String, _ mutate: (inout Profile) -> Void) -> Bool {
+        guard let index = profiles.firstIndex(
+            where: { $0.id == id }) else { return false }
         var updated = profiles
         mutate(&updated[index])
+        guard updated != profiles else { return true }
         profiles = updated
+        if id == activeProfileID {
+            // Keep the settings mirror in sync when a targeted
+            // mutation touched the active profile's settings.
+            let mirrored = updated[index].settings
+            if mirrored != settings {
+                isSwitchingProfile = true
+                settings = mirrored
+                isSwitchingProfile = false
+            }
+        }
+        return true
     }
 
     // MARK: Add-ons
@@ -1080,6 +1464,10 @@ final class AppStore: ObservableObject {
             addons[index].manifest = manifest
             ensureCatalogRows(for: addons[index])
         } else {
+            guard addons.count < 100 else {
+                throw AccountError.server(
+                    "وصلت حد الإضافات (100) — احذف إضافة قبل إضافة جديدة.")
+            }
             let addon = InstalledAddon(
                 manifestURL: url, manifest: manifest)
             addons.append(addon)
@@ -1156,9 +1544,19 @@ final class AppStore: ObservableObject {
             // in one manifest used to append duplicate row IDs
             // (duplicate ForEach IDs = vanishing Home rows).
             var configured = Set<String>()
+            let installedURLs = Set(
+                addons.map { $0.manifestURL })
             profile.settings.homeRows =
-                profile.settings.homeRows.filter {
-                    configured.insert($0.id).inserted
+                profile.settings.homeRows.filter { row in
+                    // Dead rows for removed add-ons
+                    // rendered as permanently empty Home
+                    // sections; only built-in/collection rows
+                    // and installed add-on rows survive.
+                    if let url = row.addonManifestURL,
+                       !installedURLs.contains(url) {
+                        return false
+                    }
+                    return configured.insert(row.id).inserted
                 }
             for addon in enabledAddons {
                 for catalog in addon.manifest.catalogs ?? [] {
@@ -1213,87 +1611,476 @@ final class AppStore: ObservableObject {
         refreshCatalogRows()
     }
 
+    // MARK: Data pruning & sanitizing
+
+    /// Dedupe (type+metaID, first wins) and cap a media list.
+    static func cappedItems(_ items: [MediaCollection.Item],
+                            limit: Int)
+        -> [MediaCollection.Item] {
+        var seen = Set<String>()
+        var result: [MediaCollection.Item] = []
+        for var item in items {
+            item.metaID = item.metaID.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            guard !item.metaID.isEmpty,
+                  seen.insert(item.type + "|" + item.metaID)
+                      .inserted else { continue }
+            item.name = String(item.name.prefix(300))
+            if let overview = item.overview {
+                item.overview = String(overview.prefix(2_000))
+            }
+            if let genres = item.genres {
+                item.genres = Array(genres.prefix(12))
+            }
+            result.append(item)
+            if result.count >= limit { break }
+        }
+        return result
+    }
+
+    /// Progress dicts keep only plausible, recent entries:
+    /// finished/zero fractions, entries with no timestamp, and
+    /// anything untouched for 180 days are dropped; the rest
+    /// are capped newest-first. Unbounded progress was a main
+    /// driver of persistence-budget blowouts.
+    static func pruneProgress(of profile: inout Profile) {
+        let now = Date().timeIntervalSince1970
+        let cutoff = now - 180 * 24 * 60 * 60
+        var kept: [(String, Double, Double)] = []
+        for (videoID, fraction) in profile.progress {
+            let at = profile.progressUpdatedAt[videoID] ?? 0
+            guard fraction.isFinite, fraction > 0,
+                  fraction < 0.95, at >= cutoff,
+                  at <= now + 24 * 60 * 60 else { continue }
+            kept.append((videoID, fraction, at))
+        }
+        kept.sort { $0.2 > $1.2 }
+        let capped = kept.prefix(500)
+        profile.progress = Dictionary(
+            uniqueKeysWithValues: capped.map { ($0.0, $0.1) })
+        profile.progressUpdatedAt = Dictionary(
+            uniqueKeysWithValues: capped.map { ($0.0, $0.2) })
+    }
+
+    /// Full per-profile prune/dedupe, applied on load and to
+    /// the persistence snapshot. Caps are generous for real
+    /// use and only bite on runaway/corrupt accumulation.
+    static func prunedProfile(_ input: Profile) -> Profile {
+        // Fast path: flushPersistence prunes a snapshot on
+        // every coalesced progress write, so a profile already
+        // within caps must not pay full dedupe/sort costs on
+        // the main actor each time (load/merge paths dedupe).
+        if input.library.count <= 1000,
+           input.watchlist.count <= 1000,
+           input.collections.count <= 50,
+           input.watchedVideoIDs.count <= 20_000,
+           input.continueItems.count <= 100,
+           input.watchHistory.count <= 500,
+           input.progress.count <= 500,
+           input.personalRatings.count <= 5000,
+           input.verdicts.count <= 5000,
+           input.serverMemory.count <= 500,
+           input.subtitleOffsetsMs.count <= 500,
+           input.audioOffsetsMs.count <= 500,
+           input.skipMarks.count <= 500 {
+            var profile = input
+            profile.settings = sanitizedSettings(input.settings)
+            pruneProgress(of: &profile)
+            profile.continueItems = profile.continueItems
+                .filter { $0.progress > 0 && $0.progress < 0.95 }
+            return profile
+        }
+        var profile = input
+        profile.name = String(profile.name.prefix(40))
+        profile.settings = sanitizedSettings(profile.settings)
+        profile.library = cappedItems(profile.library,
+                                      limit: 1000)
+        profile.watchlist = cappedItems(profile.watchlist,
+                                        limit: 1000)
+        profile.watchlistSyncedIDs = Array(
+            Set(profile.watchlistSyncedIDs).prefix(1000))
+        profile.collections = Array(profile.collections
+            .prefix(50)).map { collection in
+                var collection = collection
+                collection.name = String(
+                    collection.name.prefix(80))
+                collection.items = cappedItems(
+                    collection.items, limit: 500)
+                return collection
+            }
+        var seenWatched = Set<String>()
+        profile.watchedVideoIDs = Array(profile.watchedVideoIDs
+            .filter { seenWatched.insert($0).inserted }
+            .suffix(20_000))
+        pruneProgress(of: &profile)
+        var seenContinue = Set<String>()
+        profile.continueItems = Array(profile.continueItems
+            .filter {
+                $0.progress > 0 && $0.progress < 0.95
+                    && seenContinue.insert($0.videoID).inserted
+            }
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .prefix(100))
+        if profile.watchHistory.count > 500 {
+            profile.watchHistory = Array(
+                profile.watchHistory.suffix(500))
+        }
+        profile.personalRatings = Dictionary(
+            uniqueKeysWithValues: profile.personalRatings
+                .filter { (1...5).contains($0.value) }
+                .prefix(5000).map { ($0.key, $0.value) })
+        if profile.verdicts.count > 5000 {
+            profile.verdicts = Dictionary(
+                uniqueKeysWithValues: profile.verdicts
+                    .prefix(5000).map { ($0.key, $0.value) })
+        }
+        if profile.serverMemory.count > 500 {
+            let newest = profile.serverMemory
+                .sorted { $0.value.updatedAt > $1.value.updatedAt }
+                .prefix(500)
+            profile.serverMemory = Dictionary(
+                uniqueKeysWithValues: newest.map {
+                    ($0.key, $0.value)
+                })
+        }
+        if profile.subtitleOffsetsMs.count > 500 {
+            profile.subtitleOffsetsMs = Dictionary(
+                uniqueKeysWithValues: profile.subtitleOffsetsMs
+                    .prefix(500).map { ($0.key, $0.value) })
+        }
+        if profile.audioOffsetsMs.count > 500 {
+            profile.audioOffsetsMs = Dictionary(
+                uniqueKeysWithValues: profile.audioOffsetsMs
+                    .prefix(500).map { ($0.key, $0.value) })
+        }
+        if profile.skipMarks.count > 500 {
+            profile.skipMarks = Dictionary(
+                uniqueKeysWithValues: profile.skipMarks
+                    .prefix(500).map { ($0.key, $0.value) })
+        }
+        return profile
+    }
+
+    /// Clamp numeric settings into their valid ranges. Import
+    /// (and a corrupt save) could otherwise persist values the
+    /// UI never produces — 100000% text, negative buffers,
+    /// hour 99 — and every consumer had to defend itself.
+    static func sanitizedSettings(
+        _ input: CustomizationSettings) -> CustomizationSettings {
+        var settings = input
+        settings.textSizePercent = min(
+            max(settings.textSizePercent, 50), 200)
+        settings.subtitleSizePercent = min(
+            max(settings.subtitleSizePercent, 50), 250)
+        settings.oledBlackIntensity = settings
+            .oledBlackIntensity.isFinite
+            ? min(max(settings.oledBlackIntensity, 0), 1) : 1
+        settings.maxStreamSizeGB = settings.maxStreamSizeGB
+            .isFinite
+            ? min(max(settings.maxStreamSizeGB, 0), 500) : 0
+        settings.subtitleOffsetMs = min(
+            max(settings.subtitleOffsetMs, -60_000), 60_000)
+        settings.audioOffsetMs = min(
+            max(settings.audioOffsetMs, -60_000), 60_000)
+        settings.defaultPlaybackSpeed = settings
+            .defaultPlaybackSpeed.isFinite
+            ? min(max(settings.defaultPlaybackSpeed, 0.25), 3)
+            : 1
+        settings.screensaverMinutes = min(
+            max(settings.screensaverMinutes, 0), 240)
+        settings.dayThemeStartHour = min(
+            max(settings.dayThemeStartHour, 0), 23)
+        settings.eveningThemeStartHour = min(
+            max(settings.eveningThemeStartHour, 0), 23)
+        settings.autoMinQualityRank = min(
+            max(settings.autoMinQualityRank, 0), 4)
+        settings.autoMaxQualityRank = min(
+            max(settings.autoMaxQualityRank,
+                settings.autoMinQualityRank), 4)
+        // Home rows: dedupe ids, cap, drop rows with no target.
+        var seenRows = Set<String>()
+        settings.homeRows = Array(settings.homeRows.filter {
+            seenRows.insert($0.id).inserted
+        }.prefix(200))
+        return settings
+    }
+
     // MARK: Settings import / export
 
-    /// Export active profile settings as pretty JSON (no secrets included).
+    /// Strip credentials from a URL for export: add-on manifest
+    /// URLs carry baked config in the query (API keys, debrid
+    /// tokens), and homeRows embed those URLs verbatim — the
+    /// old export leaked them into a shareable JSON file.
+    private static func redactedURL(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var url = raw
+        if let fragment = url.firstIndex(of: "#") {
+            url = String(url[..<fragment])
+        }
+        if let query = url.firstIndex(of: "?") {
+            url = String(url[..<query])
+        }
+        // user:password@host credentials, if any.
+        if let schemeEnd = url.range(of: "://"),
+           let at = url[schemeEnd.upperBound...]
+               .firstIndex(of: "@") {
+            url = String(url[..<schemeEnd.upperBound])
+                + String(url[url.index(after: at)...])
+        }
+        return url
+    }
+
+    /// Export active profile settings as pretty JSON. No
+    /// secrets: Keychain values are never in settings, and
+    /// home-row add-on URLs are redacted (query/fragment and
+    /// embedded credentials removed) because manifest URLs
+    /// carry baked API keys. Catalog rows therefore re-resolve
+    /// against installed add-ons on import.
     func exportSettingsJSON() -> String {
+        var exported = Self.sanitizedSettings(settings)
+        exported.homeRows = exported.homeRows.map { row in
+            var row = row
+            row.addonManifestURL = Self.redactedURL(
+                row.addonManifestURL)
+            // Row ids embed the full manifest URL too.
+            if let url = row.addonManifestURL,
+               row.id.contains("?") || row.id.contains("#") {
+                let parts = row.id.split(
+                    separator: "|", omittingEmptySubsequences: false)
+                if parts.count >= 4 {
+                    row.id = ([String(parts[0]), url]
+                        + parts.dropFirst(2).map(String.init))
+                        .joined(separator: "|")
+                }
+            }
+            return row
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(settings),
-              let text = String(data: data, encoding: .utf8) else { return "{}" }
+        guard let data = try? encoder.encode(exported),
+              let text = String(data: data, encoding: .utf8)
+        else { return "{}" }
         return text
     }
 
     enum SettingsImportError: LocalizedError {
         case empty
         case notSettings
+        case tooLarge
         var errorDescription: String? {
             switch self {
             case .empty:
                 return "الملف فارغ — ما تم استيراد شيء وإعداداتك مثل ما هي."
             case .notSettings:
                 return "هذا الملف ما يحتوي إعدادات Wamda صالحة — ما تم تغيير شيء."
+            case .tooLarge:
+                return "ملف الاستيراد كبير بشكل غير معتاد — ما تم تغيير شيء."
             }
         }
     }
 
-    /// Import settings JSON. Empty/invalid/non-settings payloads
-    /// are rejected WITHOUT touching current settings (item 9):
-    /// the tolerant decoder would otherwise turn `{}` into full
-    /// defaults and wipe the user's setup. A payload without
-    /// homeRows keeps the current rows (item 18).
+    /// Import settings JSON as a PARTIAL overlay on the
+    /// current settings: only keys present in the payload
+    /// change. The old code decoded the payload standalone, so
+    /// importing a file with three keys reset every other
+    /// setting to factory defaults. Empty/invalid/non-settings
+    /// payloads are rejected WITHOUT touching current settings;
+    /// wrong-typed values are skipped key-by-key instead of
+    /// falling back to defaults; numeric values are clamped;
+    /// catalog rows for add-ons that are not installed (or
+    /// whose exported URL was redacted) are dropped and
+    /// re-synthesized for installed add-ons.
     func importSettingsJSON(_ text: String) throws {
         let trimmed = text.trimmingCharacters(
             in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != "{}", trimmed != "[]"
         else { throw SettingsImportError.empty }
-        guard let object = try? JSONSerialization.jsonObject(
+        guard trimmed.utf8.count <= 1_000_000 else {
+            throw SettingsImportError.tooLarge
+        }
+        guard var object = try? JSONSerialization.jsonObject(
                 with: Data(trimmed.utf8)) as? [String: Any],
               !object.isEmpty else {
             throw SettingsImportError.notSettings
         }
-        // Must look like Wamda settings, not any JSON object.
+        // Tolerate a wrapped export ({"settings": {...}}).
+        if let wrapped = object["settings"] as? [String: Any],
+           object.count <= 3 {
+            object = wrapped
+        }
+        // Must look like Wamda settings, not any JSON object:
+        // at least two recognised keys, or one plus homeRows.
         let knownKeys: Set<String> = [
             "language", "theme", "accentHex", "navigationStyle",
             "homeRows", "fontChoice", "textSizePercent",
-            "settingsSchemaVersion", "posterShape", "playerPreference"
+            "settingsSchemaVersion", "posterShape",
+            "playerPreference", "debridProvider",
+            "traktSyncEnabled", "subtitleSizePercent",
+            "preferredQuality", "bufferSize", "screensaverMinutes",
+            // Optionals absent from the current encoding when nil.
+            "backgroundHex"
         ]
-        guard !knownKeys.isDisjoint(with: object.keys) else {
+        let recognised = knownKeys.intersection(object.keys)
+        guard recognised.count >= 2
+                || recognised.contains("homeRows") else {
+            throw SettingsImportError.notSettings
+        }
+        // Overlay onto the CURRENT settings encoding, so absent
+        // keys keep their current values. A value whose JSON
+        // type disagrees with the current value's type is
+        // skipped (the tolerant decoder would otherwise reset
+        // that field to its factory default). Null is allowed
+        // only where the current encoding has no key or an
+        // explicit null (optionals).
+        guard let currentData = try? JSONEncoder().encode(settings),
+              var merged = (try? JSONSerialization.jsonObject(
+                with: currentData)) as? [String: Any] else {
+            throw SettingsImportError.notSettings
+        }
+        func jsonKind(_ value: Any) -> String {
+            switch value {
+            case is NSNull: return "null"
+            case is NSNumber:
+                // Bool bridges to NSNumber; distinguish via
+                // the Objective-C type encoding.
+                let number = value as! NSNumber
+                return String(cString: number.objCType) == "c"
+                    ? "bool" : "number"
+            case is String: return "string"
+            case is [Any]: return "array"
+            case is [String: Any]: return "object"
+            default: return "other"
+            }
+        }
+        var appliedKeys = 0
+        for (key, value) in object {
+            guard merged[key] != nil
+                    || knownKeys.contains(key) else { continue }
+            if let current = merged[key] {
+                let currentKind = jsonKind(current)
+                let newKind = jsonKind(value)
+                if newKind == "null" {
+                    // Clearing an optional is legitimate only
+                    // for hex colour fields; elsewhere keep
+                    // the current value.
+                    guard key == "accentHex"
+                            || key == "backgroundHex" else {
+                        continue
+                    }
+                } else if currentKind != newKind {
+                    continue
+                }
+            }
+            merged[key] = value
+            appliedKeys += 1
+        }
+        guard appliedKeys > 0,
+              let mergedData = try? JSONSerialization.data(
+                withJSONObject: merged) else {
             throw SettingsImportError.notSettings
         }
         var decoded = try JSONDecoder().decode(
-            CustomizationSettings.self, from: Data(trimmed.utf8))
-        if object["homeRows"] == nil {
-            decoded.homeRows = settings.homeRows
+            CustomizationSettings.self, from: mergedData)
+        decoded = Self.sanitizedSettings(decoded)
+        // Catalog rows: keep only rows matching an installed
+        // add-on (exact URL, or the redacted form of one);
+        // refreshCatalogRows re-adds missing installed rows.
+        let installedURLs = Set(addons.map { $0.manifestURL })
+        let redactedInstalled = Set(addons.compactMap {
+            Self.redactedURL($0.manifestURL)
+        })
+        decoded.homeRows = decoded.homeRows.filter { row in
+            guard let url = row.addonManifestURL else {
+                return true
+            }
+            return installedURLs.contains(url)
+                || redactedInstalled.contains(url)
+        }
+        // Rewrite redacted row URLs/ids back to the installed
+        // add-on's real manifest URL so the row can load.
+        decoded.homeRows = decoded.homeRows.map { row in
+            var row = row
+            guard let url = row.addonManifestURL,
+                  !installedURLs.contains(url),
+                  let match = addons.first(where: {
+                      Self.redactedURL($0.manifestURL) == url
+                  }) else { return row }
+            row.addonManifestURL = match.manifestURL
+            if let catalogType = row.catalogType,
+               let catalogID = row.catalogID {
+                row.id = "catalog|\(match.manifestURL)"
+                    + "|\(catalogType)|\(catalogID)"
+            }
+            return row
         }
         settings = decoded
+        cinemaModeActive = settings.cinemaModeEnabled
         refreshCatalogRows()
         flushPersistence(forceRotation: true)
+        publishTopShelf(force: true)
     }
 
-    /// Also write the export to Documents/wamda-settings.json so it can be
-    /// pulled off the device; import reads the same file back if present.
+    /// Export file locations, in preference order. tvOS has no
+    /// user-visible Documents and it may not even be writable
+    /// (the old Documents-only export silently failed there);
+    /// Caches + the App Group container are the writable
+    /// stores, with Documents kept as a best-effort mirror for
+    /// builds where it exists.
+    private static func settingsFileURLs() -> [URL] {
+        var urls = fileURLs("wamda-settings.json")
+        if let documents = legacyDocumentsURL(
+            "wamda-settings.json") {
+            urls.append(documents)
+        }
+        return urls
+    }
+
     @discardableResult
     func exportSettingsToFile() -> URL? {
-        guard let dir = FileManager.default.urls(
-            for: .documentDirectory, in: .userDomainMask).first else { return nil }
-        let url = dir.appendingPathComponent("wamda-settings.json")
-        do {
-            try exportSettingsJSON().write(to: url, atomically: true, encoding: .utf8)
-            return url
-        } catch {
-            return nil
+        let json = exportSettingsJSON()
+        guard json.count > 2 else { return nil }
+        var written: URL? = nil
+        for url in Self.settingsFileURLs() {
+            do {
+                try json.write(to: url, atomically: true,
+                               encoding: .utf8)
+                // Verify the bytes landed before claiming
+                // success.
+                let readBack = try String(
+                    contentsOf: url, encoding: .utf8)
+                if readBack == json, written == nil {
+                    written = url
+                }
+            } catch {
+                continue
+            }
         }
+        return written
     }
 
     func importSettingsFromFile() throws {
-        guard let dir = FileManager.default.urls(
-            for: .documentDirectory, in: .userDomainMask).first else {
+        // Newest readable copy wins (Caches/App Group first,
+        // legacy Documents last).
+        var best: (modified: Date, text: String)? = nil
+        for url in Self.settingsFileURLs() {
+            guard let attributes = try? FileManager.default
+                    .attributesOfItem(atPath: url.path),
+                  let modified = attributes[.modificationDate]
+                    as? Date,
+                  let size = (attributes[.size] as? NSNumber)?
+                    .intValue,
+                  size > 2, size <= 1_000_000,
+                  let text = try? String(
+                    contentsOf: url, encoding: .utf8)
+            else { continue }
+            if best == nil || modified > best!.modified {
+                best = (modified, text)
+            }
+        }
+        guard let best else {
             throw CocoaError(.fileNoSuchFile)
         }
-        let url = dir.appendingPathComponent("wamda-settings.json")
-        let text = try String(contentsOf: url, encoding: .utf8)
-        try importSettingsJSON(text)
+        try importSettingsJSON(best.text)
     }
 
     // MARK: Persistence
@@ -1317,22 +2104,39 @@ final class AppStore: ObservableObject {
     }
 
     /// Write profiles/addons/active profile now, to defaults
-    /// (compressed, size-budgeted) AND the file copies, with
-    /// the previous generation rotated into the backup slots.
-    /// Safe to call any time.
-    func flushPersistence(forceRotation: Bool = false) {
-        guard isPersistenceArmed else { return }
+    /// (compressed, aggregate-budgeted) AND the file copies,
+    /// with the previous generation rotated into the backup
+    /// slots. Returns false (and sets `persistenceError`) when
+    /// a payload could not be verified in ANY store — the old
+    /// code marked payloads written unconditionally, so a
+    /// failed write was never retried and the loss only showed
+    /// after the next launch. Safe to call any time.
+    @discardableResult
+    func flushPersistence(forceRotation: Bool = false) -> Bool {
+        guard isPersistenceArmed else { return false }
         persistTask?.cancel()
         persistTask = nil
-        save(profiles, key: Keys.profiles,
-             backupKey: Keys.profilesBackup,
-             fileName: Keys.profilesFile,
-             backupFileName: Keys.profilesBackupFile,
-             forceRotation: forceRotation,
-             allowOverwriteBlocked: profilesAreMeaningful)
-        // Keep the PREVIOUS active id as backup (only when it
-        // actually changes, else backup would just mirror the
-        // primary and protect nothing).
+        // Evict oversized pure caches first: they share the
+        // tvOS defaults budget with the data that matters.
+        for cacheKey in ["wamda.ratingsCache",
+                         "wamda.arabicSubtitleCache"] {
+            if let data = defaults.data(forKey: cacheKey),
+               data.count > 60_000 {
+                defaults.removeObject(forKey: cacheKey)
+            }
+        }
+        // Persist a pruned snapshot: runaway history/collections
+        // are trimmed in the stored copy even before the next
+        // in-memory prune.
+        let profilesOK = save(
+            profiles.map { Self.prunedProfile($0) },
+            key: Keys.profiles,
+            backupKey: Keys.profilesBackup,
+            fileName: Keys.profilesFile,
+            backupFileName: Keys.profilesBackupFile,
+            forceRotation: forceRotation,
+            allowOverwriteBlocked: profilesAreMeaningful,
+            defaultsBudget: 260_000)
         if let previous = defaults.string(
             forKey: Keys.activeProfileID),
            previous != activeProfileID {
@@ -1340,25 +2144,38 @@ final class AppStore: ObservableObject {
                          forKey: Keys.activeProfileIDBackup)
         }
         defaults.set(activeProfileID, forKey: Keys.activeProfileID)
-        save(addons, key: Keys.addons,
-             backupKey: Keys.addonsBackup,
-             fileName: Keys.addonsFile,
-             backupFileName: Keys.addonsBackupFile,
-             forceRotation: forceRotation,
-             allowOverwriteBlocked: !addons.isEmpty)
+        let addonsOK = save(
+            Array(addons.prefix(100)), key: Keys.addons,
+            backupKey: Keys.addonsBackup,
+            fileName: Keys.addonsFile,
+            backupFileName: Keys.addonsBackupFile,
+            forceRotation: forceRotation,
+            allowOverwriteBlocked: !addons.isEmpty,
+            defaultsBudget: 140_000)
         // The tiny refs list is written on every flush and is
         // never size-blocked: it alone can rebuild the add-ons.
+        var refsOK = true
         if let refsData = try? JSONEncoder().encode(
-            addons.map {
+            addons.prefix(100).map {
                 AddonRef(manifestURL: $0.manifestURL,
                          isEnabled: $0.isEnabled)
             }) {
             defaults.set(refsData, forKey: Keys.addonRefs)
+            refsOK = defaults.data(forKey: Keys.addonRefs)
+                == refsData
+        } else {
+            refsOK = false
         }
         defaults.set(Self.persistenceSchemaVersion,
                      forKey: Keys.schemaVersion)
         _ = defaults.synchronize()
+        let activeOK = defaults.string(
+            forKey: Keys.activeProfileID) == activeProfileID
+        let ok = profilesOK && addonsOK && refsOK && activeOK
+        persistenceError = ok ? nil
+            : "تعذر حفظ بعض البيانات على الجهاز — بنعيد المحاولة مع التغيير الجاي."
         publishTopShelf()
+        return ok
     }
 
     /// True once profiles carry anything beyond a fresh
@@ -1381,25 +2198,57 @@ final class AppStore: ObservableObject {
             || !only.continueItems.isEmpty
             || !only.collections.isEmpty
             || !only.watchedVideoIDs.isEmpty
+            || !only.personalRatings.isEmpty
+            || !only.verdicts.isEmpty
+            || !only.progress.isEmpty
+            || !only.watchHistory.isEmpty
+            || only.isKidsProfile
     }
 
-    /// Publish continue-watching to the App Group for the Top Shelf
-    /// extension (throttled; no-op if the group is unavailable).
+    private var topShelfPublishTask: Task<Void, Never>?
+
+    /// Publish continue-watching to the App Group for the Top
+    /// Shelf extension. Throttled to one publish per 10 s with
+    /// a TRAILING edge: the old leading-edge-only throttle
+    /// dropped the final state (finished last item, profile
+    /// switch) and the shelf stayed stale indefinitely.
+    /// Forced publishes (switch/delete/import/launch) are
+    /// immediate. Items are de-duplicated per title — several
+    /// episodes of one show collapse to the newest.
     func publishTopShelf(force: Bool = false) {
-        guard force
-            || Date().timeIntervalSince(lastTopShelfPublish) > 10
-        else { return }
+        let elapsed = Date().timeIntervalSince(
+            lastTopShelfPublish)
+        if !force, elapsed <= 10 {
+            guard topShelfPublishTask == nil else { return }
+            let delay = max(10 - elapsed, 0.1)
+            topShelfPublishTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(
+                    nanoseconds: UInt64(delay * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                self?.topShelfPublishTask = nil
+                self?.publishTopShelf(force: true)
+            }
+            return
+        }
+        topShelfPublishTask?.cancel()
+        topShelfPublishTask = nil
         lastTopShelfPublish = Date()
+        var seenTitles = Set<String>()
         let items = activeProfile.continueItems
             .filter { $0.progress > 0 && $0.progress < 0.95 }
             .sorted { $0.updatedAt > $1.updatedAt }
+            .filter {
+                seenTitles.insert(
+                    $0.type + "|" + $0.metaID).inserted
+            }
             .prefix(12)
             .map { item in
                 TopShelfShared.Item(
                     metaID: item.metaID, type: item.type,
                     name: item.name,
                     poster: ArtworkURL.upgraded(
-                        item.poster, quality: settings.posterQuality,
+                        item.poster,
+                        quality: settings.posterQuality,
                         kind: .backdrop),
                     progress: item.progress,
                     updatedAt: item.updatedAt)
@@ -1477,7 +2326,7 @@ final class AppStore: ObservableObject {
 
     private static func decompress(
         _ data: Data, rawCount: Int) -> Data? {
-        guard rawCount > 0, rawCount < 64_000_000 else {
+        guard rawCount > 0, rawCount < 16_000_000 else {
             return nil
         }
         var destination = Data(count: rawCount)
@@ -1501,33 +2350,79 @@ final class AppStore: ObservableObject {
 
     // MARK: Save with generation backup
 
+    /// Total bytes our keys may occupy in the tvOS defaults
+    /// domain (~512 KB recommended for the WHOLE domain). The
+    /// old per-blob 340 KB budget let profiles + backup +
+    /// addons + backup reach ~1.4 MB, so the domain was purged
+    /// and everything reset — backups are now written only
+    /// when the aggregate still fits.
+    private static let defaultsAggregateBudget = 470_000
+
+    private func defaultsBytesUsed(excluding excluded: String)
+        -> Int {
+        let keys = [Keys.profiles, Keys.profilesBackup,
+                    Keys.addons, Keys.addonsBackup,
+                    Keys.addonRefs,
+                    "wamda.ratingsCache",
+                    "wamda.arabicSubtitleCache"]
+        return keys.filter { $0 != excluded }.reduce(0) {
+            $0 + (defaults.data(forKey: $1)?.count ?? 0)
+        }
+    }
+
+    /// Save one payload; true only when at least one store
+    /// (defaults read-back or a file read-back) verified the
+    /// exact envelope bytes. Failures leave the payload
+    /// unmarked so the next flush retries, and leave a
+    /// write-blocked key blocked.
+    @discardableResult
     private func save<T: Encodable>(
         _ value: T, key: String, backupKey: String,
         fileName: String, backupFileName: String,
-        forceRotation: Bool, allowOverwriteBlocked: Bool) {
-        if blockedPersistenceKeys.contains(key) {
-            guard allowOverwriteBlocked else { return }
-            blockedPersistenceKeys.remove(key)
+        forceRotation: Bool, allowOverwriteBlocked: Bool,
+        defaultsBudget: Int) -> Bool {
+        let wasBlocked = blockedPersistenceKeys.contains(key)
+        if wasBlocked, !allowOverwriteBlocked {
+            // Stored bytes exist but decoded nowhere and the
+            // in-memory value is still a fresh default: refuse
+            // to overwrite recoverable data. Not a failure.
+            return true
         }
         guard let payload = try? JSONEncoder().encode(value),
               let envelope = Self.encodeEnvelope(payload: payload)
-        else { return }
-        // Identical payload: nothing to write (progress ticks
-        // that changed nothing, repeated flushes).
-        if lastWrittenPayloads[key] == payload { return }
+        else { return false }
+        // Identical payload already verified in a store:
+        // nothing to write.
+        if lastWrittenPayloads[key] == payload {
+            if wasBlocked {
+                blockedPersistenceKeys.remove(key)
+            }
+            return true
+        }
 
         // Rotate the previous generation into the backup slots
         // BEFORE overwriting — at most every 2 minutes during
         // progress churn, always on structural flushes. Only a
-        // decodable previous envelope is worth keeping.
+        // decodable previous envelope is worth keeping, and the
+        // defaults backup only when the aggregate budget
+        // (including the incoming primary) still fits.
         let lastRotation = lastRotationAt[key] ?? .distantPast
         if forceRotation
             || Date().timeIntervalSince(lastRotation) > 120 {
             if let previous = defaults.data(forKey: key),
                previous != envelope,
                Self.decodeEnvelope(previous) != nil {
-                if previous.count <= Self.defaultsBlobBudget {
+                let projected = defaultsBytesUsed(
+                    excluding: backupKey) + previous.count
+                    + min(envelope.count, defaultsBudget)
+                if projected <= Self.defaultsAggregateBudget {
                     defaults.set(previous, forKey: backupKey)
+                    if defaults.data(forKey: backupKey)
+                        != previous {
+                        defaults.removeObject(forKey: backupKey)
+                    }
+                } else {
+                    defaults.removeObject(forKey: backupKey)
                 }
                 lastRotationAt[key] = Date()
             }
@@ -1543,19 +2438,39 @@ final class AppStore: ObservableObject {
             }
         }
 
-        // Defaults copy only inside the tvOS budget; an
-        // oversized blob is REMOVED from defaults (a purged
-        // domain loses every key, incl. the tiny refs) and
-        // lives in the file copies.
-        if envelope.count <= Self.defaultsBlobBudget {
+        var verified = false
+        // Defaults copy only inside both the per-payload and
+        // aggregate budgets; an oversized blob is REMOVED from
+        // defaults (a purged domain loses every key, incl. the
+        // tiny refs) and lives in the file copies.
+        if envelope.count <= defaultsBudget,
+           defaultsBytesUsed(excluding: key) + envelope.count
+               <= Self.defaultsAggregateBudget {
             defaults.set(envelope, forKey: key)
+            verified = defaults.data(forKey: key) == envelope
+            if !verified {
+                defaults.removeObject(forKey: key)
+            }
         } else {
             defaults.removeObject(forKey: key)
         }
         for url in Self.fileURLs(fileName) {
-            try? envelope.write(to: url, options: [.atomic])
+            do {
+                try envelope.write(to: url, options: [.atomic])
+                if (try? Data(contentsOf: url)) == envelope {
+                    verified = true
+                }
+            } catch {
+                continue
+            }
         }
-        lastWrittenPayloads[key] = payload
+        if verified {
+            lastWrittenPayloads[key] = payload
+            if wasBlocked {
+                blockedPersistenceKeys.remove(key)
+            }
+        }
+        return verified
     }
 
     /// Writable file locations for the second copy: Caches
@@ -1588,7 +2503,11 @@ final class AppStore: ObservableObject {
                 forKey: Keys.addonRefs),
               let refs = try? JSONDecoder().decode(
                 [AddonRef].self, from: data) else { return [] }
-        return refs
+        var seen = Set<String>()
+        return Array(refs.filter {
+            !$0.manifestURL.isEmpty
+                && seen.insert($0.manifestURL).inserted
+        }.prefix(100))
     }
 
     /// Load the newest decodable copy from any store.
@@ -1636,8 +2555,14 @@ final class AppStore: ObservableObject {
         }
         if sawBytes {
             // Quarantine the newest raw bytes for recovery;
-            // never silently replaced by defaults.
-            if let newest = rawCandidates.first,
+            // never silently replaced by defaults. (The old
+            // code quarantined whichever candidate came first
+            // in store order, not the newest generation.)
+            let newest = rawCandidates.max {
+                (decodeEnvelope($0)?.savedAt ?? 0)
+                    < (decodeEnvelope($1)?.savedAt ?? 0)
+            }
+            if let newest,
                let url = fileURLs(
                 "wamda-quarantine-\(key).json").first {
                 try? newest.write(to: url, options: [.atomic])
@@ -1723,6 +2648,13 @@ final class AppStore: ObservableObject {
                         info: StreamInfo, subtitleLanguage: String?) {
         guard !isGuestMode else { return }
         updateActiveProfile { profile in
+            if profile.serverMemory[metaID] == nil,
+               profile.serverMemory.count >= 500,
+               let oldest = profile.serverMemory.min(by: {
+                   $0.value.updatedAt < $1.value.updatedAt
+               })?.key {
+                profile.serverMemory.removeValue(forKey: oldest)
+            }
             let previous = profile.serverMemory[metaID]
             profile.serverMemory[metaID] = ServerMemory(
                 signature: StreamRanker.signature(
@@ -1737,14 +2669,41 @@ final class AppStore: ObservableObject {
         }
     }
 
-    /// Best-known type for a metaID from local collections.
-    func knownType(metaID: String) -> String? {
-        if let item = myListItems.first(where: { $0.metaID == metaID }) {
-            return item.type
-        }
-        if let item = activeProfile.continueItems
+    /// Best-known type for a metaID from a profile's local
+    /// collections (ratings push needs it; a tmdb id alone
+    /// does not say movie vs series).
+    func knownType(metaID: String,
+                   profileID: String? = nil) -> String? {
+        guard let profile = profiles.first(where: {
+            $0.id == (profileID ?? activeProfileID)
+        }) else { return nil }
+        if let item = (profile.watchlist + profile.library)
             .first(where: { $0.metaID == metaID }) {
             return item.type
+        }
+        if let item = profile.continueItems
+            .first(where: { $0.metaID == metaID }) {
+            return item.type
+        }
+        for collection in profile.collections {
+            if let item = collection.items.first(
+                where: { $0.metaID == metaID }) {
+                return item.type
+            }
+        }
+        if let event = profile.watchHistory.last(
+            where: { $0.metaID == metaID }) {
+            return event.type
+        }
+        // Typed rating keys remember the type even when the
+        // title is in no collection.
+        if profile.personalRatings[
+            Self.ratingKey(metaID: metaID, type: "series")] != nil {
+            return "series"
+        }
+        if profile.personalRatings[
+            Self.ratingKey(metaID: metaID, type: "movie")] != nil {
+            return "movie"
         }
         return nil
     }
@@ -1759,6 +2718,13 @@ final class AppStore: ObservableObject {
                                 subtitle: AddonSubtitle?) {
         guard !isGuestMode else { return }
         updateActiveProfile { profile in
+            if profile.serverMemory[metaID] == nil,
+               profile.serverMemory.count >= 500,
+               let oldest = profile.serverMemory.min(by: {
+                   $0.value.updatedAt < $1.value.updatedAt
+               })?.key {
+                profile.serverMemory.removeValue(forKey: oldest)
+            }
             var memory = profile.serverMemory[metaID]
                 ?? ServerMemory(signature: "", addonName: "")
             memory.subtitleURL = subtitle?.url

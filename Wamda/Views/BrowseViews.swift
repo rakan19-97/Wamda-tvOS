@@ -838,8 +838,11 @@ struct SearchView: View {
                  "غ", "ف", "ق", "ث", "ص", "ض"],
                 ["ط", "ك", "م", "ن", "ت", "ا",
                  "ل", "ب", "ي", "س", "ش"],
+                // Hamza forms أ إ آ are real keys (they were
+                // missing, so titles spelled with hamza could
+                // not even be typed); لا is typed ل + ا.
                 ["ذ", "ظ", "ز", "و", "ة", "ى",
-                 "لا", "ر", "ؤ", "ء", "ئ"],
+                 "أ", "إ", "آ", "ر", "ؤ", "ء", "ئ"],
             ]
         }
         return [
@@ -938,6 +941,19 @@ struct SearchView: View {
             if let genreFilter, !keys.contains(genreFilter) {
                 self.genreFilter = nil
             }
+        }
+        .onChange(of: store.activeProfileID) { _, _ in
+            // Profile switch refilter: results fetched under
+            // the previous profile must not stay on screen
+            // in a kids profile.
+            results = store.kidsFiltered(results)
+            if !query.trimmingCharacters(
+                in: .whitespaces).isEmpty {
+                runSearch()
+            }
+        }
+        .onChange(of: store.activeProfile.isKidsProfile) { _, _ in
+            results = store.kidsFiltered(results)
         }
         .onChange(of: query) { _, newValue in
             // Live results per typed letter (debounced 300ms so
@@ -1391,6 +1407,30 @@ struct SearchView: View {
         .frostedGlass(cornerRadius: 32)
     }
 
+    /// Arabic search normalization: hamza/alef forms,
+    /// ة/ه, ى/ي, ؤ/و, ئ/ي, diacritics and tatweel all fold
+    /// to one spelling. Add-on search is server-side exact
+    /// text, so «احمد» never matched «أحمد» (and vice versa).
+    private static func normalizedArabic(
+        _ text: String) -> String {
+        var result = ""
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0x0622, 0x0623, 0x0625, 0x0671:
+                result.append("ا")          // آ أ إ ٱ
+            case 0x0629: result.append("ه") // ة
+            case 0x0649: result.append("ي") // ى
+            case 0x0624: result.append("و") // ؤ
+            case 0x0626: result.append("ي") // ئ
+            case 0x0640, 0x064B...0x0652, 0x0670:
+                break                        // tatweel/diacritics
+            default:
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        return result
+    }
+
     private func runSearch() {
         searchTask?.cancel()
         let term = query.trimmingCharacters(in: .whitespaces)
@@ -1413,14 +1453,24 @@ struct SearchView: View {
             var addon: InstalledAddon
             var type: String
             var catalogID: String
+            var term: String
         }
+        // Search BOTH spellings when normalization changes
+        // the query: titles stored with hamza match the
+        // typed form, titles stored plain match the folded
+        // form. Results merge/de-duplicate below.
+        let normalized = Self.normalizedArabic(term)
+        let terms = normalized == term
+            ? [term] : [term, normalized]
         var jobs: [SearchJob] = []
         for addon in store.enabledAddons {
             for catalog in addon.manifest.catalogs ?? []
             where catalog.supportsSearch {
-                jobs.append(SearchJob(
-                    addon: addon, type: catalog.type,
-                    catalogID: catalog.id))
+                for variant in terms {
+                    jobs.append(SearchJob(
+                        addon: addon, type: catalog.type,
+                        catalogID: catalog.id, term: variant))
+                }
             }
         }
 
@@ -1435,7 +1485,7 @@ struct SearchView: View {
                     (try? await client.catalog(
                         addon: job.addon, type: job.type,
                         catalogID: job.catalogID,
-                        extra: ["search": term])) ?? []
+                        extra: ["search": job.term])) ?? []
                 }
             }
             for _ in 0..<min(4, jobs.count) { enqueueNext() }

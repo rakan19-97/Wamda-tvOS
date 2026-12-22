@@ -69,6 +69,7 @@ struct SettingsView: View {
     @State private var exportStatus: String?
     @State private var isImportingAddon = false
     @State private var pinInput = ""
+    @State private var currentPinInput = ""
     @State private var omdbKeyInput = ""
     @State private var ratingTMDBInput = ""
     /// Forces rating-service status rows to re-read the Keychain
@@ -80,6 +81,9 @@ struct SettingsView: View {
     /// key-entry popup, so closing/saving returns focus to
     /// that exact row (Detail and Extras share the popup).
     @State private var ratingKeyReturnFocusID: String?
+    /// Row that opened the current popup, restored on close
+    /// (closing a popup used to drop focus entirely).
+    @State private var popupReturnFocusID: String?
     @State private var selectedSection: SettingsSection = .profiles
     @State private var didInitialSection = false
     /// Last focused row per section, so leaving a section and
@@ -141,11 +145,31 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        if store.activeProfile.isKidsProfile
-            && !store.kidsSettingsUnlocked {
-            kidsLockedView
-        } else {
-            settingsScroll
+        Group {
+            if store.activeProfile.isKidsProfile
+                && !store.kidsSettingsUnlocked {
+                kidsLockedView
+            } else {
+                settingsScroll
+            }
+        }
+        // Kids session: an unlocked Settings must not stay
+        // unlocked forever. Leaving Settings relocks, and
+        // five minutes in Settings relocks too (the PIN is
+        // asked again next entry).
+        .onDisappear {
+            if store.activeProfile.isKidsProfile {
+                store.kidsSettingsUnlocked = false
+            }
+        }
+        .task(id: store.kidsSettingsUnlocked) {
+            guard store.kidsSettingsUnlocked,
+                  store.activeProfile.isKidsProfile
+            else { return }
+            try? await Task.sleep(
+                nanoseconds: 300_000_000_000)
+            guard !Task.isCancelled else { return }
+            store.kidsSettingsUnlocked = false
         }
     }
 
@@ -166,8 +190,26 @@ struct SettingsView: View {
                 .foregroundColor(store.palette.secondaryText)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 1100)
-            Button(store.tr("فتح بالرقم السري", "Unlock with PIN")) {
-                store.requestUnlockSettings()
+            // No PIN anywhere: requestUnlockSettings used to
+            // unlock unconditionally (kids bypass — open
+            // Settings, turn kids mode off). Only a lone kids
+            // profile may enter, to set a PIN; otherwise the
+            // parent switches to their own profile first
+            // (allowed: no PIN exists to challenge with) and
+            // sets a PIN there.
+            if store.anyPINSet
+                || store.profiles.count <= 1 {
+                Button(store.tr("فتح بالرقم السري",
+                                "Unlock with PIN")) {
+                    store.requestUnlockSettings()
+                }
+            } else if let parent = store.profiles.first(
+                        where: { !$0.isKidsProfile }) {
+                Button(store.tr(
+                    "بدّل لملف \(parent.name) وعيّن رقمًا سريًا أولًا",
+                    "Switch to \(parent.name) and set a PIN first")) {
+                    store.requestSwitchProfile(to: parent.id)
+                }
             }
             .font(scaledFont(SettingsMetrics.labelSize,
                              weight: .semibold))
@@ -242,7 +284,15 @@ struct SettingsView: View {
                 // Later appearances (screensaver dismissed,
                 // auto-theme tick, returning from a sheet)
                 // deliberately do NOT reset focus: wherever
-                // the cursor was in Settings is where it stays.
+                // the cursor was in Settings is where it
+                // stays — unless focus was dropped entirely
+                // (both owners nil), in which case restore
+                // the sidebar rather than stranding arrows.
+                if didInitialSection,
+                   sideFocus == nil, contentFocus == nil,
+                   activePopup == nil {
+                    sideFocus = selectedSection
+                }
                 didInitialSection = true
             }
         }
@@ -281,6 +331,35 @@ struct SettingsView: View {
         // Remember the focused row of the current section for
         // restoration. IDs are section-prefixed, so a stale ID
         // from another section can never be recorded here.
+        .onChange(of: sideFocus) { _, focused in
+            // Single focus owner (Settings crash root cause):
+            // sideFocus and contentFocus were BOTH non-nil
+            // after entering a section — the same two-owner
+            // fight that exited the app on entry elsewhere.
+            // Whichever pane claims focus, the other resigns.
+            guard focused != nil, contentFocus != nil
+            else { return }
+            DispatchQueue.main.async {
+                if sideFocus != nil { contentFocus = nil }
+            }
+        }
+        .onChange(of: activePopup) { _, popup in
+            // Popup closed: restore focus to the row that
+            // opened it (rating-key entry restores itself).
+            guard popup == nil,
+                  let target = popupReturnFocusID
+            else { return }
+            popupReturnFocusID = nil
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.35) {
+                guard activePopup == nil,
+                      target.hasPrefix(
+                        selectedSection.rawValue + ".")
+                else { return }
+                sideFocus = nil
+                contentFocus = target
+            }
+        }
         .onChange(of: contentFocus) { _, focused in
             guard let focused,
                   focused.hasPrefix(selectedSection.rawValue + ".")
@@ -445,6 +524,7 @@ struct SettingsView: View {
         // user already moved to another section meanwhile.
         DispatchQueue.main.async {
             guard selectedSection == section else { return }
+            sideFocus = nil
             contentFocus = target
         }
     }
@@ -622,7 +702,8 @@ struct SettingsView: View {
         let focusID = "\(selectedSection.rawValue).popup.\(popup.rawValue)"
         return row(arabic, english, description: description,
                    focusID: focusID) {
-            popupRowButton(value: value, popup: popup)
+            popupRowButton(value: value, popup: popup,
+                           returnFocusID: focusID)
                 .disabled(isDisabled)
                 .opacity(isDisabled ? 0.45 : 1)
         }
@@ -633,14 +714,23 @@ struct SettingsView: View {
     /// neutral frosted-glass ring (item 8), no chevron (13).
     @MainActor
     private func popupRowButton(value: String,
-                                popup: SettingsPopup) -> some View {
+                                popup: SettingsPopup,
+                                returnFocusID: String? = nil)
+        -> some View {
         Button {
             // Deferred: presenting the sheet synchronously in
             // the press that still owns focus (sheet + focus
             // scope + prefersDefaultFocus all claiming in one
             // update) is the Appearance/Language crash pattern
             // (item 14). One runloop later it is a plain update.
-            DispatchQueue.main.async { activePopup = popup }
+            // The opening row is remembered and both focus
+            // owners resign before the sheet claims focus.
+            DispatchQueue.main.async {
+                popupReturnFocusID = returnFocusID
+                contentFocus = nil
+                sideFocus = nil
+                activePopup = popup
+            }
         } label: {
             HStack(spacing: 14) {
                 Text(value)
@@ -966,8 +1056,8 @@ struct SettingsView: View {
             popupRow("شاشة التوقف", "Screensaver",
                      value: screensaverLabel(
                         store.settings.screensaverMinutes),
-                     description: ("بعد الخمول تعرض بوسترات قائمتك ببطء مع الساعة؛ أي ضغطة بالريموت تطلع منها، وما تظهر أثناء التشغيل أبدًا. الخروج منها يرجعك لنفس مكانك في الإعدادات.",
-                                   "After idle time it slowly crossfades your list posters with a clock; any remote press exits, it never appears during playback, and exiting returns you to the same place in Settings."),
+                     description: ("بعد الخمول تعرض بوسترات قائمتك ببطء مع الساعة؛ أي ضغطة بالريموت تطلع منها، وما تظهر أثناء التشغيل أو داخل الإعدادات والبحث أبدًا.",
+                                   "After idle time it slowly crossfades your list posters with a clock; any remote press exits, it never appears during playback, in Settings, or in Search."),
                      popup: .screensaver)
             }
         }
@@ -1109,20 +1199,29 @@ struct SettingsView: View {
                         .disabled(index == store.settings.homeRows.count - 1)
                         .focused($contentFocus,
                                  equals: "home.homeRow.\(rowConfig.id).down")
+                    // By row ID, never the captured index:
+                    // after a reorder the index pointed at a
+                    // different row, so hiding Continue/custom
+                    // rows hid (or unhid) the wrong one.
                     Toggle(store.tr("إخفاء", "Hide"), isOn: Binding(
                         get: {
                             Self.onMain {
-                                store.settings.homeRows.indices.contains(index)
-                                    ? store.settings.homeRows[index].isHidden
-                                    : false
+                                store.settings.homeRows.first(
+                                    where: { $0.id == rowConfig.id })?
+                                    .isHidden ?? false
                             }
                         },
                         set: { newValue in
                             Self.onMainWrite {
-                                guard store.settings.homeRows.indices
-                                    .contains(index) else { return }
-                                store.settings.homeRows[index].isHidden
-                                    = newValue
+                                guard let liveIndex = store.settings
+                                    .homeRows.firstIndex(
+                                        where: {
+                                            $0.id == rowConfig.id
+                                        })
+                                else { return }
+                                store.settings.homeRows[liveIndex]
+                                    .isHidden = newValue
+                                store.flushPersistence()
                             }
                         }
                     ))
@@ -1147,6 +1246,49 @@ struct SettingsView: View {
         guard store.settings.homeRows.indices.contains(index),
               store.settings.homeRows.indices.contains(target) else { return }
         store.settings.homeRows.swapAt(index, target)
+    }
+
+    /// Gate PIN change/removal on the current PIN, sharing
+    /// the persisted attempt lockout with RootView's PIN pad
+    /// (same UserDefaults keys): 5 failures lock for 60 s.
+    @MainActor
+    private func verifyCurrentPINIfSet() -> Bool {
+        guard ProfileSecurity.hasPIN(
+            profileID: store.activeProfileID) else {
+            return true
+        }
+        let defaults = UserDefaults.standard
+        let lockUntil = defaults.double(
+            forKey: "wamda.pinLockUntil")
+        if lockUntil > Date().timeIntervalSince1970 {
+            statusMessage = store.tr(
+                "محاولات كثيرة خاطئة — انتظر دقيقة وجرّب ثانية",
+                "Too many wrong attempts — wait a minute")
+            return false
+        }
+        if ProfileSecurity.verify(
+            pin: currentPinInput,
+            profileID: store.activeProfileID) {
+            defaults.removeObject(
+                forKey: "wamda.pinFailedAttempts")
+            defaults.removeObject(forKey: "wamda.pinLockUntil")
+            return true
+        }
+        let attempts = defaults.integer(
+            forKey: "wamda.pinFailedAttempts") + 1
+        if attempts >= 5 {
+            defaults.set(Date().addingTimeInterval(60)
+                            .timeIntervalSince1970,
+                         forKey: "wamda.pinLockUntil")
+            defaults.set(0, forKey: "wamda.pinFailedAttempts")
+        } else {
+            defaults.set(attempts,
+                         forKey: "wamda.pinFailedAttempts")
+        }
+        statusMessage = store.tr(
+            "الرقم السري الحالي غير صحيح",
+            "Current PIN is incorrect")
+        return false
     }
 
     // MARK: Detail & subtitles
@@ -2168,14 +2310,28 @@ struct SettingsView: View {
                     })).labelsHidden()
             }
             Text(store.tr(
-                "قائمتي موحّدة: ما تضيفه هنا أو من البوستر بالضغط المطول يتزامن تلقائيًا مع قائمة Trakt ويظهر في Infuse. التنبيهات محلية وتُطلب إذنها فقط عند التفعيل؛ قسم «تقويم» يعرض حلقات ١٤ يومًا القادمة.",
-                "My List is unified: additions here or by long-pressing a poster sync automatically with your Trakt watchlist and appear in Infuse. Notifications are local and permission is requested only when enabled; the Calendar section lists the next 14 days."))
+                "قائمتي موحّدة: ما تضيفه هنا أو من البوستر بالضغط المطول يتزامن تلقائيًا مع قائمة Trakt ويظهر في Infuse. التنبيهات محلية وتُطلب إذنها فقط عند التفعيل؛ قسم «تقويم» يعرض حلقات ٣٠ يومًا القادمة.",
+                "My List is unified: additions here or by long-pressing a poster sync automatically with your Trakt watchlist and appear in Infuse. Notifications are local and permission is requested only when enabled; the Calendar section lists the next 30 days."))
                 .foregroundColor(store.palette.secondaryText)
 
             subheader("الرقم السري ووضع الأطفال",
                          "PIN & Kids Mode")
             }
             Group {
+            // Changing/removing an existing PIN requires the
+            // current one (anyone in an unlocked Settings
+            // could silently replace/remove it before), with
+            // the same persisted attempt lockout as PIN entry.
+            if ProfileSecurity.hasPIN(
+                profileID: store.activeProfileID) {
+                SecureField(store.tr("الرقم السري الحالي",
+                                     "Current PIN"),
+                            text: $currentPinInput)
+                    .frame(maxWidth: .infinity)
+                    .focused($contentFocus,
+                             equals: "extras.currentPinField")
+                    .id("extras.currentPinField")
+            }
             HStack(spacing: 24) {
                 SecureField(store.tr("رقم سري من ٤ أرقام للملف الحالي",
                                      "4-digit PIN for current profile"),
@@ -2185,10 +2341,12 @@ struct SettingsView: View {
                     .id("extras.pinField")
                 Button(store.tr("OK — تأكيد الرقم السري",
                                 "OK — Confirm PIN")) {
+                    guard verifyCurrentPINIfSet() else { return }
                     if ProfileSecurity.setPIN(
                         pinInput,
                         profileID: store.activeProfileID) {
                         pinInput = ""
+                        currentPinInput = ""
                         statusMessage = store.tr(
                             "تم تعيين الرقم السري",
                             "PIN set")
@@ -2203,8 +2361,11 @@ struct SettingsView: View {
                     Button(store.tr("إزالة الرقم السري",
                                     "Remove PIN"),
                            role: .destructive) {
+                        guard verifyCurrentPINIfSet()
+                        else { return }
                         ProfileSecurity.removePIN(
                             profileID: store.activeProfileID)
+                        currentPinInput = ""
                         contentFocus = "extras.pinField"
                         statusMessage = store.tr(
                             "تمت إزالة الرقم السري",
@@ -3121,12 +3282,16 @@ extension SettingsView {
         previewSettings.theme = theme
         previewSettings.autoThemeEnabled = false
         previewSettings.backgroundHex = nil
+        // OLED extra-black forced every preview to black,
+        // so all themes looked identical in the popup.
+        previewSettings.oledExtraBlack = false
         let palette = ThemePalette(settings: previewSettings)
         return Button {
             activePopup = nil
             DispatchQueue.main.async {
                 store.settings.theme = theme
                 store.settings.autoThemeEnabled = false
+                store.flushPersistence()
             }
         } label: {
             VStack(alignment: .leading, spacing: 12) {
@@ -3191,6 +3356,78 @@ extension SettingsView {
         .buttonStyle(SettingsGlassFocusButtonStyle(
             cornerRadius: SettingsMetrics.cardRadius, scale: 1.02))
         .prefersDefaultFocus(isSelected, in: popupFocusScope)
+    }
+
+    /// OLED intensity choice with a live preview strip:
+    /// current theme gradient darkened by that intensity,
+    /// so 50/75/100% are visibly different before choosing.
+    func oledPreviewCard(_ level: Double) -> some View {
+        let selected = (level < 0.6
+                        && store.settings.oledBlackIntensity < 0.6)
+            || (level >= 0.6 && level < 0.9
+                && store.settings.oledBlackIntensity >= 0.6
+                && store.settings.oledBlackIntensity < 0.9)
+            || (level >= 0.9
+                && store.settings.oledBlackIntensity >= 0.9)
+        var previewSettings = store.settings
+        previewSettings.oledExtraBlack = true
+        previewSettings.oledBlackIntensity = level
+        let palette = ThemePalette(settings: previewSettings)
+        return Button {
+            activePopup = nil
+            DispatchQueue.main.async {
+                store.settings.oledBlackIntensity = level
+                store.flushPersistence()
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 12) {
+                ZStack(alignment: .bottomLeading) {
+                    LinearGradient(
+                        colors: palette.backgroundGradient,
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing)
+                    RoundedRectangle(cornerRadius: 12,
+                                     style: .continuous)
+                        .fill(palette.surface)
+                        .frame(width: 56, height: 82)
+                        .padding(16)
+                }
+                .frame(height: 124)
+                .clipShape(RoundedRectangle(
+                    cornerRadius: SettingsMetrics.chipRadius,
+                    style: .continuous))
+                HStack(spacing: 14) {
+                    Text(level < 0.6
+                         ? store.tr("خفيفة ٥٠٪", "Light 50%")
+                         : level < 0.9
+                            ? store.tr("قوية ٧٥٪", "Strong 75%")
+                            : store.tr("أسود تام ١٠٠٪",
+                                       "True black 100%"))
+                        .font(scaledFont(
+                            SettingsMetrics.labelSize,
+                            weight: .bold))
+                        .foregroundColor(
+                            store.palette.primaryText)
+                    if selected {
+                        Image(systemName:
+                                "checkmark.circle.fill")
+                            .foregroundColor(Color.white)
+                    }
+                }
+            }
+            .padding(22)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frostedGlass(
+                cornerRadius: SettingsMetrics.cardRadius,
+                opacity: 0.55,
+                strokeColor: selected
+                    ? Color.white.opacity(0.85) : nil,
+                strokeWidth: selected ? 4 : 1.5)
+        }
+        .buttonStyle(SettingsGlassFocusButtonStyle(
+            cornerRadius: SettingsMetrics.cardRadius,
+            scale: 1.02))
+        .prefersDefaultFocus(selected, in: popupFocusScope)
     }
 
     // MARK: Popup content
@@ -3433,24 +3670,17 @@ extension SettingsView {
             })
         case .oledIntensity:
             return AnyView(Group {
-                choicePopup("كثافة الأسود", "Black Intensity", [
-                    SettingsChoice(
-                        title: store.tr("خفيفة ٥٠٪", "Light 50%"),
-                        selected: store.settings.oledBlackIntensity < 0.6) {
-                        store.settings.oledBlackIntensity = 0.5
-                    },
-                    SettingsChoice(
-                        title: store.tr("قوية ٧٥٪", "Strong 75%"),
-                        selected: store.settings.oledBlackIntensity >= 0.6
-                            && store.settings.oledBlackIntensity < 0.9) {
-                        store.settings.oledBlackIntensity = 0.75
-                    },
-                    SettingsChoice(
-                        title: store.tr("أسود تام ١٠٠٪", "True black 100%"),
-                        selected: store.settings.oledBlackIntensity >= 0.9) {
-                        store.settings.oledBlackIntensity = 1.0
-                    }
-                ])
+                popupTitle("كثافة الأسود — معاينة",
+                           "Black Intensity — Preview")
+                Text(store.tr(
+                    "المعاينة تحت كل اختيار: خلفية الثيم الحالي مع درجة الأسود فوقها.",
+                    "Each choice previews your current theme background with that black level over it."))
+                    .font(scaledFont(SettingsMetrics.bodySize))
+                    .foregroundColor(store.palette.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                ForEach([0.5, 0.75, 1.0], id: \.self) { level in
+                    oledPreviewCard(level)
+                }
             })
         case .uiFont:
             return AnyView(Group {
@@ -3921,7 +4151,14 @@ extension SettingsView {
         -> some View {
         Button {
             activePopup = nil
-            DispatchQueue.main.async { action() }
+            DispatchQueue.main.async {
+                action()
+                // Save now, not after the 400 ms coalesce:
+                // stream sort / playback speed (and every
+                // popup choice) were lost if the app was
+                // killed or updated right after choosing.
+                store.flushPersistence()
+            }
         } label: {
             HStack(alignment: .top, spacing: 16) {
                 Image(systemName: selected
@@ -3972,7 +4209,10 @@ extension SettingsView {
         -> some View {
         Button {
             activePopup = nil
-            DispatchQueue.main.async { action() }
+            DispatchQueue.main.async {
+                action()
+                store.flushPersistence()
+            }
         } label: {
             HStack(spacing: 18) {
                 Circle()

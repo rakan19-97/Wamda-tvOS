@@ -9,6 +9,10 @@ struct CalendarView: View {
     @State private var loadedOnce = false
     /// Day groups computed once per load, not on every body pass.
     @State private var groupedDays: [DayGroup] = []
+    /// إحصائيات has no top-bar item (exact 7-item bar), so
+    /// it lives behind this toggle in the Calendar section
+    /// instead of being unreachable.
+    @State private var showStats = false
 
     private struct DayGroup: Identifiable {
         var day: String
@@ -18,6 +22,62 @@ struct CalendarView: View {
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 16) {
+                modeChip(store.tr("تقويم", "Calendar"),
+                         selected: !showStats) {
+                    showStats = false
+                }
+                modeChip(store.tr("إحصائيات", "Statistics"),
+                         selected: showStats) {
+                    showStats = true
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 90)
+            .padding(.top, 36)
+            if showStats {
+                StatsView()
+            } else {
+                calendarScroll
+            }
+        }
+        .task(id: "\(store.activeProfileID)|"
+              + "\(store.settings.language.rawValue)") {
+            await load()
+        }
+    }
+
+    @MainActor
+    private func modeChip(_ title: String, selected: Bool,
+                          action: @escaping () -> Void)
+        -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 28,
+                              weight: selected
+                                  ? .bold : .semibold))
+                .foregroundColor(selected
+                                 ? Color.black : Color.white)
+                .padding(.horizontal, 34)
+                .padding(.vertical, 14)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(selected
+                              ? Color.white
+                              : Color.white.opacity(0.12)))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(Color.white.opacity(
+                                    selected ? 0.9 : 0.3),
+                                lineWidth: 1.5))
+        }
+        .buttonStyle(WamdaScaleFocusButtonStyle(
+            scale: 1.05, cornerRadius: 999,
+            glassBorder: false))
+    }
+
+    private var calendarScroll: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 32) {
                 Text(store.tr("تقويم الحلقات القادمة",
@@ -27,8 +87,8 @@ struct CalendarView: View {
                     .foregroundColor(store.palette.primaryText)
                     .lineLimit(2)
                 Text(store.tr(
-                    "حلقات أعمالك اللي تتابعها خلال ١٤ يومًا، من تقويم Trakt وتواريخ إصدار الحلقات في إضافاتك.",
-                    "Episodes of shows you follow in the next 14 days, from your Trakt calendar and episode release dates in your add-ons."))
+                    "حلقات أعمالك اللي تتابعها خلال ٣٠ يومًا، من تقويم Trakt وتواريخ إصدار الحلقات في إضافاتك.",
+                    "Episodes of shows you follow in the next 30 days, from your Trakt calendar and episode release dates in your add-ons."))
                     .font(.system(size: 27))
                     .foregroundColor(store.palette.secondaryText)
 
@@ -78,7 +138,6 @@ struct CalendarView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .focusSection()
-        .task { await load() }
     }
 
     @MainActor
@@ -89,8 +148,8 @@ struct CalendarView: View {
                 "Add shows to My List and their episode dates will appear here from your add-ons, or link Trakt in Sync for your full calendar.")
         }
         return store.tr(
-            "Trakt مربوط، بس ما في حلقات أو أفلام مجدولة لأعمالك خلال ١٤ يومًا. تابع مسلسلات أكثر في Trakt أو أضفها لقائمتك وبتظهر هنا.",
-            "Trakt is linked, but nothing you follow is scheduled in the next 14 days. Follow more shows on Trakt or add them to My List.")
+            "Trakt مربوط، بس ما في حلقات أو أفلام مجدولة لأعمالك خلال ٣٠ يومًا. تابع مسلسلات أكثر في Trakt أو أضفها لقائمتك وبتظهر هنا.",
+            "Trakt is linked, but nothing you follow is scheduled in the next 30 days. Follow more shows on Trakt or add them to My List.")
     }
 
     @MainActor
@@ -176,12 +235,48 @@ struct CalendarView: View {
             from: date, dateStyle: .none, timeStyle: .short)
     }
 
+    /// Kids profile: Trakt's calendar is account-wide, so
+    /// only shows in THIS profile's list/continue may show
+    /// (adult followed shows were a kids bypass). Season 0
+    /// entries are specials — label them as such instead of
+    /// a bare "S0 E1".
+    @MainActor
+    private func visibleEntries(
+        _ entries: [CalendarEntry]) -> [CalendarEntry] {
+        var visible = entries
+        if store.activeProfile.isKidsProfile {
+            let followed = Set(
+                store.activeProfile.library.map(\.metaID)
+                + store.activeProfile.watchlist.map(\.metaID)
+                + store.activeProfile.continueItems
+                    .map(\.metaID))
+            visible = visible.filter {
+                followed.contains($0.metaID)
+            }
+        }
+        return visible.map { entry in
+            var entry = entry
+            if entry.episodeLabel.hasPrefix("S0 ") {
+                let rest = entry.episodeLabel
+                    .components(separatedBy: " — ")
+                    .dropFirst().joined(separator: " — ")
+                let special = store.tr("حلقة خاصة", "Special")
+                entry.episodeLabel = rest.isEmpty
+                    ? special : "\(special) — \(rest)"
+            }
+            return entry
+        }
+    }
+
     @MainActor
     private func load() async {
         guard !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
-        result = await CalendarService.load(store: store)
+        // 30-day window (was 14).
+        result = await CalendarService.load(
+            store: store, days: 30)
+        result.entries = visibleEntries(result.entries)
         groupedDays = group(result.entries)
         loadedOnce = true
         await CalendarService.scheduleNotifications(
@@ -369,7 +464,9 @@ struct StatsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .focusSection()
-        .task { @MainActor in
+        .task(id: store.activeProfileID) { @MainActor in
+            traktStats = nil
+            traktStatsLoaded = false
             traktStats = await store.trakt.fetchStats()
             traktStatsLoaded = true
         }
