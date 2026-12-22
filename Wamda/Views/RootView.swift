@@ -405,7 +405,11 @@ struct RootView: View {
             // Banner move-up lands on the current section's
             // chrome item (الرئيسية on Home, in every style).
             lastInteraction = Date()
-            chromeFocus = section.rawValue
+            // Next runloop, after Home resigns its focus,
+            // so the two FocusStates never fight.
+            DispatchQueue.main.async {
+                chromeFocus = section.rawValue
+            }
         }
         .environment(\.layoutDirection, store.settings.language.layoutDirection)
         .preferredColorScheme(.dark)
@@ -749,6 +753,11 @@ struct RootView: View {
 
     private func pillButtonBase(_ item: AppSection) -> some View {
         Button {
+            // Settings claims its own sidebar focus on
+            // appear; a still-set chromeFocus fought that
+            // claim (two non-nil FocusStates, focus snaps
+            // back). Resign chrome focus first.
+            if item == .settings { chromeFocus = nil }
             section = item
         } label: {
             NavPillLabel(
@@ -760,18 +769,11 @@ struct RootView: View {
         }
         .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
         .focused($chromeFocus, equals: item.rawValue)
-        // On Home the pill<->content link is explicit, not
-        // geometry: down hands focus to Home (banner, else
-        // welcome/first poster), left/right walk the pill.
-        // Other sections keep native focus-section geometry
-        // into their content (handler detached).
-        .onMoveCommand(perform: section == .home
-            ? { direction in
-                handlePillMove(direction, from: item.rawValue)
-              }
-            : nil)
-        // Focused item scales above its neighbours (the label
-        // owns the scale); keep it on top while it overlaps.
+        // Native focus only: left/right walk the pill,
+        // down enters Home content by geometry. The old
+        // onMoveCommand + chromeFocus assignment fought
+        // Home's FocusState and the indicator never moved
+        // (Rakan's video, 2026-12-22).
         .zIndex(chromeFocus == item.rawValue ? 1 : 0)
         .background {
             if item == .myList {
@@ -786,6 +788,7 @@ struct RootView: View {
     private var addonsPillButton: some View {
         Button {
             store.requestedSettingsSection = "addons"
+            chromeFocus = nil
             section = .settings
         } label: {
             NavPillLabel(
@@ -797,11 +800,6 @@ struct RootView: View {
         }
         .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
         .focused($chromeFocus, equals: "addons")
-        .onMoveCommand(perform: section == .home
-            ? { direction in
-                handlePillMove(direction, from: "addons")
-              }
-            : nil)
         .zIndex(chromeFocus == "addons" ? 1 : 0)
     }
 
@@ -811,40 +809,6 @@ struct RootView: View {
     /// percent. Labels are fixed-size (never truncated).
     private var pillFontSize: CGFloat {
         27 * min(max(store.settings.textScale, 0.9), 1.05)
-    }
-
-    /// Explicit remote moves inside the top pill while Home
-    /// is the current section. Down leaves the chrome for
-    /// Home content via the same claim the splash uses
-    /// (banner, else welcome card / first poster / retry —
-    /// whichever exists, including once it loads).
-    /// Left/right move to the neighbouring pill item in
-    /// visual order (mirrored in RTL, where الرئيسية sits at
-    /// the pill's physical right); ends clamp, no wrap.
-    /// Up has nowhere to go and is swallowed.
-    private func handlePillMove(
-        _ direction: MoveCommandDirection, from id: String) {
-        let order = AppSection.allCases.map(\.rawValue)
-            + ["addons"]
-        guard let index = order.firstIndex(of: id) else {
-            return
-        }
-        let isRTL = store.settings.language.layoutDirection
-            == .rightToLeft
-        switch direction {
-        case .down:
-            NotificationCenter.default.post(
-                name: .wamdaFocusHomeBanner, object: nil)
-        case .left, .right:
-            // In RTL the next item is physically leftwards.
-            let forward = (direction == .left) == isRTL
-            let next = index + (forward ? 1 : -1)
-            if order.indices.contains(next) {
-                chromeFocus = order[next]
-            }
-        default:
-            break
-        }
     }
 
     private var minimalBar: some View {
@@ -896,6 +860,7 @@ struct RootView: View {
     private func addonsButton(showTitle: Bool) -> some View {
         Button {
             store.requestedSettingsSection = "addons"
+            chromeFocus = nil
             section = .settings
         } label: {
             NavButtonLabel(
@@ -915,6 +880,7 @@ struct RootView: View {
     private func navButton(_ item: AppSection, showTitle: Bool,
                            compact: Bool = false) -> some View {
         Button {
+            if item == .settings { chromeFocus = nil }
             section = item
         } label: {
             NavButtonLabel(
