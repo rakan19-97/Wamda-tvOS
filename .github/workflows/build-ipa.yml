@@ -1,6 +1,6 @@
 name: Build unsigned IPA
-    permissions:
-      contents: write
+permissions:
+  contents: write
 
 on:
   workflow_dispatch:
@@ -111,7 +111,7 @@ jobs:
           name: Wamda-unsigned
           path: Wamda-unsigned.ipa
           if-no-files-found: error
-                - name: Publish backup release (direct IPA link)
+      - name: Publish backup release (direct IPA link)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
