@@ -59,6 +59,17 @@ struct AddonManifest: Codable, Hashable {
     var description: String?
     var logo: String?
     var types: [String]?
+    /// Top-level `idPrefixes`: the default ID prefixes for every
+    /// resource that does not declare its own (Stremio manifest
+    /// spec). Many add-ons declare prefixes ONLY here and list
+    /// resources as plain strings ("stream"), so ignoring this
+    /// field queried add-ons for IDs they never claimed — and,
+    /// conversely, there was no way to honour their restriction.
+    /// The decoder folds these defaults into each resource (see
+    /// the tolerant `AddonManifest` decoding below), so every
+    /// existing `resource.matches(type:id:)` call site respects
+    /// them without change.
+    var idPrefixes: [String]? = nil
     var catalogs: [AddonCatalog]?
     var resources: [AddonResource]?
     /// Declared configuration fields (Stremio manifest `config`).
@@ -263,6 +274,59 @@ struct MetaVideo: Codable, Identifiable, Hashable {
 
     var displayTitle: String { title ?? name ?? id }
     var episodeNumber: Int? { episode ?? number }
+
+    /// The ID stream/subtitle add-ons should be queried with
+    /// for this episode. Stream add-ons overwhelmingly key
+    /// episodes by IMDb form `tt…:season:episode`; metadata
+    /// add-ons (AIOMetadata/TMDB) often key videos by
+    /// `tmdb:…:S:E` or similar, which stream add-ons declaring
+    /// `idPrefixes: ["tt"]` then never match — the episode
+    /// showed no streams even though the same add-ons answer
+    /// in Stremio. So: keep an already-IMDb episode ID, else
+    /// derive `tt…:S:E` from the title's IMDb ID plus this
+    /// video's season/episode (fields first, then a trailing
+    /// `:S:E` in the video ID itself), else keep the video ID
+    /// unchanged (add-ons declaring that prefix still match).
+    /// Local identity (watched/progress) keeps using `id`;
+    /// only add-on requests use this.
+    func streamRequestID(imdbID: String?) -> String {
+        if Self.isIMDbEpisodeID(id) { return id }
+        guard let imdbID, imdbID.hasPrefix("tt") else { return id }
+        let seasonEpisode: (Int, Int)?
+        if let season, let episodeNumber {
+            seasonEpisode = (season, episodeNumber)
+        } else {
+            seasonEpisode = Self.trailingSeasonEpisode(in: id)
+        }
+        guard let (season, episode) = seasonEpisode,
+              season >= 0, episode >= 0 else { return id }
+        return "\(imdbID):\(season):\(episode)"
+    }
+
+    /// `tt1234567:1:2` shape (digits only after the tt prefix).
+    static func isIMDbEpisodeID(_ value: String) -> Bool {
+        let parts = value.split(separator: ":",
+                                omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0].hasPrefix("tt"),
+              parts[0].count > 2,
+              parts[0].dropFirst(2).allSatisfy(\.isNumber)
+        else { return false }
+        return Int(parts[1]) != nil && Int(parts[2]) != nil
+    }
+
+    /// Trailing `:season:episode` of e.g. `tmdb:1399:2:3`.
+    /// A single trailing number (`kitsu:123:5`, absolute
+    /// numbering) is deliberately not treated as S:E.
+    private static func trailingSeasonEpisode(
+        in value: String) -> (Int, Int)? {
+        let parts = value.split(separator: ":",
+                                omittingEmptySubsequences: false)
+        guard parts.count >= 3,
+              let season = Int(parts[parts.count - 2]),
+              let episode = Int(parts[parts.count - 1])
+        else { return nil }
+        return (season, episode)
+    }
 }
 
 struct MetaDetail: Codable, Hashable {
@@ -350,9 +414,42 @@ struct AddonStream: Codable, Identifiable, Hashable {
         }
     }
 
-    /// Stable identity for lists; streams have no guaranteed ID in the protocol.
+    /// Stable identity for lists; streams have no guaranteed ID
+    /// in the protocol. Includes `description` and `fileIdx`:
+    /// add-ons routinely return several entries that share
+    /// name/title/url (or infoHash) and differ only in the
+    /// description (size/codec/cached state) or in which file of
+    /// a torrent pack they point at — without those fields
+    /// SwiftUI saw duplicate IDs and rows collided/vanished.
     var id: String {
-        [name, title, url, infoHash].compactMap { $0 }.joined(separator: "|")
+        [name, title, description, url, infoHash, ytId,
+         fileIdx.map(String.init)]
+            .compactMap { $0 }.joined(separator: "|")
+    }
+
+    /// Duplicate-detection key (combined with the add-on's
+    /// identity by the caller): the playable target itself.
+    /// A direct URL identifies the stream (proxy headers ride
+    /// along — the same URL with different required headers is
+    /// NOT the same playable stream); otherwise the torrent
+    /// infoHash + fileIdx pair does. Entries with neither fall
+    /// back to their full identity so distinct unplayable rows
+    /// are never merged.
+    var dedupKey: String {
+        if let url, !url.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty {
+            let headers = requestHeaders
+                .sorted { $0.key < $1.key }
+                .map { "\($0.key)=\($0.value)" }
+                .joined(separator: "&")
+            return "url:" + url + "|" + headers
+        }
+        if let infoHash, !infoHash.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty {
+            return "hash:" + infoHash.lowercased()
+                + "|file:" + (fileIdx.map(String.init) ?? "-")
+        }
+        return "id:" + id
     }
 
     var displayName: String {
@@ -750,7 +847,7 @@ extension AddonCatalog.Extra {
 
 extension AddonManifest {
     private enum CodingKeys: String, CodingKey {
-        case id, version, name, description, logo, types
+        case id, version, name, description, logo, types, idPrefixes
         case catalogs, resources, config
     }
     init(from decoder: Decoder) throws {
@@ -762,12 +859,29 @@ extension AddonManifest {
                                          forKey: .description)
         logo = c.tolerantOptional(String.self, forKey: .logo)
         types = c.tolerantOptional([String].self, forKey: .types)
+        idPrefixes = c.tolerantOptional([String].self,
+                                        forKey: .idPrefixes)
         catalogs = c.contains(.catalogs)
             ? c.tolerantLossy([AddonCatalog].self, forKey: .catalogs)
             : nil
-        resources = c.contains(.resources)
+        let decodedResources = c.contains(.resources)
             ? c.tolerantLossy([AddonResource].self, forKey: .resources)
             : nil
+        // Manifest-level `types`/`idPrefixes` are the defaults
+        // for resources that don't declare their own (plain
+        // string resources never do). Fold them in here so
+        // `resource.matches(type:id:)` — the check every call
+        // site already makes — honours the top level too. A
+        // resource's own declaration (even an empty array,
+        // which `matches` treats as unrestricted) always wins.
+        resources = decodedResources?.map { resource in
+            var resource = resource
+            if resource.types == nil { resource.types = types }
+            if resource.idPrefixes == nil {
+                resource.idPrefixes = idPrefixes
+            }
+            return resource
+        }
         config = c.contains(.config)
             ? c.tolerantLossy([ConfigEntry].self, forKey: .config)
             : nil
@@ -780,6 +894,7 @@ extension AddonManifest {
         try c.encodeIfPresent(description, forKey: .description)
         try c.encodeIfPresent(logo, forKey: .logo)
         try c.encodeIfPresent(types, forKey: .types)
+        try c.encodeIfPresent(idPrefixes, forKey: .idPrefixes)
         try c.encodeIfPresent(catalogs, forKey: .catalogs)
         try c.encodeIfPresent(resources, forKey: .resources)
         try c.encodeIfPresent(config, forKey: .config)

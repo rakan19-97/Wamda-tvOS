@@ -22,7 +22,9 @@ struct DetailView: View {
     @State private var debridStatus: String?
     @State private var debridResolving = false
     @State private var pendingUncachedHash: String?
-    @State private var sortOrder: StreamSortOrder = .smart
+    // Default = the add-ons' own order; onAppear replaces this
+    // with the saved setting (itself migrated to addonOrder).
+    @State private var sortOrder: StreamSortOrder = .addonOrder
     @State private var sortOrderLoaded = false
     @State private var qualityFilter: Int? = nil   // qualityRank
     @State private var hdrFilter: HDRKind? = nil
@@ -258,13 +260,39 @@ struct DetailView: View {
     private var videos: [MetaVideo] { detail?.videos ?? [] }
     private var isSeries: Bool { !videos.isEmpty }
 
-    /// The video streams are requested for: selected episode, else the item itself.
+    /// Local identity of the active item: selected episode,
+    /// else the item itself. Watched/progress/playback key on
+    /// this; add-on stream requests use `streamRequestID`.
     private var activeVideoID: String {
         // Default episode = first of the default season (first
         // season >= 1; Season 0 specials only if nothing else),
         // matching what the episodes row shows selected.
         selectedVideoID ?? seasonVideos.first?.id
             ?? videos.first?.id ?? preview.id
+    }
+
+    private var activeVideo: MetaVideo? {
+        videos.first { $0.id == activeVideoID }
+    }
+
+    /// ID add-ons are queried with for streams/subtitles, or
+    /// nil when there is nothing legitimate to ask for yet.
+    /// For a series that means: no episode known/selected yet
+    /// (detail still loading, or meta carried no videos) —
+    /// never fall back to the series-level ID, which stream
+    /// add-ons either reject or answer with wrong/season-pack
+    /// results that then flash/replace the episode's streams.
+    /// Episode IDs prefer IMDb form `tt…:S:E` (see
+    /// `MetaVideo.streamRequestID`).
+    private var streamRequestID: String? {
+        if let activeVideo {
+            return activeVideo.streamRequestID(
+                imdbID: detail?.resolvedIMDbID
+                    ?? preview.resolvedIMDbID)
+        }
+        let isEpisodic = preview.type == "series"
+            || detail?.type == "series" || !videos.isEmpty
+        return isEpisodic ? nil : preview.id
     }
 
     /// Episode after the active one, for تخطي النهاية والحلقة التالية.
@@ -301,7 +329,7 @@ struct DetailView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 // Approved mockup order, rich but organized:
-                // hero (poster + right-side frosted panel with
+                // hero (poster + transparent right-side
                 // title/ratings/synopsis/cast/icon actions),
                 // then seasons/episodes, similar strip, and
                 // finally the source list. One column, generous
@@ -387,7 +415,10 @@ struct DetailView: View {
             if newValue != nil { stopTrailerPreview() }
         }
         .task { await loadDetail() }
-        .task(id: activeVideoID) { await loadStreams() }
+        // Keyed on the request ID, not the local video ID: a
+        // series issues no request at all until an episode is
+        // known (nil), and switching episode cancels/restarts.
+        .task(id: streamRequestID) { await loadStreams() }
     }
 
     /// Detail artwork as a full-screen background (both layouts),
@@ -413,8 +444,8 @@ struct DetailView: View {
             // Black cinematic scrims: gentle at the top so the
             // artwork breathes, deep at the bottom where the
             // sections scroll, and darkened on the physical
-            // right where the title panel sits (both languages
-            // keep the panel right of the poster).
+            // right where the title text sits (both languages
+            // keep the text right of the poster).
             LinearGradient(
                 colors: [Color.black.opacity(0.30),
                          Color.black.opacity(0.62),
@@ -481,23 +512,23 @@ struct DetailView: View {
                 // when toggled from the detail action row.
                 .background(PosterFrameReporter(metaID: preview.id))
                 .allowsHitTesting(false)
-            // Right-side frosted-glass panel: title, meta,
-            // ratings, synopsis, cast circles and the icon
-            // action row live together in one organized card
-            // over the backdrop (approved mockup).
+            // Right side, no box: title, meta, ratings,
+            // synopsis, cast circles and the icon action row
+            // sit transparent directly over the backdrop
+            // (Rakan, 2026-12-22 — the frosted panel/frame
+            // around the title + synopsis is removed; the
+            // backdrop's right-side scrim keeps text readable).
             titleBlock(proxy)
-                .padding(36)
-                .frostedGlass(cornerRadius: 32, opacity: 0.55)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .environment(\.layoutDirection,
                              store.settings.language
                                 .layoutDirection)
         }
         .environment(\.layoutDirection, .leftToRight)
-        // First screen: backdrop visible above, hero panel
+        // First screen: backdrop visible above, hero header
         // fits inside the 60pt top/bottom margins so initial
         // focus on Play never scrolls the title away; episodes
-        // peek below. A tall panel (two-line title + cast)
+        // peek below. A tall header (two-line title + cast)
         // simply grows past the minimum.
         .frame(minHeight: 680, alignment: .bottomLeading)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -598,11 +629,7 @@ struct DetailView: View {
 
             headerCastRow
 
-            Rectangle()
-                .fill(Color.white.opacity(0.14))
-                .frame(height: 1)
-
-            // Icon action row closes the panel (play, trailer,
+            // Icon action row closes the header (play, trailer,
             // source, list, watched, like, dislike).
             actions(proxy)
         }
@@ -1581,8 +1608,12 @@ struct DetailView: View {
                     // ranked inside each group by the chosen sort.
                     ForEach(streamGroups.indices, id: \.self) { groupIndex in
                         let group = streamGroups[groupIndex]
+                        // Group by add-on identity (manifest URL),
+                        // not name: same-named add-ons (two
+                        // configs of one service) each keep their
+                        // own group instead of merging/duplicating.
                         let groupStreams = displayedStreams.filter {
-                            $0.addonName == group.addon.manifest.name
+                            $0.addonID == group.addon.id
                         }
                         if !groupStreams.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
@@ -2314,18 +2345,44 @@ struct DetailView: View {
 
     @MainActor
     private func loadStreams() async {
+        // Capture the requested ID up front. Every result is
+        // discarded if the selection has moved on since —
+        // `.task(id:)` cancellation alone is not enough because
+        // the client's per-add-on `try?` swallows cancellation
+        // and still returns (partial/stale) groups, which used
+        // to overwrite the new episode's streams.
+        guard let requestedID = streamRequestID else {
+            // Series with no episode selected/known yet: issue
+            // no series-level request (see streamRequestID).
+            streamGroups = []
+            subtitles = []
+            isLoadingStreams = false
+            return
+        }
         guard !store.enabledAddons.isEmpty else {
             pendingAutoPlayNext = false
             pendingStreamFocus = false
+            isLoadingStreams = false
             return
         }
         isLoadingStreams = true
-        defer { isLoadingStreams = false }
+        // Previous episode's streams must not stay playable
+        // (Play/bestStream) while this episode loads.
+        streamGroups = []
+        subtitles = []
         let client = AddonClient()
-        streamGroups = await client.allStreams(
-            addons: store.enabledAddons, type: preview.type, videoID: activeVideoID)
-        subtitles = await client.allSubtitles(
-            addons: store.enabledAddons, type: preview.type, videoID: activeVideoID)
+        let groups = await client.allStreams(
+            addons: store.enabledAddons, type: preview.type,
+            videoID: requestedID)
+        guard !Task.isCancelled,
+              streamRequestID == requestedID else { return }
+        streamGroups = groups
+        let fetchedSubtitles = await client.allSubtitles(
+            addons: store.enabledAddons, type: preview.type,
+            videoID: requestedID)
+        guard !Task.isCancelled,
+              streamRequestID == requestedID else { return }
+        subtitles = fetchedSubtitles
         // Arabic availability from already-fetched subtitles first,
         // else cached add-on query (title + episode ids).
         if subtitles.contains(where: {
@@ -2334,11 +2391,15 @@ struct DetailView: View {
             arabicSubtitles = true
         } else {
             var ids = [preview.id]
-            if activeVideoID != preview.id { ids.append(activeVideoID) }
-            arabicSubtitles = await DiscoveryService
+            if requestedID != preview.id { ids.append(requestedID) }
+            let available = await DiscoveryService
                 .arabicSubtitlesAvailable(
                     store: store, type: preview.type, videoIDs: ids)
+            guard !Task.isCancelled,
+                  streamRequestID == requestedID else { return }
+            arabicSubtitles = available
         }
+        isLoadingStreams = false
         // Consume the pending intents exactly once: a flag left
         // set after this load would steal focus on the next
         // episode's load, long after the press that asked.

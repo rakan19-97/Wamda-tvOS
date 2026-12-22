@@ -306,17 +306,26 @@ struct AddonClient {
     // MARK: Aggregation helpers
 
     /// Streams from every enabled add-on that declares the stream resource
-    /// for this type/id. Failures from individual add-ons are skipped so one
-    /// broken add-on never blocks the rest.
+    /// for this type/id (manifest top-level types/idPrefixes included —
+    /// see AddonManifest decoding). Failures from individual add-ons are
+    /// skipped so one broken add-on never blocks the rest.
     func allStreams(
         addons: [InstalledAddon],
         type: String,
         videoID: String
     ) async -> [(addon: InstalledAddon, streams: [AddonStream])] {
         // Parallel across add-ons (item 17), result order kept as
-        // installed order. Cancellation propagates to the group.
+        // installed order, and each add-on's own stream order
+        // (its filter/sort configuration) kept exactly as
+        // returned — nothing here re-ranks. Cancellation
+        // propagates to the group. The same add-on identity
+        // (manifest URL) is queried once even if installed
+        // twice; two add-ons that merely share a NAME are
+        // distinct and both queried.
+        var seenAddonIDs: Set<String> = []
         let candidates = addons.enumerated().filter { _, addon in
             addon.isEnabled
+                && seenAddonIDs.insert(addon.id).inserted
                 && (addon.manifest.resource(named: "stream")?
                     .matches(type: type, id: videoID) ?? false)
         }
@@ -334,9 +343,22 @@ struct AddonClient {
             var collected: [(Int, InstalledAddon, [AddonStream])] = []
             for await result in group { collected.append(result) }
             return collected
-                .filter { !$0.2.isEmpty }
                 .sorted { $0.0 < $1.0 }
-                .map { (addon: $0.1, streams: $0.2) }
+                .map { (addon: $0.1,
+                        streams: Self.deduplicated($0.2)) }
+                .filter { !$0.streams.isEmpty }
+        }
+    }
+
+    /// Drops exact duplicate streams within one add-on's answer
+    /// (same URL, or same infoHash+fileIdx — see
+    /// `AddonStream.dedupKey`), keeping the first occurrence so
+    /// the add-on's ordering is preserved.
+    static func deduplicated(
+        _ streams: [AddonStream]) -> [AddonStream] {
+        var seen: Set<String> = []
+        return streams.filter {
+            seen.insert($0.dedupKey).inserted
         }
     }
 

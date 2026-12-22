@@ -439,11 +439,13 @@ enum PosterQuality: String, Codable, CaseIterable, Identifiable {
 }
 
 enum StreamSortOrder: String, Codable, CaseIterable, Identifiable {
-    /// Score every stream against the ranking preferences (default).
+    /// Score every stream against the ranking preferences.
+    /// Explicit choice only — no longer the default.
     case smart
     case quality
     case size
-    /// Keep add-on grouping/order exactly as returned.
+    /// Keep add-on grouping/order exactly as returned (default):
+    /// the add-on's own filter/sort configuration decides.
     case addonOrder
     var id: String { rawValue }
 }
@@ -553,6 +555,14 @@ struct CustomizationSettings: Codable, Hashable {
     /// (2026-12-22): existing installs switch once; afterwards
     /// the user's own choice in Appearance sticks.
     var topBarMigrationApplied: Bool = true
+    /// One-time stream-order migration: `.smart` used to be the
+    /// saved default, so a pre-flag save holding `.smart` is
+    /// indistinguishable from an untouched setting. Such saves
+    /// switch once to `.addonOrder` (respect the add-on's own
+    /// filter order); a deliberately chosen quality/size order
+    /// is kept, and re-picking `.smart` afterwards sticks
+    /// because the flag is then present.
+    var streamOrderMigrationApplied: Bool = true
     // Language & appearance
     var language: AppLanguage = .arabic
     var theme: AppTheme = .dark
@@ -694,8 +704,10 @@ struct CustomizationSettings: Codable, Hashable {
     /// Sync the أبغى أشوفه watchlist with Trakt (both ways, automatic).
     var traktWatchlistEnabled: Bool = true
 
-    // Stream ranking (smart auto-select)
-    var streamSortOrder: StreamSortOrder = .smart
+    // Stream ranking (smart auto-select). Display order
+    // defaults to the add-ons' own order; smart reshuffling
+    // only when the user explicitly picks it.
+    var streamSortOrder: StreamSortOrder = .addonOrder
     var preferRemuxStreams: Bool = true
     var preferDolbyVision: Bool = true
     /// 0 = unlimited. Streams larger than this are heavily deprioritised.
@@ -954,6 +966,17 @@ struct CustomizationSettings: Codable, Hashable {
             navigationStyle = .topBar
         }
         topBarMigrationApplied = true
+        // Stream-order one-time migration: a pre-flag save's
+        // `.smart` was the old default (untouched or not, it
+        // cannot be told apart), so it becomes `.addonOrder`
+        // once. Quality/size were never defaults and are kept.
+        let streamOrderApplied = c.tolerant(
+            Bool.self, forKey: .streamOrderMigrationApplied,
+            default: false)
+        if !streamOrderApplied, streamSortOrder == .smart {
+            streamSortOrder = .addonOrder
+        }
+        streamOrderMigrationApplied = true
     }
 }
 
@@ -1505,6 +1528,16 @@ extension ServerMemory {
 struct ThemePalette {
     var background: Color
     var surface: Color
+    /// Stronger surface for pills/cards that must read as a
+    /// distinct layer over `background` (theme-tinted, unlike
+    /// the old neutral white wash that looked identical in
+    /// every theme).
+    var surfaceElevated: Color
+    /// Accent tint washed over backgrounds/surfaces. Glass
+    /// and Cinematic carry a visible wash; Dark/OLED keep it
+    /// near-zero so they stay elegant-black (item 18) while
+    /// still reacting to an accent change.
+    var accentWash: Color
     var accent: Color
     var primaryText: Color
     var secondaryText: Color
@@ -1543,37 +1576,53 @@ struct ThemePalette {
         focusScale = theme.focusScale
         focusAnimationDuration = theme.focusAnimationDuration
         focusBorderWidth = theme.focusBorderWidth
+        // Every theme must be unmistakable at a glance. These
+        // values only matter because RootView/HomeView now
+        // actually paint backgroundGradient/surface/accentWash
+        // (they used to hard-code black + white glass over the
+        // palette, so switching themes changed nothing).
         switch theme {
         case .dark:
-            background = Color(red: 0.05, green: 0.05, blue: 0.08)
-            backgroundGradient = [Color(red: 0.07, green: 0.07, blue: 0.11),
-                                  Color(red: 0.03, green: 0.03, blue: 0.05)]
-            surface = Color.white.opacity(0.08)
+            background = Color(red: 0.04, green: 0.05, blue: 0.09)
+            backgroundGradient = [Color(red: 0.08, green: 0.10, blue: 0.18),
+                                  Color(red: 0.02, green: 0.02, blue: 0.05)]
+            surface = Color(red: 0.13, green: 0.16, blue: 0.26)
+                .opacity(0.55)
+            surfaceElevated = Color(red: 0.16, green: 0.20, blue: 0.33)
+                .opacity(0.72)
             secondaryText = Color.white.opacity(0.68)
         case .oledBlack:
             background = .black
             backgroundGradient = [.black, .black]
             surface = Color.white.opacity(0.06)
+            surfaceElevated = Color.white.opacity(0.11)
             secondaryText = Color.white.opacity(0.70)
         case .glass:
-            background = Color(red: 0.10, green: 0.12, blue: 0.18)
-            backgroundGradient = [Color(red: 0.16, green: 0.20, blue: 0.34),
-                                  Color(red: 0.05, green: 0.06, blue: 0.12)]
-            surface = Color.white.opacity(0.16)
-            secondaryText = Color.white.opacity(0.74)
+            background = Color(red: 0.10, green: 0.14, blue: 0.24)
+            backgroundGradient = [Color(red: 0.22, green: 0.30, blue: 0.52),
+                                  Color(red: 0.06, green: 0.08, blue: 0.18)]
+            surface = Color.white.opacity(0.18)
+            surfaceElevated = Color.white.opacity(0.28)
+            secondaryText = Color.white.opacity(0.78)
         case .cinematic:
-            // Evening theme: warmer but brighter than before, with
-            // stronger secondary text — the old values made the
-            // focus ring and labels nearly invisible (ghost cursor).
-            background = Color(red: 0.10, green: 0.06, blue: 0.04)
-            backgroundGradient = [Color(red: 0.20, green: 0.10, blue: 0.05),
-                                  Color(red: 0.05, green: 0.03, blue: 0.02)]
-            surface = Color(red: 0.24, green: 0.15, blue: 0.10)
-            secondaryText = Color.white.opacity(0.80)
+            // Evening theme: warm amber room, unmistakably
+            // different from Dark's navy and Glass's blue.
+            background = Color(red: 0.13, green: 0.07, blue: 0.04)
+            backgroundGradient = [Color(red: 0.30, green: 0.16, blue: 0.07),
+                                  Color(red: 0.07, green: 0.03, blue: 0.02)]
+            surface = Color(red: 0.32, green: 0.20, blue: 0.12)
+                .opacity(0.72)
+            surfaceElevated = Color(red: 0.42, green: 0.26, blue: 0.15)
+                .opacity(0.82)
+            secondaryText = Color.white.opacity(0.82)
         }
-        // Accent is cursor-only: ring + glow. The focus fill is a
-        // neutral wash so text contrast never depends on accent.
-        focusFillColor = Color.white.opacity(0.14)
+        accentWash = accent.opacity(
+            max(theme.accentSurfaceWashOpacity, 0.04))
+        // Focus fill: neutral wash lifted by the theme's
+        // accent wash, so Glass/Cinematic focus reads warmer/
+        // brighter than Dark/OLED without hurting contrast.
+        focusFillColor = Color.white.opacity(
+            0.12 + theme.accentSurfaceWashOpacity)
         if let hex = settings.backgroundHex, let custom = Color(hex: hex) {
             background = custom
             backgroundGradient = [custom, custom]
@@ -1585,6 +1634,7 @@ struct ThemePalette {
             if intensity >= 0.99 {
                 background = .black
                 backgroundGradient = [.black, .black]
+                accentWash = .clear  // true black: pixels off
             } else if intensity >= 0.7 {
                 background = Color(red: 0.012, green: 0.012, blue: 0.016)
                 backgroundGradient = [background, .black]

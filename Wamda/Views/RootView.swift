@@ -3,8 +3,9 @@ import UIKit
 
 /// Navigation sections, in bar order (RTL: first item at the
 /// physical right of the pill): الرئيسية (house icon)، قائمتي،
-/// بحث، تقويم، إحصائيات، الإعدادات — plus الإضافات, which is a
-/// shortcut into Settings and therefore not a section itself.
+/// بحث، تقويم، إحصائيات، الإعدادات. (الإضافات is not a section
+/// and no longer sits in the top bar; it lives in Settings,
+/// with a shortcut kept only in the sidebar/minimal styles.)
 /// Discover (اكتشف) and Library (مكتبتي) were removed entirely
 /// (2026-12-22); legacy requests for them land on Home.
 enum AppSection: String, CaseIterable, Identifiable {
@@ -54,10 +55,13 @@ extension Notification.Name {
         Notification.Name("wamda.resignHomeFocus")
 }
 
-/// The ONE focus treatment in the chrome and on Home
-/// (2026-12-22, item 8): frosted snowy glass — a translucent
-/// white glass border + soft white glow + slight scale.
-/// Never orange/accent, never the system white pill.
+/// The ONE focus treatment in the chrome and on Home:
+/// frosted snowy glass blended with the theme accent — a
+/// glass border whose lower edge carries the accent, a
+/// theme-strength glow, and the theme's focus scale/motion.
+/// (It used to hard-code white/3pt/0.18s, so theme and
+/// accent changes were invisible on the cursor.) Never the
+/// system white pill.
 /// `scale == 1` opts out of scaling (full-screen banner,
 /// whose info block scales instead of the artwork);
 /// `glassBorder == false` opts out of the border where the
@@ -76,11 +80,21 @@ struct WamdaScaleFocusButtonStyle: ButtonStyle {
     }
 
     private struct ScaleFocusBody: View {
+        @EnvironmentObject private var store: AppStore
         @Environment(\.isFocused) private var isFocused
         let configuration: ButtonStyleConfiguration
         let scale: CGFloat
         let cornerRadius: CGFloat
         let glassBorder: Bool
+
+        /// Call-site scale is a floor; the theme's own focus
+        /// scale (Glass breathes, OLED barely moves) wins
+        /// when larger. scale == 1 still opts out (banner).
+        private var focusedScale: CGFloat {
+            guard scale > 1 else { return 1 }
+            return min(max(scale, store.palette.focusScale),
+                       1.10)
+        }
 
         var body: some View {
             configuration.label
@@ -95,19 +109,25 @@ struct WamdaScaleFocusButtonStyle: ButtonStyle {
                                     colors: [
                                         Color.white.opacity(
                                             isFocused ? 0.95 : 0),
-                                        Color.white.opacity(
-                                            isFocused ? 0.45 : 0)],
+                                        store.palette.focusRingColor
+                                            .opacity(
+                                                isFocused ? 0.85 : 0)],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing),
-                                lineWidth: isFocused ? 3 : 0)
+                                lineWidth: isFocused
+                                    ? store.palette.focusBorderWidth
+                                    : 0)
                     }
                 }
                 .shadow(color: isFocused && glassBorder
-                        ? Color.white.opacity(0.35) : .clear,
+                        ? store.palette.focusGlowColor : .clear,
                         radius: 16, y: 4)
                 .scaleEffect(configuration.isPressed && scale > 1
-                             ? 0.98 : (isFocused ? scale : 1))
-                .animation(.easeOut(duration: 0.18),
+                             ? 0.98
+                             : (isFocused ? focusedScale : 1))
+                .animation(.easeOut(
+                    duration: store.palette
+                        .focusAnimationDuration),
                            value: isFocused)
                 .animation(.easeOut(duration: 0.12),
                            value: configuration.isPressed)
@@ -167,6 +187,35 @@ struct RootView: View {
         section == .home
     }
 
+    /// Identity of everything that paints the backdrop, so a
+    /// theme/accent/background change cross-fades instead of
+    /// snapping (and so the change is unmistakable).
+    private var themeKey: String {
+        let settings = store.settings
+        return "\(settings.effectiveTheme().rawValue)"
+            + "|\(settings.accentHexOrDefault)"
+            + "|\(settings.backgroundHex ?? "")"
+            + "|\(settings.oledExtraBlack)"
+            + "|\(settings.oledBlackIntensity)"
+    }
+
+    private var themeBackground: some View {
+        ZStack {
+            LinearGradient(
+                colors: store.palette.backgroundGradient,
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing)
+            RadialGradient(
+                colors: [store.palette.accentWash, .clear],
+                center: .top, startRadius: 40, endRadius: 1150)
+            LinearGradient(
+                colors: [.clear, Color.black.opacity(0.35)],
+                startPoint: .center, endPoint: .bottom)
+        }
+        .ignoresSafeArea()
+        .animation(.easeInOut(duration: 0.45), value: themeKey)
+    }
+
     /// Sidebar width, shared by the overlay and content insets.
     /// 360 = 90 leading safe margin + nav column + 36 trailing.
     private var sidebarWidth: CGFloat { 360 }
@@ -174,11 +223,14 @@ struct RootView: View {
     var body: some View {
         NavigationStack(path: $navPath) {
             ZStack {
-                // Whole app on elegant black by default
-                // (item 18); ThemedBackgroundView adds only
-                // a whisper of light over it.
-                Color.black.ignoresSafeArea()
-                ThemedBackgroundView()
+                // Theme background, actually applied: the
+                // palette gradient + accent wash. This used
+                // to be hard-coded black over a black
+                // ThemedBackgroundView, so every theme looked
+                // identical. Dark/OLED stay near-black
+                // (item 18); Glass/Cinematic/custom/OLED-
+                // extra-black now visibly differ.
+                themeBackground
                 content
                     .padding(.leading, contentLeadingInset)
                     .padding(.top, contentTopInset)
@@ -739,9 +791,12 @@ struct RootView: View {
         .background(
             ZStack {
                 Rectangle().fill(.ultraThinMaterial.opacity(0.62))
+                Rectangle().fill(store.palette.accentWash)
                 LinearGradient(
-                    colors: [Color.black.opacity(0.42),
-                             Color.black.opacity(0.10)],
+                    colors: [store.palette.background
+                                .opacity(0.55),
+                             store.palette.background
+                                .opacity(0.15)],
                     startPoint: .leading, endPoint: .trailing)
             })
         .overlay(alignment: .trailing) {
@@ -757,7 +812,8 @@ struct RootView: View {
     // Exactly the reference: «Wamda» wordmark top-left (plain
     // text, not a focus stop), ONE centered frosted-glass pill
     // — الرئيسية (house icon)، قائمتي، بحث، تقويم، إحصائيات،
-    // الإعدادات، الإضافات, icons + complete words, selected
+    // الإعدادات (no Add-ons item — that lives in Settings),
+    // icons + complete words, selected
     // item in its own lighter inner pill — and the clock
     // capsule top-right (overlay above), in the SAME glass
     // material as the pill (ultraThinMaterial + the clock's
@@ -767,7 +823,7 @@ struct RootView: View {
     // ONLY scales the item: no outline, no fill change.
     // Physical left/right are fixed, so the bar itself is LTR;
     // the pill follows the UI language direction inside (RTL:
-    // الرئيسية at the pill's physical right, الإضافات left).
+    // الرئيسية at the pill's physical right, الإعدادات left).
 
     private var topBar: some View {
         // Wordmark left, glass pill centred in the free space,
@@ -799,7 +855,10 @@ struct RootView: View {
             ForEach(AppSection.allCases) { item in
                 pillButton(item)
             }
-            addonsPillButton
+            // No Add-ons item in the top bar (Rakan,
+            // 2026-12-22): add-on management lives in
+            // Settings > Add-ons. The sidebar/minimal
+            // styles keep their own addonsButton.
         }
         .padding(.horizontal, 10)
         .frame(minHeight: 76)
@@ -812,14 +871,21 @@ struct RootView: View {
         // ultraThinMaterial, white 0.55->0.18 stroke, soft
         // shadow — pill and clock read as one material.
         .background(
-            Capsule(style: .continuous)
-                .fill(.ultraThinMaterial))
+            ZStack {
+                Capsule(style: .continuous)
+                    .fill(.ultraThinMaterial)
+                Capsule(style: .continuous)
+                    .fill(store.palette.accentWash)
+                Capsule(style: .continuous)
+                    .fill(store.palette.surface)
+            })
         .overlay(
             Capsule(style: .continuous)
                 .stroke(
                     LinearGradient(
                         colors: [Color.white.opacity(0.55),
-                                 Color.white.opacity(0.18)],
+                                 store.palette.focusRingColor
+                                    .opacity(0.45)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing),
                     lineWidth: 1.5))
@@ -885,27 +951,8 @@ struct RootView: View {
                      ? 1.07 : 1.0)
     }
 
-    private var addonsPillButton: some View {
-        Button {
-            store.requestedSettingsSection = "addons"
-            chromeFocus = nil
-            section = .settings
-        } label: {
-            NavPillLabel(
-                symbol: "puzzlepiece.extension.fill",
-                title: store.tr("الإضافات", "Add-ons"),
-                isSelected: false,
-                fontSize: pillFontSize,
-                design: store.settings.fontChoice)
-        }
-        .buttonStyle(WamdaScaleFocusButtonStyle(
-            scale: 1.06, glassBorder: false))
-        .focused($chromeFocus, equals: "addons")
-        .zIndex(chromeFocus == "addons" ? 1 : 0)
-    }
-
     /// Pill labels are 27pt, text scale capped at 1.05 so all
-    /// seven complete words always fit the widened bar in
+    /// six complete words always fit the widened bar in
     /// either language; the rest of the UI uses the full
     /// percent. Labels are fixed-size (never truncated).
     private var pillFontSize: CGFloat {
@@ -924,7 +971,12 @@ struct RootView: View {
         }
         .frame(height: 76)
         .padding(.horizontal, 90)
-        .background(.ultraThinMaterial.opacity(0.45))
+        .background(
+            ZStack {
+                Rectangle()
+                    .fill(.ultraThinMaterial.opacity(0.45))
+                Rectangle().fill(store.palette.accentWash)
+            })
         .padding(.top, 60)
         .focusSection()
     }
@@ -1058,9 +1110,28 @@ struct RootView: View {
         withAnimation(.easeInOut(duration: 0.35)) {
             showLaunchProfilePicker = true
         }
-        DispatchQueue.main.async {
-            if showLaunchProfilePicker {
-                launchProfileFocus = store.activeProfileID
+        claimLaunchProfileFocus(attempt: 0)
+    }
+
+    /// Assign picker focus, retrying while it has not stuck.
+    /// The overlay mounts with an animation while the stack
+    /// behind it flips to disabled; a single next-runloop
+    /// assignment intermittently landed before the picker
+    /// was focusable and was dropped, leaving NO focus owner
+    /// (dead arrows over «من يشاهد؟»). Only re-assigns while
+    /// focus is nil, so it never yanks a user move.
+    private func claimLaunchProfileFocus(attempt: Int) {
+        guard showLaunchProfilePicker, attempt < 12 else {
+            return
+        }
+        if launchProfileFocus == nil {
+            launchProfileFocus = store.activeProfileID
+        }
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.12) {
+            guard showLaunchProfilePicker else { return }
+            if launchProfileFocus == nil {
+                claimLaunchProfileFocus(attempt: attempt + 1)
             }
         }
     }
@@ -1215,7 +1286,11 @@ struct RootView: View {
     /// now or as soon as one loads), never in the nav pill.
     private func focusHomeAfterLaunchPicker() {
         if section == .home {
-            DispatchQueue.main.async {
+            // After the picker fade + disabled-flip settle;
+            // claiming during the transition was dropped
+            // intermittently and focus was stranded.
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.35) {
                 NotificationCenter.default.post(
                     name: .wamdaFocusHomeBanner, object: nil)
             }
@@ -1229,6 +1304,7 @@ struct RootView: View {
 /// plus circle for add-profile) + name, snowy-glass ring
 /// and glow on focus, quiet white ring on the active one.
 private struct LaunchProfileChoiceLabel: View {
+    @EnvironmentObject private var store: AppStore
     @Environment(\.isFocused) private var isFocused
     let avatar: ProfileAvatar?
     let name: String
@@ -1262,14 +1338,14 @@ private struct LaunchProfileChoiceLabel: View {
                             Color.white.opacity(
                                 isFocused ? 0.98
                                     : (isActive ? 0.55 : 0)),
-                            Color.white.opacity(
-                                isFocused ? 0.50
+                            store.palette.focusRingColor.opacity(
+                                isFocused ? 0.85
                                     : (isActive ? 0.25 : 0))],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing),
                     lineWidth: isFocused ? 5 : 3))
             .shadow(color: isFocused
-                    ? Color.white.opacity(0.45) : .clear,
+                    ? store.palette.focusGlowColor : .clear,
                     radius: 22, y: 6)
             Text(name)
                 .font(WamdaTypography.font(
@@ -1305,6 +1381,7 @@ private struct LaunchProfileChoiceLabel: View {
 // Nav words are fixed-size: complete, never truncated.
 
 struct NavPillLabel: View {
+    @EnvironmentObject private var store: AppStore
     @Environment(\.isFocused) private var isFocused
     let symbol: String
     let title: String
@@ -1339,9 +1416,9 @@ struct NavPillLabel: View {
         .background(
             Capsule(style: .continuous)
                 .fill(isFocused
-                      ? Color.white.opacity(0.22)
+                      ? store.palette.focusFillColor
                       : (isSelected
-                         ? Color.white.opacity(0.16)
+                         ? store.palette.surfaceElevated
                          : Color.clear)))
         .overlay(
             Capsule(style: .continuous)
@@ -1350,15 +1427,19 @@ struct NavPillLabel: View {
                         colors: [
                             Color.white.opacity(
                                 isFocused ? 0.95 : 0),
-                            Color.white.opacity(
-                                isFocused ? 0.45 : 0)],
+                            store.palette.focusRingColor
+                                .opacity(isFocused ? 0.85 : 0)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing),
-                    lineWidth: isFocused ? 2.5 : 0))
+                    lineWidth: isFocused
+                        ? store.palette.focusBorderWidth * 0.7
+                        : 0))
         .shadow(color: isFocused
-                ? Color.white.opacity(0.35) : .clear,
+                ? store.palette.focusGlowColor : .clear,
                 radius: 14, y: 3)
-        .animation(.easeOut(duration: 0.18), value: isFocused)
+        .animation(.easeOut(
+            duration: store.palette.focusAnimationDuration),
+                   value: isFocused)
     }
 }
 
@@ -1403,9 +1484,9 @@ struct NavButtonLabel: View {
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(isFocused
-                      ? Color.white.opacity(0.20)
+                      ? palette.focusFillColor
                       : (isSelected
-                         ? palette.surface : Color.clear)))
+                         ? palette.surfaceElevated : Color.clear)))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .stroke(
@@ -1413,15 +1494,18 @@ struct NavButtonLabel: View {
                         colors: [
                             Color.white.opacity(
                                 isFocused ? 0.95 : 0),
-                            Color.white.opacity(
-                                isFocused ? 0.45 : 0)],
+                            palette.focusRingColor.opacity(
+                                isFocused ? 0.85 : 0)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing),
-                    lineWidth: isFocused ? 2.5 : 0))
+                    lineWidth: isFocused
+                        ? palette.focusBorderWidth * 0.7 : 0))
         .shadow(color: isFocused
-                ? Color.white.opacity(0.32) : .clear,
+                ? palette.focusGlowColor : .clear,
                 radius: 14, y: 3)
-        .animation(.easeOut(duration: 0.18), value: isFocused)
+        .animation(.easeOut(
+            duration: palette.focusAnimationDuration),
+                   value: isFocused)
     }
 }
 
@@ -1452,24 +1536,25 @@ struct ProfileChipLabel: View {
         .background(
             Capsule(style: .continuous)
                 .fill(isFocused
-                      ? Color.white.opacity(0.20) : Color.clear))
+                      ? palette.focusFillColor : Color.clear))
         .overlay(
             Capsule(style: .continuous)
-                .stroke(Color.white.opacity(
+                .stroke(palette.focusRingColor.opacity(
                             isFocused ? 0.9 : 0),
-                        lineWidth: isFocused ? 2.5 : 0))
+                        lineWidth: isFocused
+                            ? palette.focusBorderWidth * 0.7 : 0))
         .shadow(color: isFocused
-                ? Color.white.opacity(0.32) : .clear,
+                ? palette.focusGlowColor : .clear,
                 radius: 14, y: 3)
-        .animation(.easeOut(duration: 0.18), value: isFocused)
+        .animation(.easeOut(
+            duration: palette.focusAnimationDuration),
+                   value: isFocused)
     }
 }
 
 /// Shared focus treatment for plain-style buttons/cards in
-/// Detail and Browse: frosted snowy glass border + white
-/// glow + scale (item 8) — never the orange accent.
-/// (Name kept for its existing call sites; `palette` is now
-/// unused.)
+/// Detail and Browse: frosted glass border carrying the
+/// theme accent + theme glow/scale/motion.
 struct AccentFocusRing<Content: View>: View {
     @Environment(\.isFocused) private var isFocused
     let palette: ThemePalette
@@ -1486,15 +1571,19 @@ struct AccentFocusRing<Content: View>: View {
                             colors: [
                                 Color.white.opacity(
                                     isFocused ? 0.95 : 0),
-                                Color.white.opacity(
-                                    isFocused ? 0.45 : 0)],
+                                palette.focusRingColor.opacity(
+                                    isFocused ? 0.85 : 0)],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing),
-                        lineWidth: isFocused ? 3 : 0))
+                        lineWidth: isFocused
+                            ? palette.focusBorderWidth : 0))
             .shadow(color: isFocused
-                    ? Color.white.opacity(0.35) : .clear,
+                    ? palette.focusGlowColor : .clear,
                     radius: 16, y: 4)
-            .scaleEffect(isFocused ? 1.06 : 1.0)
-            .animation(.easeOut(duration: 0.18), value: isFocused)
+            .scaleEffect(isFocused
+                         ? max(1.06, palette.focusScale) : 1.0)
+            .animation(.easeOut(
+                duration: palette.focusAnimationDuration),
+                       value: isFocused)
     }
 }

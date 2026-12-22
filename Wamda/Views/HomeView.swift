@@ -69,6 +69,14 @@ struct HomeView: View {
     @State private var fallbackCatalogRows: [HomeRowConfig] = []
     @State private var reloadToken = 0
     @State private var lastCatalogAttempt = Date.distantPast
+    /// Monotonic catalog-load generation. A superseded load
+    /// (add-on/profile/row change cancels the .task) must
+    /// never publish rows, errors, or "loaded once" over the
+    /// newer load — that race intermittently blanked posters
+    /// and claimed focus on the empty/retry state.
+    @State private var catalogLoadGeneration = 0
+    /// Focus-claim retries left (see claimInitialFocusIfNeeded).
+    @State private var focusClaimAttempts = 0
     /// The single Home focus state. `nil` means focus is in
     /// the chrome (nav pill) or another screen.
     @FocusState private var focus: HomeFocus?
@@ -104,7 +112,13 @@ struct HomeView: View {
     }
 
     private var displayRows: [DisplayRow] {
-        var rows = visibleRows.compactMap { row -> DisplayRow? in
+        // Defensive de-dup: duplicate row IDs (duplicate
+        // catalog entries in a manifest, legacy row configs)
+        // make ForEach drop/duplicate rows intermittently.
+        var seenRowIDs = Set<String>()
+        var rows = visibleRows.filter {
+            seenRowIDs.insert($0.id).inserted
+        }.compactMap { row -> DisplayRow? in
             let items = store.kidsFiltered(rowItems[row.id] ?? [])
             guard !items.isEmpty else { return nil }
             return DisplayRow(id: row.id, title: rowTitle(row),
@@ -303,8 +317,14 @@ struct HomeView: View {
     /// rows), when the row configuration changes, on profile
     /// switch, and on explicit retry.
     private var catalogLoadSignature: String {
+        // Manifest identity included: a placeholder manifest
+        // restored by re-fetch (same URL, same enabled flag)
+        // must reload catalogs, or Home stayed empty after
+        // persistence recovery until the next launch.
         store.addons.map {
             "\($0.manifestURL):\($0.isEnabled ? 1 : 0)"
+                + ":\($0.manifest.id)"
+                + ":\($0.manifest.catalogs?.count ?? 0)"
         }.joined(separator: ",")
             + "|\(store.activeProfileID)|\(reloadToken)|"
             + store.settings.homeRows.map {
@@ -426,6 +446,17 @@ struct HomeView: View {
                 awaitingReturn = false
                 if let target = validatedRestoreTarget() {
                     focus = target
+                    // Same dropped-assignment hazard as the
+                    // launch claim (pop transition settling):
+                    // re-assert once if focus fell to nil,
+                    // never if the user already moved it.
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.3) {
+                        if focus == nil {
+                            focus = validatedRestoreTarget()
+                                ?? target
+                        }
+                    }
                 }
             }
             // Returning to Home with add-ons installed but no
@@ -433,7 +464,11 @@ struct HomeView: View {
             // instead of sitting on the empty message forever.
             // Throttled so detail-page returns don't refetch.
             if catalogsLoadedOnce, !store.enabledAddons.isEmpty,
-               rowItems.values.allSatisfy({ $0.isEmpty }),
+               !isLoadingCatalogs,
+               visibleRows.contains(where: {
+                   $0.kind == .catalog
+                       && (rowItems[$0.id] ?? []).isEmpty
+               }),
                Date().timeIntervalSince(lastCatalogAttempt) > 30 {
                 reloadToken += 1
             }
@@ -650,13 +685,13 @@ struct HomeView: View {
                 // shows under the glass nav), deepening toward
                 // the info block and the overlapping row, but
                 // the artwork itself runs to the bottom edge.
-                // Fades into the app's elegant black
-                // (item 18), whatever the theme palette says.
+                // Fades into the THEME background (it used to
+                // fade to hard-coded black in every theme).
                 LinearGradient(
                     colors: [.clear,
                              Color.black.opacity(0.18),
-                             Color.black.opacity(0.72),
-                             Color.black.opacity(0.94)],
+                             store.palette.background.opacity(0.72),
+                             store.palette.background.opacity(0.96)],
                     startPoint: .top, endPoint: .bottom)
                     .frame(height: 1080)
             }
@@ -784,7 +819,7 @@ struct HomeView: View {
                         Capsule(style: .continuous)
                             .fill(focus == .banner
                                   ? AnyShapeStyle(
-                                      Color.white.opacity(0.22))
+                                      store.palette.focusFillColor)
                                   : AnyShapeStyle(
                                       Material.ultraThinMaterial)))
                     .overlay(
@@ -795,9 +830,9 @@ struct HomeView: View {
                                         Color.white.opacity(
                                             focus == .banner
                                                 ? 0.95 : 0.55),
-                                        Color.white.opacity(
-                                            focus == .banner
-                                                ? 0.50 : 0.18)],
+                                        store.palette.focusRingColor
+                                            .opacity(focus == .banner
+                                                ? 0.85 : 0.18)],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing),
                                 lineWidth: focus == .banner
@@ -928,9 +963,36 @@ struct HomeView: View {
             target = nil
         }
         guard let target else { return }
-        initialFocusClaimed = true
-        pendingForcedFocus = false
         focus = target
+        // Verify the claim actually stuck before clearing
+        // the pending flags. Assigning FocusState while the
+        // splash/picker overlay or RootView's .disabled flip
+        // was still settling intermittently dropped the
+        // assignment; clearing pendingForcedFocus anyway
+        // stranded focus (dead arrows / system-parked spot)
+        // with no retry. Retry a bounded number of times
+        // while focus is nil or still not on target and the
+        // user has not taken over (focus elsewhere after
+        // catalogs settled ends the claim, handled above).
+        focusClaimAttempts += 1
+        let attempt = focusClaimAttempts
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.15) {
+            guard attempt == focusClaimAttempts else { return }
+            if focus == target {
+                initialFocusClaimed = true
+                pendingForcedFocus = false
+                focusClaimAttempts = 0
+            } else if attempt < 10, !focusBlocked {
+                claimInitialFocusIfNeeded()
+            } else {
+                // Give up cleanly: system focus stands, and a
+                // later forced claim can still run.
+                initialFocusClaimed = true
+                pendingForcedFocus = false
+                focusClaimAttempts = 0
+            }
+        }
     }
 
     /// The restore target, validated against what is actually
@@ -1309,20 +1371,35 @@ struct HomeView: View {
         // No in-flight guard: the .task(id:) caller cancels the
         // previous load when add-ons change, and the fetch loop
         // checks cancellation per row — a guard here would
-        // swallow the reload for a newly added add-on.
+        // swallow the reload for a newly added add-on. A
+        // generation token guards publishing instead: only
+        // the newest load may write rows/state.
         guard !store.enabledAddons.isEmpty else { return }
+        catalogLoadGeneration += 1
+        let generation = catalogLoadGeneration
         isLoadingCatalogs = true
         lastCatalogAttempt = Date()
         defer {
-            isLoadingCatalogs = false
-            catalogsLoadedOnce = true
+            // A cancelled/superseded load must NOT mark
+            // catalogs loaded: that claimed focus on the
+            // empty/retry state and suppressed the real
+            // load's landing (intermittent no-posters).
+            if generation == catalogLoadGeneration,
+               !Task.isCancelled {
+                isLoadingCatalogs = false
+                catalogsLoadedOnce = true
+            }
         }
         loadError = nil
 
         let configuredJobs = catalogJobs(
             for: visibleRows.filter { $0.kind == .catalog })
-        await fetchCatalogJobs(configuredJobs)
-        guard !Task.isCancelled else { return }
+        await fetchCatalogJobs(configuredJobs,
+                               generation: generation)
+        guard !Task.isCancelled,
+              generation == catalogLoadGeneration else {
+            return
+        }
 
         let catalogItemsEmpty = visibleRows
             .filter { $0.kind == .catalog }
@@ -1332,8 +1409,12 @@ struct HomeView: View {
             let directJobs = catalogJobs(for: directRows)
             if !directJobs.isEmpty {
                 fallbackCatalogRows = directRows
-                await fetchCatalogJobs(directJobs)
-                guard !Task.isCancelled else { return }
+                await fetchCatalogJobs(directJobs,
+                                       generation: generation)
+                guard !Task.isCancelled,
+                      generation == catalogLoadGeneration else {
+                    return
+                }
             }
         }
         publishCatalogItems()
@@ -1380,7 +1461,8 @@ struct HomeView: View {
     /// Fetch up to 4 catalogs at a time; publish each row as it
     /// lands. Errors keep whatever the row already had and only
     /// surface when nothing at all loaded.
-    private func fetchCatalogJobs(_ jobs: [CatalogJob]) async {
+    private func fetchCatalogJobs(
+        _ jobs: [CatalogJob], generation: Int) async {
         guard !jobs.isEmpty else { return }
         let client = AddonClient()
         var firstError: String?
@@ -1406,7 +1488,8 @@ struct HomeView: View {
             }
             for _ in 0..<min(4, jobs.count) { enqueueNext() }
             for await (rowID, items, error) in group {
-                if Task.isCancelled {
+                if Task.isCancelled
+                    || generation != catalogLoadGeneration {
                     group.cancelAll()
                     break
                 }
@@ -1426,6 +1509,7 @@ struct HomeView: View {
             }
         }
         if let firstError,
+           generation == catalogLoadGeneration,
            rowItems.values.allSatisfy({ $0.isEmpty }) {
             loadError = firstError
         }
@@ -1485,7 +1569,7 @@ private struct HomePosterRow: View {
                     store.settings,
                     size: WamdaMetrics.rowTitleSize,
                     weight: .bold))
-                .foregroundColor(.white)
+                .foregroundColor(store.palette.primaryText)
                 .shadow(color: .black.opacity(0.45),
                         radius: 8, y: 2)
                 // Complete row titles: wrap, never clip.

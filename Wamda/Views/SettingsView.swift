@@ -76,6 +76,10 @@ struct SettingsView: View {
     @State private var ratingStatusTick = 0
     @State private var ratingTestText: [String: String] = [:]
     @State private var ratingTesting: String?
+    /// Focus ID of the rating-key entry row that opened the
+    /// key-entry popup, so closing/saving returns focus to
+    /// that exact row (Detail and Extras share the popup).
+    @State private var ratingKeyReturnFocusID: String?
     @State private var selectedSection: SettingsSection = .profiles
     @State private var didInitialSection = false
     /// Last focused row per section, so leaving a section and
@@ -2239,51 +2243,20 @@ struct SettingsView: View {
             // OMDb key: one key covers IMDb + RT + Metacritic.
             subheader("مفتاح OMDb (IMDb + Rotten Tomatoes + Metacritic)",
                       "OMDb Key (IMDb + Rotten Tomatoes + Metacritic)")
-            note("سوِّ مفتاحًا مجانيًا من omdbapi.com (Free API Key) والصقه هنا. بدون المفتاح: IMDb يظهر من بيانات الإضافة إذا وفّرته، وRotten Tomatoes وMetacritic ما يظهرون.",
-                 "Create a free key at omdbapi.com (Free API Key) and paste it here. Without it: IMDb still shows from add-on data when provided; Rotten Tomatoes and Metacritic stay hidden.")
+            note("سوِّ مفتاحًا مجانيًا من omdbapi.com (Free API Key) واضغط «إدخال» تحت والصقه. بدون المفتاح: IMDb يظهر من بيانات الإضافة إذا وفّرته، وRotten Tomatoes وMetacritic ما يظهرون.",
+                 "Create a free key at omdbapi.com (Free API Key), press Enter below and paste it. Without it: IMDb still shows from add-on data when provided; Rotten Tomatoes and Metacritic stay hidden.")
             VStack(alignment: .leading, spacing: 18) {
+              ratingKeyEntryRow(
+                prefix: prefix,
+                arabic: "مفتاح OMDb API",
+                english: "OMDb API Key",
+                linked: RatingsService.isLinked(
+                    .imdb, store: store),
+                popup: .omdbKeyEntry)
               HStack(spacing: 24) {
-                SecureField(store.tr("مفتاح OMDb API",
-                                     "OMDb API key"),
-                            text: $omdbKeyInput)
-                    .frame(maxWidth: .infinity)
-                    .focused($contentFocus, equals: "\(prefix).omdbField")
-                    .id("\(prefix).omdbField")
-                Button(store.tr("OK — تأكيد وربط المفتاح",
-                                "OK — Confirm & Link Key")) {
-                    let key = omdbKeyInput.trimmingCharacters(
-                        in: .whitespacesAndNewlines)
-                    guard !key.isEmpty else { return }
-                    KeychainStore.save(
-                        key, for: KeychainStore.Keys.omdbAPIKey)
-                    omdbKeyInput = ""
-                    contentFocus = "\(prefix).omdbField"
-                    RatingsService.clearCache()
-                    ratingStatusTick += 1
-                    statusMessage = store.tr(
-                        "تم ربط OMDb — جارٍ اختبار الاتصال…",
-                        "OMDb linked — testing connection…")
-                    Task { @MainActor in
-                        let result = await RatingsService.testOMDb()
-                        switch result {
-                        case .ok(let detail):
-                            ratingTestText["omdb"] = store.tr(
-                                "الربط شغال ✓ (\(detail))",
-                                "Connection works ✓ (\(detail))")
-                        case .notLinked:
-                            ratingTestText["omdb"] = store.tr(
-                                "ما في مفتاح مربوط بعد",
-                                "No key linked yet")
-                        case .failed(let reason):
-                            ratingTestText["omdb"] = store.tr(
-                                "فشل الاختبار: \(reason) — تأكد من المفتاح",
-                                "Test failed: \(reason) — check the key")
-                        }
-                    }
+                ratingTestButton(id: "omdb") {
+                    await RatingsService.testOMDb()
                 }
-                .disabled(omdbKeyInput
-                    .trimmingCharacters(
-                        in: .whitespacesAndNewlines).isEmpty)
                 if RatingsService.isLinked(.imdb, store: store) {
                     Button(store.tr("إزالة المفتاح", "Remove Key"),
                            role: .destructive) {
@@ -2295,57 +2268,23 @@ struct SettingsView: View {
                     }
                 }
               }
-              ratingTestButton(id: "omdb") {
-                  await RatingsService.testOMDb()
-              }
             }
             // TMDB token (same Keychain entry as Sync section).
             subheader("رمز TMDB", "TMDB Token")
-            note("من themoviedb.org ← الإعدادات ← API: الصق رمز القراءة (Read Access Token) أو مفتاح API. نفس الرمز المستخدم في قسم المزامنة وطاقم العمل.",
-                 "From themoviedb.org > Settings > API: paste the Read Access Token or API key. Same token used by Sync and cast photos.")
+            note("من themoviedb.org ← الإعدادات ← API: اضغط «إدخال» تحت والصق رمز القراءة (Read Access Token) أو مفتاح API. نفس الرمز المستخدم في قسم المزامنة وطاقم العمل.",
+                 "From themoviedb.org > Settings > API: press Enter below and paste the Read Access Token or API key. Same token used by Sync and cast photos.")
             VStack(alignment: .leading, spacing: 18) {
+              ratingKeyEntryRow(
+                prefix: prefix,
+                arabic: "رمز TMDB",
+                english: "TMDB Token",
+                linked: RatingsService.isLinked(
+                    .tmdb, store: store),
+                popup: .tmdbKeyEntry)
               HStack(spacing: 24) {
-                SecureField(store.tr("رمز TMDB", "TMDB token"),
-                            text: $ratingTMDBInput)
-                    .frame(maxWidth: .infinity)
-                    .focused($contentFocus, equals: "\(prefix).tmdbField")
-                    .id("\(prefix).tmdbField")
-                Button(store.tr("OK — تأكيد وربط الرمز",
-                                "OK — Confirm & Link Token")) {
-                    let token = ratingTMDBInput
-                        .trimmingCharacters(
-                            in: .whitespacesAndNewlines)
-                    guard !token.isEmpty else { return }
-                    KeychainStore.save(
-                        token, for: KeychainStore.Keys.tmdbToken)
-                    ratingTMDBInput = ""
-                    contentFocus = "\(prefix).tmdbField"
-                    RatingsService.clearCache()
-                    ratingStatusTick += 1
-                    statusMessage = store.tr(
-                        "تم ربط TMDB — جارٍ اختبار الاتصال…",
-                        "TMDB linked — testing connection…")
-                    Task { @MainActor in
-                        let result = await RatingsService.testTMDB()
-                        switch result {
-                        case .ok(let detail):
-                            ratingTestText["tmdb"] = store.tr(
-                                "الربط شغال ✓ (\(detail))",
-                                "Connection works ✓ (\(detail))")
-                        case .notLinked:
-                            ratingTestText["tmdb"] = store.tr(
-                                "ما في رمز مربوط بعد",
-                                "No token linked yet")
-                        case .failed(let reason):
-                            ratingTestText["tmdb"] = store.tr(
-                                "فشل الاختبار: \(reason) — تأكد من الرمز",
-                                "Test failed: \(reason) — check the token")
-                        }
-                    }
+                ratingTestButton(id: "tmdb") {
+                    await RatingsService.testTMDB()
                 }
-                .disabled(ratingTMDBInput
-                    .trimmingCharacters(
-                        in: .whitespacesAndNewlines).isEmpty)
                 if RatingsService.isLinked(.tmdb, store: store) {
                     Button(store.tr("إزالة الرمز", "Remove Token"),
                            role: .destructive) {
@@ -2356,9 +2295,6 @@ struct SettingsView: View {
                         contentFocus = "\(prefix).tmdbField"
                     }
                 }
-              }
-              ratingTestButton(id: "tmdb") {
-                  await RatingsService.testTMDB()
               }
             }
             // Trakt: account link lives in Sync; status + test here.
@@ -2390,6 +2326,162 @@ struct SettingsView: View {
                 }
             }
 
+        }
+    }
+
+    /// Entry row for a rating-service key. The inline
+    /// SecureFields used to sit here, but tvOS focus skipped
+    /// straight past them (down from the toggles landed on
+    /// the test button), so the key could never be entered.
+    /// This is a plain focusable button row — the same
+    /// geometry as every popup row, which focus reaches
+    /// reliably — and pressing it opens the text-entry popup
+    /// (omdbKeyEntry / tmdbKeyEntry) where the field takes
+    /// default focus. The focus ID keeps the old field IDs
+    /// so remembered-row restore still lands here.
+    @MainActor
+    private func ratingKeyEntryRow(
+        prefix: String, arabic: String, english: String,
+        linked: Bool, popup: SettingsPopup) -> some View {
+        let focusID = "\(prefix)."
+            + (popup == .omdbKeyEntry
+               ? "omdbField" : "tmdbField")
+        return row(arabic, english,
+                   description: linked
+                       ? ("مربوط — اضغط لتغييره",
+                          "Linked — press to change it")
+                       : ("غير مربوط — اضغط لإدخاله",
+                          "Not linked — press to enter it"),
+                   focusID: focusID) {
+            Button {
+                // Deferred sheet presentation, same as
+                // popupRowButton (item 14 crash pattern).
+                DispatchQueue.main.async {
+                    ratingKeyReturnFocusID = focusID
+                    activePopup = popup
+                }
+            } label: {
+                HStack(spacing: 14) {
+                    Image(systemName: linked
+                          ? "checkmark.circle.fill"
+                          : "key.fill")
+                        .font(.system(size: 26))
+                    Text(linked
+                         ? store.tr("تغيير", "Change")
+                         : store.tr("إدخال", "Enter"))
+                        .font(scaledFont(
+                            SettingsMetrics.valueSize,
+                            weight: .semibold))
+                        .fixedSize(horizontal: false,
+                                   vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .foregroundColor(store.palette.primaryText)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 14)
+                .frame(width: SettingsMetrics.valueChipWidth,
+                       alignment: .leading)
+                .frame(minHeight: SettingsMetrics.chipMinHeight)
+                .frostedGlass(
+                    cornerRadius: SettingsMetrics.chipRadius,
+                    opacity: 0.55)
+            }
+            .buttonStyle(SettingsGlassFocusButtonStyle(
+                cornerRadius: SettingsMetrics.chipRadius,
+                scale: 1.03))
+        }
+    }
+
+    /// Close the key-entry popup and hand focus back to the
+    /// entry row that opened it. Deferred past the sheet
+    /// dismissal: assigning content focus while the sheet is
+    /// still on screen is dropped by the focus engine, and
+    /// focus would land wherever tvOS defaults instead of
+    /// back on the row. Guards drop the restore if another
+    /// popup opened or the section changed meanwhile.
+    @MainActor
+    private func closeRatingKeyEntry() {
+        activePopup = nil
+        let target = ratingKeyReturnFocusID
+        ratingKeyReturnFocusID = nil
+        guard let target else { return }
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.4) {
+            guard activePopup == nil,
+                  target.hasPrefix(
+                    selectedSection.rawValue + ".")
+            else { return }
+            contentFocus = target
+        }
+    }
+
+    /// Save the OMDb key from the entry popup, then test it
+    /// (same flow the old inline OK button ran).
+    @MainActor
+    private func saveOMDbKey() {
+        let key = omdbKeyInput.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        KeychainStore.save(
+            key, for: KeychainStore.Keys.omdbAPIKey)
+        omdbKeyInput = ""
+        RatingsService.clearCache()
+        ratingStatusTick += 1
+        statusMessage = store.tr(
+            "تم ربط OMDb — جارٍ اختبار الاتصال…",
+            "OMDb linked — testing connection…")
+        closeRatingKeyEntry()
+        Task { @MainActor in
+            let result = await RatingsService.testOMDb()
+            switch result {
+            case .ok(let detail):
+                ratingTestText["omdb"] = store.tr(
+                    "الربط شغال ✓ (\(detail))",
+                    "Connection works ✓ (\(detail))")
+            case .notLinked:
+                ratingTestText["omdb"] = store.tr(
+                    "ما في مفتاح مربوط بعد",
+                    "No key linked yet")
+            case .failed(let reason):
+                ratingTestText["omdb"] = store.tr(
+                    "فشل الاختبار: \(reason) — تأكد من المفتاح",
+                    "Test failed: \(reason) — check the key")
+            }
+        }
+    }
+
+    /// Save the TMDB token from the entry popup, then test
+    /// it (same flow the old inline OK button ran).
+    @MainActor
+    private func saveTMDBToken() {
+        let token = ratingTMDBInput.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { return }
+        KeychainStore.save(
+            token, for: KeychainStore.Keys.tmdbToken)
+        ratingTMDBInput = ""
+        RatingsService.clearCache()
+        ratingStatusTick += 1
+        statusMessage = store.tr(
+            "تم ربط TMDB — جارٍ اختبار الاتصال…",
+            "TMDB linked — testing connection…")
+        closeRatingKeyEntry()
+        Task { @MainActor in
+            let result = await RatingsService.testTMDB()
+            switch result {
+            case .ok(let detail):
+                ratingTestText["tmdb"] = store.tr(
+                    "الربط شغال ✓ (\(detail))",
+                    "Connection works ✓ (\(detail))")
+            case .notLinked:
+                ratingTestText["tmdb"] = store.tr(
+                    "ما في رمز مربوط بعد",
+                    "No token linked yet")
+            case .failed(let reason):
+                ratingTestText["tmdb"] = store.tr(
+                    "فشل الاختبار: \(reason) — تأكد من الرمز",
+                    "Test failed: \(reason) — check the token")
+            }
         }
     }
 
@@ -2717,6 +2809,7 @@ enum SettingsPopup: String, Identifiable {
     case streamSort, maxStreamSize, subtitleOffset, audioOffset
     case playbackSpeed, skipIntroMode, skipRecapMode, skipOutroMode
     case autoMinQuality, autoMaxQuality, autoHDR, kidsCertification
+    case omdbKeyEntry, tmdbKeyEntry
     var id: String { rawValue }
 }
 
@@ -3100,8 +3193,13 @@ extension SettingsView {
                 HStack(spacing: 20) {
                     Spacer(minLength: 0)
                     Button {
-                        DispatchQueue.main.async {
-                            activePopup = nil
+                        if popup == .omdbKeyEntry
+                            || popup == .tmdbKeyEntry {
+                            closeRatingKeyEntry()
+                        } else {
+                            DispatchQueue.main.async {
+                                activePopup = nil
+                            }
                         }
                     } label: {
                         Label(store.tr("إغلاق", "Close"),
@@ -3637,6 +3735,10 @@ extension SettingsView {
                         }
                     })
             })
+        case .omdbKeyEntry, .tmdbKeyEntry:
+            return AnyView(Group {
+                ratingKeyEntryPopup(popup)
+            })
         case .nuvioExplanation:
             return AnyView(Group {
                 popupTitle("حساب Nuvio", "Nuvio Account")
@@ -3752,6 +3854,42 @@ extension SettingsView {
                     apply(mode)
                 }
             })
+    }
+
+    /// Text entry for a rating-service key, opened from the
+    /// focusable entry row (the inline fields were skipped
+    /// by tvOS focus). The field takes default focus in the
+    /// popup scope, so pressing Select opens the keyboard;
+    /// keyboard Done (onSubmit) or the OK button below saves,
+    /// and Close returns focus to the entry row.
+    @ViewBuilder
+    func ratingKeyEntryPopup(_ popup: SettingsPopup) -> some View {
+        let isOMDb = popup == .omdbKeyEntry
+        popupTitle(isOMDb ? "مفتاح OMDb API" : "رمز TMDB",
+                   isOMDb ? "OMDb API Key" : "TMDB Token")
+        Text(store.tr(
+            "اضغط على الحقل لفتح لوحة المفاتيح، والصق أو اكتب المفتاح ثم أكّد. ينحفظ في Keychain على جهازك فقط.",
+            "Press the field to open the keyboard, paste or type the key, then confirm. It is stored only in the Keychain on this device."))
+            .font(scaledFont(SettingsMetrics.bodySize))
+            .foregroundColor(store.palette.secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
+        SecureField(store.tr(isOMDb ? "مفتاح OMDb API" : "رمز TMDB",
+                             isOMDb ? "OMDb API key" : "TMDB token"),
+                    text: isOMDb ? $omdbKeyInput : $ratingTMDBInput)
+            .frame(maxWidth: .infinity)
+            .prefersDefaultFocus(true, in: popupFocusScope)
+            .onSubmit {
+                if isOMDb { saveOMDbKey() }
+                else { saveTMDBToken() }
+            }
+        Button(store.tr("OK — تأكيد وربط",
+                        "OK — Confirm & Link")) {
+            if isOMDb { saveOMDbKey() }
+            else { saveTMDBToken() }
+        }
+        .disabled((isOMDb ? omdbKeyInput : ratingTMDBInput)
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty)
     }
 
     func popupTitle(_ arabic: String, _ english: String) -> some View {

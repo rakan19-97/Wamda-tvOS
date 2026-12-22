@@ -1,4 +1,5 @@
 import Combine
+import Compression
 import Foundation
 
 /// قائمتي add/remove animation payload: the poster thumbnail,
@@ -46,6 +47,24 @@ final class AppStore: ObservableObject {
                 var updated = profiles
                 updated[index].settings = settings
                 profiles = updated
+            }
+            // Appearance changes flush NOW, not after the 0.4 s
+            // coalesce: changing the theme and immediately
+            // installing an update / killing the app used to
+            // lose the change, which read as "themes never
+            // change / settings reset after update".
+            if oldValue.theme != settings.theme
+                || oldValue.accentHex != settings.accentHex
+                || oldValue.backgroundHex != settings.backgroundHex
+                || oldValue.autoThemeEnabled
+                    != settings.autoThemeEnabled
+                || oldValue.dayTheme != settings.dayTheme
+                || oldValue.eveningTheme != settings.eveningTheme
+                || oldValue.oledExtraBlack != settings.oledExtraBlack
+                || oldValue.language != settings.language
+                || oldValue.navigationStyle
+                    != settings.navigationStyle {
+                flushPersistence(forceRotation: true)
             }
         }
     }
@@ -134,7 +153,10 @@ final class AppStore: ObservableObject {
     /// was that single movie (bug 33). A row the user hid keeps its
     /// config, so hidden rows are never resurrected here.
     func synthesizedCatalogRows() -> [HomeRowConfig] {
-        let configured = Set(settings.homeRows.map(\.id))
+        // Mutable: a manifest listing the same catalog twice
+        // used to synthesize duplicate row IDs, and duplicate
+        // ForEach IDs make rows/posters vanish intermittently.
+        var configured = Set(settings.homeRows.map(\.id))
         var rows: [HomeRowConfig] = []
         for addon in enabledAddons {
             for catalog in addon.manifest.catalogs ?? [] {
@@ -146,7 +168,9 @@ final class AppStore: ObservableObject {
                 if requiresExtra { continue }
                 let rowID = "catalog|\(addon.manifestURL)"
                     + "|\(catalog.type)|\(catalog.id)"
-                guard !configured.contains(rowID) else { continue }
+                guard configured.insert(rowID).inserted else {
+                    continue
+                }
                 rows.append(HomeRowConfig(
                     id: rowID, kind: .catalog,
                     title: catalog.name ?? addon.manifest.name,
@@ -167,29 +191,79 @@ final class AppStore: ObservableObject {
     private enum Keys {
         // Stable keys — never rename: renaming orphans saved data.
         static let profiles = "wamda.profiles"
+        static let profilesBackup = "wamda.profiles.backup"
         static let activeProfileID = "wamda.activeProfileID"
+        static let activeProfileIDBackup =
+            "wamda.activeProfileID.backup"
         static let addons = "wamda.addons"
+        static let addonsBackup = "wamda.addons.backup"
+        /// Tiny durable add-on identity list (URL + enabled).
+        /// Full manifests are large and re-fetchable; this list
+        /// is what must survive, so it lives in its own small
+        /// key that can never blow the tvOS defaults budget.
+        static let addonRefs = "wamda.addonRefs"
         static let schemaVersion = "wamda.persistenceSchemaVersion"
-        // Last-good JSON backups in Documents (same container).
-        static let profilesBackup = "wamda-backup-profiles.json"
-        static let addonsBackup = "wamda-backup-addons.json"
+        // File copies. tvOS has NO writable Documents directory
+        // and every local file is purgeable, so files are a
+        // second copy only — never the sole backup (the old
+        // Documents "backup" silently never existed on tvOS,
+        // which is why a failed defaults write reset the app).
+        static let profilesFile = "wamda-profiles.json"
+        static let profilesBackupFile = "wamda-profiles.bak.json"
+        static let addonsFile = "wamda-addons.json"
+        static let addonsBackupFile = "wamda-addons.bak.json"
+        // Legacy Documents backups (read-only migration source).
+        static let legacyProfilesBackup = "wamda-backup-profiles.json"
+        static let legacyAddonsBackup = "wamda-backup-addons.json"
+        static let appGroupID = "group.com.rakan.wamda"
     }
     /// Current persistence schema; stamped on every flush.
-    static let persistenceSchemaVersion = 2
+    /// v3: compressed envelope + generation backup + add-on refs.
+    static let persistenceSchemaVersion = 3
+    /// tvOS UserDefaults is capped (~512 KB recommended,
+    /// ~1 MB hard): an oversized domain is purged / the write
+    /// dropped, which presented as settings+add-ons resetting
+    /// after an update. No single blob may exceed this in
+    /// defaults; larger payloads live in the file copy only.
+    private static let defaultsBlobBudget = 340_000
     /// False until init finishes loading; persist() is a no-op
     /// before that, so defaults can never overwrite stored data.
     private var isPersistenceArmed = false
     private var persistTask: Task<Void, Never>?
-    private var lastBackupHashes: [String: Int] = [:]
+    /// Keys whose stored bytes existed but decoded nowhere.
+    /// Writes to a blocked key are refused while the in-memory
+    /// value is still the fresh default, so an automatic
+    /// launch-time persist can never overwrite recoverable
+    /// data; the first real user change unblocks it (the raw
+    /// bytes stay quarantined in Caches either way).
+    private var blockedPersistenceKeys: Set<String> = []
+    private var lastRotationAt: [String: Date] = [:]
+    private var lastWrittenPayloads: [String: Data] = [:]
+
+    /// Durable add-on identity (see Keys.addonRefs).
+    private struct AddonRef: Codable {
+        var manifestURL: String
+        var isEnabled: Bool
+    }
 
     init() {
-        // Item 16 load order: UserDefaults blob -> Documents
-        // last-good backup -> fresh default. A blob that exists but
-        // cannot decode is quarantined to Documents BEFORE anything
-        // can overwrite it, never silently replaced by defaults.
-        let storedProfiles = Self.loadWithBackup(
+        // Load order (v3): every candidate copy (defaults
+        // primary + generation backup, Caches/App-Group file +
+        // its backup, legacy Documents file) is decoded and
+        // the NEWEST decodable one wins. Bytes that decode
+        // nowhere are quarantined and the key is write-blocked
+        // (see blockedPersistenceKeys) instead of being
+        // overwritten by fresh defaults on the first persist.
+        let profilesLoad = Self.loadPersisted(
             [Profile].self, key: Keys.profiles,
-            backupName: Keys.profilesBackup) ?? []
+            backupKey: Keys.profilesBackup,
+            fileName: Keys.profilesFile,
+            backupFileName: Keys.profilesBackupFile,
+            legacyFileName: Keys.legacyProfilesBackup)
+        if profilesLoad.blocked {
+            blockedPersistenceKeys.insert(Keys.profiles)
+        }
+        let storedProfiles = profilesLoad.value ?? []
         var seenProfileIDs: Set<String> = []
         let uniqueProfiles = storedProfiles.filter {
             seenProfileIDs.insert($0.id).inserted
@@ -210,21 +284,51 @@ final class AppStore: ObservableObject {
             }
             seenAvatarIDs.insert(loadedProfiles[index].avatarID)
         }
-        let loadedActive = defaults.string(forKey: Keys.activeProfileID)
+        let loadedActive = defaults.string(
+            forKey: Keys.activeProfileID)
+            ?? defaults.string(forKey: Keys.activeProfileIDBackup)
         let active = loadedProfiles.first { $0.id == loadedActive } ?? loadedProfiles[0]
 
         // Assign backing values directly to avoid didSet during init.
         self.profiles = loadedProfiles
         self.activeProfileID = active.id
         self.settings = active.settings
-        var seenAddonURLs: Set<String> = []
-        self.addons = (Self.loadWithBackup(
+        let addonsLoad = Self.loadPersisted(
             [InstalledAddon].self, key: Keys.addons,
-            backupName: Keys.addonsBackup) ?? [])
-            .filter {
-                !$0.manifestURL.isEmpty
-                    && seenAddonURLs.insert($0.manifestURL).inserted
+            backupKey: Keys.addonsBackup,
+            fileName: Keys.addonsFile,
+            backupFileName: Keys.addonsBackupFile,
+            legacyFileName: Keys.legacyAddonsBackup)
+        if addonsLoad.blocked {
+            blockedPersistenceKeys.insert(Keys.addons)
+        }
+        var seenAddonURLs: Set<String> = []
+        var loadedAddons = (addonsLoad.value ?? []).filter {
+            !$0.manifestURL.isEmpty
+                && seenAddonURLs.insert($0.manifestURL).inserted
+        }
+        // Merge the durable refs list: any add-on whose full
+        // manifest blob was lost (defaults purge / file purge)
+        // comes back as a placeholder and its manifest is
+        // re-fetched below — the add-on itself never vanishes.
+        let refs = Self.loadAddonRefs()
+        for ref in refs
+        where !ref.manifestURL.isEmpty
+            && seenAddonURLs.insert(ref.manifestURL).inserted {
+            loadedAddons.append(InstalledAddon(
+                manifestURL: ref.manifestURL,
+                manifest: AddonManifest(id: "", name: "Add-on"),
+                isEnabled: ref.isEnabled))
+        }
+        // A ref also carries the newest enabled flag.
+        for index in loadedAddons.indices {
+            if let ref = refs.first(where: {
+                $0.manifestURL == loadedAddons[index].manifestURL
+            }) {
+                loadedAddons[index].isEnabled = ref.isEnabled
             }
+        }
+        self.addons = loadedAddons
         trakt.store = self
         // Persistence arms only after a successful load; didSet
         // during init/migration can never write defaults over the
@@ -236,6 +340,48 @@ final class AppStore: ObservableObject {
         // add-on arriving via account sync) left Home rowless.
         refreshCatalogRows()
         lastActivityAt = Date()
+        // Protect the tvOS defaults budget: the ratings /
+        // subtitle caches also live in UserDefaults and can
+        // grow to hundreds of KB, pushing the whole domain
+        // over the cap so profiles/add-ons stop persisting.
+        // They are pure caches — evict when oversized.
+        for cacheKey in ["wamda.ratingsCache",
+                         "wamda.arabicSubtitleCache"] {
+            if let data = defaults.data(forKey: cacheKey),
+               data.count > 120_000 {
+                defaults.removeObject(forKey: cacheKey)
+            }
+        }
+        // Re-fetch manifests for placeholder add-ons restored
+        // from refs (and any whose cached manifest is empty).
+        Task { @MainActor [weak self] in
+            await self?.restoreMissingAddonManifests()
+        }
+    }
+
+    /// Placeholder/empty manifests get re-fetched by URL;
+    /// failures keep the placeholder (retried next launch),
+    /// never drop the add-on.
+    private func restoreMissingAddonManifests() async {
+        let missing = addons.filter {
+            $0.manifest.id.isEmpty
+                || (($0.manifest.catalogs ?? []).isEmpty
+                    && ($0.manifest.resources ?? []).isEmpty)
+        }
+        guard !missing.isEmpty else { return }
+        let client = AddonClient()
+        for placeholder in missing {
+            guard let manifest = try? await client.fetchManifest(
+                manifestURL: placeholder.manifestURL),
+                  let index = addons.firstIndex(where: {
+                      $0.manifestURL == placeholder.manifestURL
+                  }) else { continue }
+            // Preserve the user's enabled flag; only the
+            // manifest is restored.
+            addons[index].manifest = manifest
+        }
+        refreshCatalogRows()
+        flushPersistence(forceRotation: true)
     }
 
     var activeProfile: Profile {
@@ -262,7 +408,7 @@ final class AppStore: ObservableObject {
         isSwitchingProfile = false
         refreshCatalogRows()
         noteUserActivity()
-        persist()
+        flushPersistence(forceRotation: true)
     }
 
     func addProfile(name: String) {
@@ -272,6 +418,7 @@ final class AppStore: ObservableObject {
         let used = Set(profiles.map { $0.avatarID })
         let avatar = ProfileAvatars.nextUnused(usedIDs: used)
         profiles.append(Profile(name: trimmed, avatarID: avatar.id))
+        flushPersistence(forceRotation: true)
     }
 
     func setAvatar(profileID: String, avatarID: String) {
@@ -443,6 +590,7 @@ final class AppStore: ObservableObject {
         if activeProfileID == id, let first = profiles.first {
             switchProfile(to: first.id)
         }
+        flushPersistence(forceRotation: true)
     }
 
     // MARK: Library & watched state (active profile)
@@ -892,6 +1040,10 @@ final class AppStore: ObservableObject {
             addons.append(addon)
         }
         ensureCatalogRows(for: addon)
+        // Structural: write through immediately. The coalesced
+        // persist left a window where installing an update
+        // right after adding an add-on lost the add-on.
+        flushPersistence(forceRotation: true)
     }
 
     func removeAddon(manifestURL: String) {
@@ -904,12 +1056,14 @@ final class AppStore: ObservableObject {
                 $0.addonManifestURL == manifestURL
             }
         }
+        flushPersistence(forceRotation: true)
     }
 
     func setAddonEnabled(manifestURL: String, enabled: Bool) {
         guard let index = addons.firstIndex(where: { $0.manifestURL == manifestURL }) else { return }
         addons[index].isEnabled = enabled
         if enabled { refreshCatalogRows() }
+        flushPersistence(forceRotation: true)
     }
 
     /// Home rows for every enabled add-on catalog, in EVERY
@@ -919,7 +1073,14 @@ final class AppStore: ObservableObject {
     /// require an extra cannot load bare and are skipped.
     func refreshCatalogRows() {
         mutateAllProfiles { profile in
-            let configured = Set(profile.settings.homeRows.map(\.id))
+            // Mutable + de-duplicated: duplicate catalog entries
+            // in one manifest used to append duplicate row IDs
+            // (duplicate ForEach IDs = vanishing Home rows).
+            var configured = Set<String>()
+            profile.settings.homeRows =
+                profile.settings.homeRows.filter {
+                    configured.insert($0.id).inserted
+                }
             for addon in enabledAddons {
                 for catalog in addon.manifest.catalogs ?? [] {
                     let requiresExtra = catalog.extra?.contains {
@@ -928,7 +1089,9 @@ final class AppStore: ObservableObject {
                     if requiresExtra { continue }
                     let rowID = "catalog|\(addon.manifestURL)"
                         + "|\(catalog.type)|\(catalog.id)"
-                    guard !configured.contains(rowID) else { continue }
+                    guard configured.insert(rowID).inserted else {
+                        continue
+                    }
                     profile.settings.homeRows.append(HomeRowConfig(
                         id: rowID,
                         kind: .catalog,
@@ -1026,6 +1189,7 @@ final class AppStore: ObservableObject {
         }
         settings = decoded
         refreshCatalogRows()
+        flushPersistence(forceRotation: true)
     }
 
     /// Also write the export to Documents/wamda-settings.json so it can be
@@ -1073,19 +1237,71 @@ final class AppStore: ObservableObject {
         }
     }
 
-    /// Write profiles/addons/active profile now, plus last-good
-    /// JSON backups in Documents. Safe to call any time.
-    func flushPersistence() {
+    /// Write profiles/addons/active profile now, to defaults
+    /// (compressed, size-budgeted) AND the file copies, with
+    /// the previous generation rotated into the backup slots.
+    /// Safe to call any time.
+    func flushPersistence(forceRotation: Bool = false) {
         guard isPersistenceArmed else { return }
         persistTask?.cancel()
         persistTask = nil
         save(profiles, key: Keys.profiles,
-             backupName: Keys.profilesBackup)
+             backupKey: Keys.profilesBackup,
+             fileName: Keys.profilesFile,
+             backupFileName: Keys.profilesBackupFile,
+             forceRotation: forceRotation,
+             allowOverwriteBlocked: profilesAreMeaningful)
+        // Keep the PREVIOUS active id as backup (only when it
+        // actually changes, else backup would just mirror the
+        // primary and protect nothing).
+        if let previous = defaults.string(
+            forKey: Keys.activeProfileID),
+           previous != activeProfileID {
+            defaults.set(previous,
+                         forKey: Keys.activeProfileIDBackup)
+        }
         defaults.set(activeProfileID, forKey: Keys.activeProfileID)
-        save(addons, key: Keys.addons, backupName: Keys.addonsBackup)
+        save(addons, key: Keys.addons,
+             backupKey: Keys.addonsBackup,
+             fileName: Keys.addonsFile,
+             backupFileName: Keys.addonsBackupFile,
+             forceRotation: forceRotation,
+             allowOverwriteBlocked: !addons.isEmpty)
+        // The tiny refs list is written on every flush and is
+        // never size-blocked: it alone can rebuild the add-ons.
+        if let refsData = try? JSONEncoder().encode(
+            addons.map {
+                AddonRef(manifestURL: $0.manifestURL,
+                         isEnabled: $0.isEnabled)
+            }) {
+            defaults.set(refsData, forKey: Keys.addonRefs)
+        }
         defaults.set(Self.persistenceSchemaVersion,
                      forKey: Keys.schemaVersion)
+        _ = defaults.synchronize()
         publishTopShelf()
+    }
+
+    /// True once profiles carry anything beyond a fresh
+    /// default — the point where overwriting a write-blocked
+    /// (undecodable) stored blob becomes safe.
+    private var profilesAreMeaningful: Bool {
+        if profiles.count != 1 { return true }
+        guard let only = profiles.first else { return false }
+        // Ignore homeRows: refreshCatalogRows() adds catalog
+        // rows automatically at launch, which must not count
+        // as a user change that unblocks overwriting.
+        var settings = only.settings
+        settings.homeRows = []
+        var defaultsSettings = CustomizationSettings()
+        defaultsSettings.homeRows = []
+        return only.name != "راكان"
+            || settings != defaultsSettings
+            || !only.library.isEmpty
+            || !only.watchlist.isEmpty
+            || !only.continueItems.isEmpty
+            || !only.collections.isEmpty
+            || !only.watchedVideoIDs.isEmpty
     }
 
     /// Publish continue-watching to the App Group for the Top Shelf
@@ -1112,53 +1328,244 @@ final class AppStore: ObservableObject {
         TopShelfShared.publish(items: Array(items))
     }
 
-    private func save<T: Encodable>(_ value: T, key: String,
-                                    backupName: String) {
-        guard let data = try? JSONEncoder().encode(value) else {
-            return
-        }
-        defaults.set(data, forKey: key)
-        // Last-good backup in Documents, written only when the
-        // blob actually changed.
-        let hash = data.hashValue
-        guard lastBackupHashes[backupName] != hash,
-              let url = Self.documentsURL(backupName) else { return }
-        lastBackupHashes[backupName] = hash
-        try? data.write(to: url, options: [.atomic])
+    // MARK: Envelope (compressed, timestamped)
+
+    /// On-disk/defaults wrapper. Legacy saves are bare JSON
+    /// arrays (savedAt 0); v3 wraps the JSON payload,
+    /// zlib-compressed when that is smaller, with the write
+    /// time so the newest copy wins across stores.
+    private struct PersistEnvelope: Codable {
+        var v: Int
+        var savedAt: Double
+        var rawCount: Int
+        var compressed: Bool
+        var payload: String  // base64
     }
 
-    private static func documentsURL(_ name: String) -> URL? {
+    private static func encodeEnvelope(payload: Data) -> Data? {
+        let squeezed = compress(payload)
+        let useCompressed = squeezed != nil
+            && squeezed!.count < payload.count
+        let body = useCompressed ? squeezed! : payload
+        let envelope = PersistEnvelope(
+            v: 3, savedAt: Date().timeIntervalSince1970,
+            rawCount: payload.count, compressed: useCompressed,
+            payload: body.base64EncodedString())
+        return try? JSONEncoder().encode(envelope)
+    }
+
+    /// (savedAt, payload) for envelope or legacy bare JSON.
+    private static func decodeEnvelope(
+        _ data: Data) -> (savedAt: Double, payload: Data)? {
+        if let envelope = try? JSONDecoder().decode(
+            PersistEnvelope.self, from: data),
+           envelope.v >= 3,
+           let body = Data(base64Encoded: envelope.payload) {
+            if envelope.compressed {
+                guard let raw = decompress(
+                    body, rawCount: envelope.rawCount) else {
+                    return nil
+                }
+                return (envelope.savedAt, raw)
+            }
+            return (envelope.savedAt, body)
+        }
+        // Legacy bare payload (pre-v3): oldest possible.
+        return (0, data)
+    }
+
+    private static func compress(_ data: Data) -> Data? {
+        guard !data.isEmpty else { return nil }
+        var destination = Data(count: data.count + 64)
+        let written = destination.withUnsafeMutableBytes {
+            (dst: UnsafeMutableRawBufferPointer) -> Int in
+            data.withUnsafeBytes {
+                (src: UnsafeRawBufferPointer) -> Int in
+                guard let dstBase = dst.baseAddress?
+                        .assumingMemoryBound(to: UInt8.self),
+                      let srcBase = src.baseAddress?
+                        .assumingMemoryBound(to: UInt8.self)
+                else { return 0 }
+                return compression_encode_buffer(
+                    dstBase, dst.count, srcBase, data.count,
+                    nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard written > 0 else { return nil }
+        destination.count = written
+        return destination
+    }
+
+    private static func decompress(
+        _ data: Data, rawCount: Int) -> Data? {
+        guard rawCount > 0, rawCount < 64_000_000 else {
+            return nil
+        }
+        var destination = Data(count: rawCount)
+        let written = destination.withUnsafeMutableBytes {
+            (dst: UnsafeMutableRawBufferPointer) -> Int in
+            data.withUnsafeBytes {
+                (src: UnsafeRawBufferPointer) -> Int in
+                guard let dstBase = dst.baseAddress?
+                        .assumingMemoryBound(to: UInt8.self),
+                      let srcBase = src.baseAddress?
+                        .assumingMemoryBound(to: UInt8.self)
+                else { return 0 }
+                return compression_decode_buffer(
+                    dstBase, rawCount, srcBase, data.count,
+                    nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard written == rawCount else { return nil }
+        return destination
+    }
+
+    // MARK: Save with generation backup
+
+    private func save<T: Encodable>(
+        _ value: T, key: String, backupKey: String,
+        fileName: String, backupFileName: String,
+        forceRotation: Bool, allowOverwriteBlocked: Bool) {
+        if blockedPersistenceKeys.contains(key) {
+            guard allowOverwriteBlocked else { return }
+            blockedPersistenceKeys.remove(key)
+        }
+        guard let payload = try? JSONEncoder().encode(value),
+              let envelope = Self.encodeEnvelope(payload: payload)
+        else { return }
+        // Identical payload: nothing to write (progress ticks
+        // that changed nothing, repeated flushes).
+        if lastWrittenPayloads[key] == payload { return }
+
+        // Rotate the previous generation into the backup slots
+        // BEFORE overwriting — at most every 2 minutes during
+        // progress churn, always on structural flushes. Only a
+        // decodable previous envelope is worth keeping.
+        let lastRotation = lastRotationAt[key] ?? .distantPast
+        if forceRotation
+            || Date().timeIntervalSince(lastRotation) > 120 {
+            if let previous = defaults.data(forKey: key),
+               previous != envelope,
+               Self.decodeEnvelope(previous) != nil {
+                if previous.count <= Self.defaultsBlobBudget {
+                    defaults.set(previous, forKey: backupKey)
+                }
+                lastRotationAt[key] = Date()
+            }
+            for url in Self.fileURLs(fileName) {
+                let backupURL = url.deletingLastPathComponent()
+                    .appendingPathComponent(backupFileName)
+                if let previous = try? Data(contentsOf: url),
+                   previous != envelope,
+                   Self.decodeEnvelope(previous) != nil {
+                    try? previous.write(to: backupURL,
+                                        options: [.atomic])
+                }
+            }
+        }
+
+        // Defaults copy only inside the tvOS budget; an
+        // oversized blob is REMOVED from defaults (a purged
+        // domain loses every key, incl. the tiny refs) and
+        // lives in the file copies.
+        if envelope.count <= Self.defaultsBlobBudget {
+            defaults.set(envelope, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+        for url in Self.fileURLs(fileName) {
+            try? envelope.write(to: url, options: [.atomic])
+        }
+        lastWrittenPayloads[key] = payload
+    }
+
+    /// Writable file locations for the second copy: Caches
+    /// (always) + the App Group container (when the
+    /// entitlement survived re-signing). Both are purgeable
+    /// on tvOS; neither is ever the only copy.
+    private static func fileURLs(_ name: String) -> [URL] {
+        var urls: [URL] = []
+        if let caches = FileManager.default.urls(
+            for: .cachesDirectory, in: .userDomainMask).first {
+            urls.append(caches.appendingPathComponent(name))
+        }
+        if let group = FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier:
+                            Keys.appGroupID) {
+            urls.append(group.appendingPathComponent(name))
+        }
+        return urls
+    }
+
+    private static func legacyDocumentsURL(
+        _ name: String) -> URL? {
         FileManager.default.urls(
             for: .documentDirectory, in: .userDomainMask
         ).first?.appendingPathComponent(name)
     }
 
-    /// Load a persisted blob: UserDefaults first (lossy for
-    /// arrays), then the Documents last-good backup. A blob that
-    /// exists but decodes neither way is quarantined to
-    /// Documents/wamda-quarantine-<key>.json so the raw bytes
-    /// survive for recovery instead of being overwritten by
-    /// defaults on the next persist (item 16).
-    private static func loadWithBackup<T: Decodable>(
-        _ type: T.Type, key: String, backupName: String) -> T? {
-        let stored = UserDefaults.standard.data(forKey: key)
-        if let stored, let decoded = decodeLossy(type, from: stored),
-           !isSuspiciouslyEmpty(decoded, storedData: stored) {
-            return decoded
+    private static func loadAddonRefs() -> [AddonRef] {
+        guard let data = UserDefaults.standard.data(
+                forKey: Keys.addonRefs),
+              let refs = try? JSONDecoder().decode(
+                [AddonRef].self, from: data) else { return [] }
+        return refs
+    }
+
+    /// Load the newest decodable copy from any store.
+    /// `blocked` is true when bytes existed but none decoded:
+    /// they are quarantined to Caches and the caller
+    /// write-blocks the key (see blockedPersistenceKeys).
+    private static func loadPersisted<T: Decodable>(
+        _ type: T.Type, key: String, backupKey: String,
+        fileName: String, backupFileName: String,
+        legacyFileName: String
+    ) -> (value: T?, blocked: Bool) {
+        var candidates: [(savedAt: Double, payload: Data)] = []
+        var sawBytes = false
+        var rawCandidates: [Data] = []
+        func consider(_ data: Data?) {
+            guard let data, !data.isEmpty else { return }
+            sawBytes = true
+            rawCandidates.append(data)
+            if let decoded = decodeEnvelope(data) {
+                candidates.append(decoded)
+            }
         }
-        if let url = documentsURL(backupName),
-           let backup = try? Data(contentsOf: url),
-           let decoded = decodeLossy(type, from: backup) {
-            // Restore the good copy into UserDefaults.
-            UserDefaults.standard.set(backup, forKey: key)
-            return decoded
+        let defaults = UserDefaults.standard
+        consider(defaults.data(forKey: key))
+        consider(defaults.data(forKey: backupKey))
+        for url in fileURLs(fileName) {
+            consider(try? Data(contentsOf: url))
         }
-        if let stored, !stored.isEmpty,
-           let url = documentsURL(
-            "wamda-quarantine-\(key).json") {
-            try? stored.write(to: url, options: [.atomic])
+        for url in fileURLs(backupFileName) {
+            consider(try? Data(contentsOf: url))
         }
-        return nil
+        if let legacy = legacyDocumentsURL(legacyFileName) {
+            consider(try? Data(contentsOf: legacy))
+        }
+        // Newest first; a corrupt newest falls through to the
+        // previous generation instead of resetting.
+        for candidate in candidates.sorted(
+            by: { $0.savedAt > $1.savedAt }) {
+            if let decoded = decodeLossy(
+                type, from: candidate.payload),
+               !isSuspiciouslyEmpty(
+                decoded, storedData: candidate.payload) {
+                return (decoded, false)
+            }
+        }
+        if sawBytes {
+            // Quarantine the newest raw bytes for recovery;
+            // never silently replaced by defaults.
+            if let newest = rawCandidates.first,
+               let url = fileURLs(
+                "wamda-quarantine-\(key).json").first {
+                try? newest.write(to: url, options: [.atomic])
+            }
+            return (nil, true)
+        }
+        return (nil, false)
     }
 
     /// An empty array decoded from a non-trivial blob means every

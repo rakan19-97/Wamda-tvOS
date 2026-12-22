@@ -198,11 +198,17 @@ enum StreamParser {
 
 /// One stream plus its parsed info and smart score.
 struct RankedStream: Identifiable {
+    /// Add-on identity (its manifest URL — `InstalledAddon.id`),
+    /// NOT the display name: two installed add-ons can share a
+    /// name (e.g. two AIOStreams configs), and grouping/identity
+    /// by name merged their streams into one group and collided
+    /// row IDs. `addonName` remains for display/server memory.
+    var addonID: String
     var addonName: String
     var stream: AddonStream
     var info: StreamInfo
     var score: Double
-    var id: String { addonName + "|" + stream.id }
+    var id: String { addonID + "|" + stream.id }
 }
 
 enum StreamRanker {
@@ -331,15 +337,26 @@ enum StreamRanker {
         return score
     }
 
+    /// Streams in exactly the order the add-ons returned them
+    /// (group order = installed order, order inside a group =
+    /// the add-on's own/filter order), scored but NOT
+    /// reordered. Exact duplicates from the same add-on (same
+    /// URL, or same infoHash+fileIdx) collapse to their first
+    /// occurrence; the same stream from a different add-on is
+    /// a different entry and stays.
     static func rank(
         groups: [(addon: InstalledAddon, streams: [AddonStream])],
         settings: CustomizationSettings
     ) -> [RankedStream] {
         var ranked: [RankedStream] = []
+        var seen: Set<String> = []
         for group in groups {
             for stream in group.streams {
+                let key = group.addon.id + "|" + stream.dedupKey
+                guard seen.insert(key).inserted else { continue }
                 let info = StreamParser.parse(stream)
                 ranked.append(RankedStream(
+                    addonID: group.addon.id,
                     addonName: group.addon.manifest.name,
                     stream: stream,
                     info: info,
@@ -350,7 +367,12 @@ enum StreamRanker {
         return ranked
     }
 
-    /// Applies the chosen sort order (stable for equal keys).
+    /// Applies the chosen sort order. Only an explicitly chosen
+    /// order reorders anything: `.addonOrder` (the default)
+    /// returns the add-ons' order untouched, and quality/size
+    /// ties keep that order too (Swift's sort is stable) rather
+    /// than falling back to the smart score. `.smart` remains
+    /// available as an explicit choice.
     static func sorted(_ ranked: [RankedStream],
                        order: StreamSortOrder) -> [RankedStream] {
         switch order {
@@ -358,10 +380,7 @@ enum StreamRanker {
             return ranked.sorted { $0.score > $1.score }
         case .quality:
             return ranked.sorted {
-                if $0.info.qualityRank != $1.info.qualityRank {
-                    return $0.info.qualityRank > $1.info.qualityRank
-                }
-                return $0.score > $1.score
+                $0.info.qualityRank > $1.info.qualityRank
             }
         case .size:
             return ranked.sorted {
