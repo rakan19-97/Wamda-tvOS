@@ -1,0 +1,78 @@
+# Alternative build path while GitHub's xcode-27 hosted runners are
+# capacity-starved (jobs cancelled after ~15 min with no runner).
+# Same unsigned tvOS build as .github/workflows/build-ipa.yml.
+# Manual triggering only (no `triggering:` block), so pushes do not
+# spend Codemagic minutes unexpectedly.
+workflows:
+  wamda-tvos-unsigned:
+    name: Wamda tvOS unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: 27.2
+    scripts:
+      - name: Check Xcode version
+        script: |
+          xcodebuild -version
+          MAJOR="$(xcodebuild -version | head -n 1 | sed -E 's/Xcode ([0-9]+).*/\1/')"
+          if [ "$MAJOR" -lt 27 ]; then
+            echo "Xcode 27+ required for AetherEngine, found major version $MAJOR" >&2
+            exit 1
+          fi
+      - name: Resolve Swift packages
+        script: xcodebuild -resolvePackageDependencies -project Wamda.xcodeproj -scheme Wamda
+      - name: Build (unsigned)
+        script: |
+          xcodebuild \
+            -project Wamda.xcodeproj \
+            -scheme Wamda \
+            -configuration Release \
+            -sdk appletvos \
+            -destination 'generic/platform=tvOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build SYMROOT="$PWD/build"
+      - name: Verify app icon in Assets.car (fail if @2x missing)
+        script: |
+          APP_PATH="$(find build -name 'Wamda.app' -type d | head -n 1)"
+          if [ -z "$APP_PATH" ] || [ ! -f "$APP_PATH/Assets.car" ]; then
+            echo "Assets.car not found in Wamda.app" >&2
+            exit 1
+          fi
+          xcrun assetutil --info "$APP_PATH/Assets.car" > /tmp/assets-car.json
+          python3 - <<'PYEOF'
+          import json, sys
+          renditions = json.load(open('/tmp/assets-car.json'))
+          sizes = set()
+          for r in renditions:
+              w, h = r.get('PixelWidth'), r.get('PixelHeight')
+              if w and h:
+                  sizes.add((int(w), int(h)))
+          required = {(400, 240), (800, 480), (1280, 768),
+                      (1920, 720), (3840, 1440), (2320, 720), (4640, 1440)}
+          missing = sorted(required - sizes)
+          if missing:
+              print(f"Assets.car is missing icon renditions {missing}; found {sorted(sizes)}")
+              sys.exit(1)
+          print('App icon renditions OK:', sorted(required))
+          PYEOF
+      - name: Package unsigned IPA
+        script: |
+          APP_PATH="$(find build -name 'Wamda.app' -type d | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "Wamda.app not found under build/" >&2
+            exit 1
+          fi
+          ls -lh "$APP_PATH/Frameworks" || echo "no Frameworks directory"
+          ls -lh "$APP_PATH/PlugIns" || echo "WARNING: no PlugIns directory"
+          VERSION="$(grep -m1 'MARKETING_VERSION' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
+          BUILD="$(grep -m1 'CURRENT_PROJECT_VERSION' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qr "Wamda-${VERSION}-${BUILD}.ipa" Payload
+          ls -lh "Wamda-${VERSION}-${BUILD}.ipa"
+    artifacts:
+      - Wamda-*.ipa
+      - /tmp/xcodebuild_logs/*.log
