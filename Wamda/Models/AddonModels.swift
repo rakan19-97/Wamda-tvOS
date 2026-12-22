@@ -12,6 +12,13 @@ struct AddonResource: Codable, Hashable {
     var types: [String]?
     var idPrefixes: [String]?
 
+    init(name: String, types: [String]? = nil,
+         idPrefixes: [String]? = nil) {
+        self.name = name
+        self.types = types
+        self.idPrefixes = idPrefixes
+    }
+
     init(from decoder: Decoder) throws {
         if let single = try? decoder.singleValueContainer(),
            let name = try? single.decode(String.self) {
@@ -21,17 +28,54 @@ struct AddonResource: Codable, Hashable {
             return
         }
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        name = try c.decode(String.self, forKey: .name)
-        types = try c.decodeIfPresent([String].self, forKey: .types)
-        idPrefixes = try c.decodeIfPresent([String].self, forKey: .idPrefixes)
+        name = (try? c.decode(String.self, forKey: .name)) ?? ""
+        // Tolerant: some add-ons send a bare string instead of
+        // an array; the strict decode dropped the WHOLE
+        // resource (lossy array), so its streams/meta vanished.
+        types = Self.stringList(c, .types)
+        idPrefixes = Self.stringList(c, .idPrefixes)
+    }
+
+    private static func stringList(
+        _ c: KeyedDecodingContainer<CodingKeys>,
+        _ key: CodingKeys) -> [String]? {
+        if let list = try? c.decodeIfPresent(
+            [String].self, forKey: key) {
+            return list
+        }
+        if let single = try? c.decodeIfPresent(
+            String.self, forKey: key), !single.isEmpty {
+            return [single]
+        }
+        return nil
     }
 
     /// Whether this resource should be queried for the given type/id.
+    /// Type spelling varies ("series" vs "tv"/"show", "movie" vs
+    /// "film") and prefix case varies, so both compare loosely —
+    /// an exact match silently skipped add-ons Stremio queries.
     func matches(type: String, id: String) -> Bool {
-        if let types, !types.isEmpty, !types.contains(type) { return false }
+        if let types, !types.isEmpty,
+           !types.contains(where: {
+               Self.typesMatch($0, type)
+           }) { return false }
         if let idPrefixes, !idPrefixes.isEmpty,
-           !idPrefixes.contains(where: { id.hasPrefix($0) }) { return false }
+           !idPrefixes.contains(where: {
+               id.lowercased().hasPrefix($0.lowercased())
+           }) { return false }
         return true
+    }
+
+    static func typesMatch(_ declared: String,
+                           _ wanted: String) -> Bool {
+        func canonical(_ value: String) -> String {
+            switch value.lowercased() {
+            case "series", "tv", "show", "tvshow": return "series"
+            case "movie", "film": return "movie"
+            default: return value.lowercased()
+            }
+        }
+        return canonical(declared) == canonical(wanted)
     }
 }
 
@@ -49,6 +93,11 @@ struct AddonCatalog: Codable, Hashable, Identifiable {
 
     var supportsSearch: Bool {
         extra?.contains { $0.name == "search" } ?? false
+    }
+
+    /// Declared genre options (search/discover genre filter).
+    var genreOptions: [String] {
+        extra?.first { $0.name == "genre" }?.options ?? []
     }
 }
 
@@ -180,9 +229,18 @@ struct InstalledAddon: Codable, Identifiable, Hashable {
 
     var id: String { manifestURL }
 
-    /// Base URL resources are requested from: manifest URL minus "/manifest.json".
+    /// Base URL resources are requested from: manifest URL minus
+    /// "/manifest.json". A query string on the manifest URL
+    /// (config baked as `manifest.json?key=…`) is NOT part of
+    /// the base — appending `/catalog/…` after it built a
+    /// broken URL and every resource 404'd. The query rides
+    /// separately (`urlQuery`) and AddonClient re-attaches it
+    /// at the END of each resource URL.
     var baseURL: String {
         var url = manifestURL
+        if let queryStart = url.firstIndex(of: "?") {
+            url = String(url[..<queryStart])
+        }
         if url.hasSuffix("/manifest.json") {
             url = String(url.dropLast("/manifest.json".count))
         } else if url.hasSuffix("manifest.json") {
@@ -190,6 +248,16 @@ struct InstalledAddon: Codable, Identifiable, Hashable {
         }
         while url.hasSuffix("/") { url.removeLast() }
         return url
+    }
+
+    /// Query string carried by the manifest URL, if any
+    /// (without the leading "?").
+    var urlQuery: String? {
+        guard let queryStart = manifestURL.firstIndex(of: "?")
+        else { return nil }
+        let query = String(
+            manifestURL[manifestURL.index(after: queryStart)...])
+        return query.isEmpty ? nil : query
     }
 }
 
@@ -874,13 +942,32 @@ extension AddonManifest {
         // site already makes — honours the top level too. A
         // resource's own declaration (even an empty array,
         // which `matches` treats as unrestricted) always wins.
-        resources = decodedResources?.map { resource in
-            var resource = resource
-            if resource.types == nil { resource.types = types }
-            if resource.idPrefixes == nil {
-                resource.idPrefixes = idPrefixes
+        if let decodedResources, !decodedResources.isEmpty {
+            resources = decodedResources.map { resource in
+                var resource = resource
+                if resource.types == nil { resource.types = types }
+                if resource.idPrefixes == nil {
+                    resource.idPrefixes = idPrefixes
+                }
+                return resource
             }
-            return resource
+        } else if catalogs?.isEmpty == false || types?.isEmpty == false {
+            // Manifest omits `resources` entirely (seen in the
+            // wild): infer the standard set from what it does
+            // declare, or meta/stream/subtitles were never
+            // queried at all. A resource the add-on does not
+            // actually serve just fails its request, which
+            // every aggregation already swallows per add-on.
+            var inferred = ["meta", "stream", "subtitles"]
+            if catalogs?.isEmpty == false {
+                inferred.insert("catalog", at: 0)
+            }
+            resources = inferred.map {
+                AddonResource(name: $0, types: types,
+                              idPrefixes: idPrefixes)
+            }
+        } else {
+            resources = decodedResources
         }
         config = c.contains(.config)
             ? c.tolerantLossy([ConfigEntry].self, forKey: .config)

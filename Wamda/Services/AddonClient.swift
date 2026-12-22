@@ -43,12 +43,18 @@ struct AddonClient {
         case badURL(String)
         case httpStatus(Int, String)
         case emptyResponse
+        case invalidManifest(String)
+        case badResponse(String)
 
         var errorDescription: String? {
             switch self {
             case .badURL(let url): return "رابط غير صالح: \(url)"
             case .httpStatus(let code, let url): return "HTTP \(code) — \(url)"
             case .emptyResponse: return "استجابة فارغة من الإضافة"
+            case .invalidManifest(let url):
+                return "الرابط ما رجّع manifest إضافة صالح (تأكد أنه رابط manifest.json من صفحة إعداد الإضافة): \(url)"
+            case .badResponse(let url):
+                return "الإضافة رجّعت ردًا غير مفهوم: \(url)"
             }
         }
     }
@@ -56,7 +62,19 @@ struct AddonClient {
     // MARK: Manifest
 
     func fetchManifest(manifestURL: String) async throws -> AddonManifest {
-        try await get(manifestURL)
+        let manifest: AddonManifest = try await get(manifestURL)
+        // Tolerant decoding accepts ANY JSON object (an error
+        // page, a configure-page API…), which used to import a
+        // nameless empty add-on that never produced anything.
+        // A real manifest always carries an id and at least
+        // catalogs or resources.
+        guard !manifest.id.isEmpty,
+              (manifest.catalogs?.isEmpty == false)
+                || (manifest.resources?.isEmpty == false)
+        else {
+            throw ClientError.invalidManifest(manifestURL)
+        }
+        return manifest
     }
 
     // MARK: Resources
@@ -74,11 +92,42 @@ struct AddonClient {
                catalogType: type, catalogID: catalogID) {
             extra["language"] = declared
         }
+        // Required extras beyond search/language (genre, year…)
+        // must be present or the add-on 404s the whole catalog
+        // — search into such a catalog silently returned
+        // nothing. Fill each from its declared options,
+        // preferring an "all/none" choice.
+        if let catalog = addon.manifest.catalogs?.first(where: {
+            $0.type == type && $0.id == catalogID
+        }) {
+            for declared in catalog.extra ?? []
+            where declared.isRequired == true
+                && extra[declared.name] == nil
+                && declared.name != "search"
+                && declared.name != "language"
+                && declared.name != "skip" {
+                let options = declared.options ?? []
+                if let all = options.first(where: {
+                    let value = $0.lowercased()
+                    return value.contains("all")
+                        || value.contains("none")
+                        || $0.contains("الكل")
+                }) {
+                    extra[declared.name] = all
+                } else if let first = options.first {
+                    extra[declared.name] = first
+                }
+            }
+        }
         let url = resourceURL(
-            base: addon.baseURL, resource: "catalog",
+            addon: addon, resource: "catalog",
             type: type, id: catalogID, extra: extra)
         let response: CatalogResponse = try await get(url)
-        return response.metas.map { meta in
+        // Drop id-less/name-less rows: duplicate empty IDs
+        // collide in SwiftUI lists and posters vanish.
+        return response.metas.compactMap { meta in
+            guard !meta.id.isEmpty, !meta.name.isEmpty
+            else { return nil }
             var copy = meta
             copy.sourceManifestURL = addon.manifestURL
             return copy
@@ -86,51 +135,206 @@ struct AddonClient {
     }
 
     func meta(addon: InstalledAddon, type: String, id: String) async throws -> MetaDetail {
-        // Declared language surface: send the extra arg up front
-        // with the add-on's own option spelling.
+        // Collect every answer this add-on gives (declared-
+        // language, plain, extra-arg retry, query retry) and
+        // MERGE them field-by-field preferring Arabic. The old
+        // flow returned the first declared-language answer even
+        // when it was English, and only retried when BOTH name
+        // and description lacked Arabic — the common case
+        // (Arabic title, English synopsis, or vice versa) never
+        // retried, which is exactly "some titles missing Arabic".
+        var answers: [MetaDetail] = []
+        var lastError: Error?
+        func fetch(_ url: String) async {
+            do {
+                let response: MetaResponse = try await get(url)
+                if !response.meta.id.isEmpty
+                    || !response.meta.name.isEmpty {
+                    answers.append(response.meta)
+                }
+            } catch {
+                lastError = error
+            }
+        }
+        let plainURL = resourceURL(
+            addon: addon, resource: "meta", type: type, id: id)
         if let preferredLanguage,
            let declared = addon.manifest.declaredLanguageValue(
                preferred: preferredLanguage) {
-            let url = resourceURL(
-                base: addon.baseURL, resource: "meta",
+            await fetch(resourceURL(
+                addon: addon, resource: "meta",
                 type: type, id: id,
-                extra: ["language": declared])
-            if let response: MetaResponse = try? await get(url) {
-                return response.meta
-            }
-            // Fall through to the plain request below.
+                extra: ["language": declared]))
         }
-        let url = resourceURL(base: addon.baseURL, resource: "meta", type: type, id: id)
-        let response: MetaResponse = try await get(url)
-        var best = response.meta
-        // Undeclared surface but a non-Arabic answer: the add-on
-        // may still honour the extra arg or a language query
-        // (both are how Stremio-ecosystem add-ons localize when
-        // they don't declare it). Retry both, keep only a
-        // strictly more-Arabic answer, ignore failures.
+        if answers.isEmpty || needsArabicRetry(answers) {
+            await fetch(plainURL)
+        }
+        if needsArabicRetry(answers), let preferredLanguage,
+           preferredLanguage.lowercased().hasPrefix("ar") {
+            // Undeclared surface but a non-Arabic field remains:
+            // the add-on may still honour the extra arg or a
+            // language query (both are how Stremio-ecosystem
+            // add-ons localize when they don't declare it).
+            await fetch(resourceURL(
+                addon: addon, resource: "meta",
+                type: type, id: id,
+                extra: ["language": preferredLanguage]))
+            if needsArabicRetry(answers) {
+                let separator = plainURL.contains("?") ? "&" : "?"
+                await fetch(plainURL
+                    + separator + "language=\(preferredLanguage)")
+            }
+        }
+        guard let merged = Self.mergedMeta(answers) else {
+            throw lastError ?? ClientError.emptyResponse
+        }
+        return merged
+    }
+
+    /// True while any headline field still lacks Arabic (name
+    /// OR description) — either one missing is worth a retry.
+    private func needsArabicRetry(_ answers: [MetaDetail]) -> Bool {
         guard let preferredLanguage,
               preferredLanguage.lowercased().hasPrefix("ar"),
-              Self.arabicScore(best.name) == 0,
-              Self.arabicScore(best.description ?? "") == 0
-        else { return best }
-        let extraURL = resourceURL(
-            base: addon.baseURL, resource: "meta",
-            type: type, id: id,
-            extra: ["language": preferredLanguage])
-        if let retry: MetaResponse = try? await get(extraURL),
-           Self.metaArabicScore(retry.meta)
-               > Self.metaArabicScore(best) {
-            best = retry.meta
+              let best = Self.mergedMeta(answers)
+        else { return false }
+        return Self.arabicScore(best.name) == 0
+            || Self.arabicScore(best.description ?? "") == 0
+    }
+
+    /// Field-by-field merge of meta answers, Arabic preferred,
+    /// empty treated as missing (an empty-string description
+    /// used to block the Arabic one from another answer).
+    static func mergedMeta(_ answers: [MetaDetail]) -> MetaDetail? {
+        guard var merged = answers.max(by: {
+            metaArabicScore($0) < metaArabicScore($1)
+        }) else { return nil }
+        for other in answers {
+            mergeFields(from: other, into: &merged)
         }
-        if Self.arabicScore(best.description ?? "") == 0 {
-            let queryURL = url + "?language=\(preferredLanguage)"
-            if let retry: MetaResponse = try? await get(queryURL),
-               Self.metaArabicScore(retry.meta)
-                   > Self.metaArabicScore(best) {
-                best = retry.meta
+        return merged
+    }
+
+    static func mergeFields(from other: MetaDetail,
+                            into merged: inout MetaDetail) {
+        func missing(_ value: String?) -> Bool {
+            value?.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty ?? true
+        }
+        if arabicScore(other.name) > arabicScore(merged.name)
+            || (missing(merged.name) && !missing(other.name)) {
+            merged.name = other.name
+            // Poster/logo usually carry the localized title
+            // art with the Arabic name; take them together.
+            if let poster = other.poster { merged.poster = poster }
+            if let logo = other.logo { merged.logo = logo }
+            if let background = other.background {
+                merged.background = background
             }
         }
-        return best
+        if arabicScore(other.description ?? "")
+            > arabicScore(merged.description ?? "")
+            || (missing(merged.description)
+                && !missing(other.description)) {
+            merged.description = other.description
+        }
+        if arabicScore((other.genres ?? []).joined())
+            > arabicScore((merged.genres ?? []).joined())
+            || (merged.genres?.isEmpty ?? true)
+                && !(other.genres?.isEmpty ?? true) {
+            merged.genres = other.genres
+        }
+        merged.videos = mergedVideos(
+            merged.videos, other.videos)
+        if castScore(other.castCredits)
+            > castScore(merged.castCredits) {
+            merged.castCredits = other.castCredits
+            merged.cast = other.cast
+            merged.director = other.director
+        }
+        // Fill gaps from any answer, Arabic or not.
+        if missing(merged.poster) { merged.poster = other.poster }
+        if missing(merged.background) {
+            merged.background = other.background
+        }
+        if missing(merged.logo) { merged.logo = other.logo }
+        if merged.recommendations?.isEmpty ?? true {
+            merged.recommendations = other.recommendations
+        }
+        if merged.trailerStreams?.isEmpty ?? true {
+            merged.trailerStreams = other.trailerStreams
+        }
+        if merged.imdbRating == nil {
+            merged.imdbRating = other.imdbRating
+        }
+        if missing(merged.imdbID) { merged.imdbID = other.imdbID }
+        if missing(merged.runtime) { merged.runtime = other.runtime }
+        if missing(merged.releaseInfo) {
+            merged.releaseInfo = other.releaseInfo
+        }
+        if merged.year == nil { merged.year = other.year }
+        if missing(merged.certification) {
+            merged.certification = other.certification
+        }
+        if missing(merged.status) { merged.status = other.status }
+    }
+
+    /// Per-episode merge: the Arabic answer's titles/synopses
+    /// over the richer answer's stills/dates, matched by
+    /// season+episode (then id). Wholesale replacement used
+    /// to drop thumbnails or whole seasons.
+    static func mergedVideos(_ base: [MetaVideo]?,
+                             _ other: [MetaVideo]?)
+        -> [MetaVideo]? {
+        guard let other, !other.isEmpty else { return base }
+        guard var result = base, !result.isEmpty else {
+            return other
+        }
+        func key(_ video: MetaVideo) -> String {
+            if let season = video.season,
+               let episode = video.episodeNumber {
+                return "s\(season)e\(episode)"
+            }
+            return video.id
+        }
+        var indexByKey: [String: Int] = [:]
+        for (index, video) in result.enumerated() {
+            indexByKey[key(video)] = index
+        }
+        for video in other {
+            guard let index = indexByKey[key(video)] else {
+                indexByKey[key(video)] = result.count
+                result.append(video)
+                continue
+            }
+            var current = result[index]
+            if arabicScore(video.displayTitle)
+                > arabicScore(current.displayTitle) {
+                current.title = video.title ?? video.name
+                current.name = video.name
+            }
+            let otherOverview = video.overview ?? video.description
+            let currentOverview = current.overview
+                ?? current.description
+            if arabicScore(otherOverview ?? "")
+                > arabicScore(currentOverview ?? "")
+                || (currentOverview?.isEmpty ?? true)
+                    && !(otherOverview?.isEmpty ?? true) {
+                current.overview = otherOverview
+            }
+            if current.thumbnail == nil {
+                current.thumbnail = video.thumbnail
+            }
+            if current.released == nil {
+                current.released = video.released
+            }
+            if current.season == nil { current.season = video.season }
+            if current.episode == nil {
+                current.episode = video.episode
+            }
+            result[index] = current
+        }
+        return result
     }
 
     /// Best meta across EVERY enabled meta add-on, merged
@@ -144,19 +348,35 @@ struct AddonClient {
     func bestMeta(addons: [InstalledAddon], type: String,
                   id: String,
                   preview: MetaPreview? = nil) async -> MetaDetail? {
-        let candidates = addons.filter { addon in
-            addon.isEnabled
-                && (addon.manifest.resource(named: "meta")?
-                    .matches(type: type, id: id) ?? false)
+        // Candidate IDs: the catalog id, plus the IMDb id when
+        // the preview carries one separately. A tmdb:-keyed
+        // catalog item never matched a meta add-on declaring
+        // idPrefixes ["tt"] (and vice versa), so the Arabic
+        // metadata add-on was never even asked.
+        var candidateIDs = [id]
+        if let imdbID = preview?.resolvedIMDbID,
+           !candidateIDs.contains(imdbID) {
+            candidateIDs.append(imdbID)
         }
-        guard !candidates.isEmpty else { return nil }
+        // (addon, idToQuery): first candidate ID the add-on's
+        // meta resource claims.
+        var jobs: [(InstalledAddon, String)] = []
+        for addon in addons where addon.isEnabled {
+            guard let resource = addon.manifest
+                .resource(named: "meta"),
+                  let queryID = candidateIDs.first(where: {
+                      resource.matches(type: type, id: $0)
+                  }) else { continue }
+            jobs.append((addon, queryID))
+        }
+        guard !jobs.isEmpty else { return nil }
         let fetched = await withTaskGroup(
             of: (Int, MetaDetail?).self
         ) { group in
-            for (index, addon) in candidates.enumerated() {
+            for (index, job) in jobs.enumerated() {
                 group.addTask {
                     (index, try? await self.meta(
-                        addon: addon, type: type, id: id))
+                        addon: job.0, type: type, id: job.1))
                 }
             }
             var collected: [(Int, MetaDetail?)] = []
@@ -164,66 +384,8 @@ struct AddonClient {
             return collected.sorted { $0.0 < $1.0 }
                 .compactMap { $0.1 }
         }
-        guard var merged = fetched.max(by: {
-            Self.metaArabicScore($0) < Self.metaArabicScore($1)
-        }) else { return nil }
-        // Field-level Arabic preference over the base answer.
-        for other in fetched {
-            if Self.arabicScore(other.name)
-                > Self.arabicScore(merged.name) {
-                merged.name = other.name
-                // Poster/logo usually carry the localized title
-                // art with the Arabic name; take them together.
-                if let poster = other.poster { merged.poster = poster }
-                if let logo = other.logo { merged.logo = logo }
-                if let background = other.background {
-                    merged.background = background
-                }
-            }
-            if Self.arabicScore(other.description ?? "")
-                > Self.arabicScore(merged.description ?? "") {
-                merged.description = other.description
-            }
-            if Self.arabicScore((other.genres ?? []).joined())
-                > Self.arabicScore((merged.genres ?? []).joined()) {
-                merged.genres = other.genres
-            }
-            if Self.videosArabicScore(other.videos)
-                > Self.videosArabicScore(merged.videos) {
-                merged.videos = other.videos
-            }
-            if Self.castScore(other.castCredits)
-                > Self.castScore(merged.castCredits) {
-                merged.castCredits = other.castCredits
-                merged.cast = other.cast
-                merged.director = other.director
-            }
-            // Fill gaps from any answer, Arabic or not.
-            if merged.poster == nil { merged.poster = other.poster }
-            if merged.background == nil {
-                merged.background = other.background
-            }
-            if merged.logo == nil { merged.logo = other.logo }
-            if merged.description == nil {
-                merged.description = other.description
-            }
-            if merged.genres == nil { merged.genres = other.genres }
-            if merged.videos == nil { merged.videos = other.videos }
-            if merged.recommendations == nil {
-                merged.recommendations = other.recommendations
-            }
-            if merged.imdbRating == nil {
-                merged.imdbRating = other.imdbRating
-            }
-            if merged.imdbID == nil { merged.imdbID = other.imdbID }
-            if merged.runtime == nil { merged.runtime = other.runtime }
-            if merged.releaseInfo == nil {
-                merged.releaseInfo = other.releaseInfo
-            }
-            if merged.certification == nil {
-                merged.certification = other.certification
-            }
-        }
+        guard var merged = Self.mergedMeta(fetched)
+        else { return nil }
         // The catalog preview itself may be the Arabic source
         // (Arabic catalog, English meta add-on).
         if let preview {
@@ -235,16 +397,23 @@ struct AddonClient {
                 }
             }
             if Self.arabicScore(preview.description ?? "")
-                > Self.arabicScore(merged.description ?? "") {
+                > Self.arabicScore(merged.description ?? "")
+                || (merged.description?.isEmpty ?? true)
+                    && !(preview.description?.isEmpty ?? true) {
                 merged.description = preview.description
             }
             if Self.arabicScore((preview.genres ?? []).joined())
-                > Self.arabicScore((merged.genres ?? []).joined()) {
+                > Self.arabicScore((merged.genres ?? []).joined())
+                || (merged.genres?.isEmpty ?? true)
+                    && !(preview.genres?.isEmpty ?? true) {
                 merged.genres = preview.genres
             }
             if merged.poster == nil { merged.poster = preview.poster }
             if merged.background == nil {
                 merged.background = preview.background
+            }
+            if merged.imdbID == nil {
+                merged.imdbID = preview.resolvedIMDbID
             }
         }
         return merged
@@ -284,8 +453,54 @@ struct AddonClient {
         }
     }
 
+    /// Merge two catalog copies of one title: Arabic name /
+    /// description / genres win field-by-field, gaps fill
+    /// from either (search + catalog dedupe).
+    static func mergedPreview(_ base: MetaPreview,
+                              _ other: MetaPreview)
+        -> MetaPreview {
+        var merged = base
+        if arabicScore(other.name) > arabicScore(merged.name) {
+            merged.name = other.name
+            if let poster = other.poster { merged.poster = poster }
+        }
+        if arabicScore(other.description ?? "")
+            > arabicScore(merged.description ?? "")
+            || (merged.description?.isEmpty ?? true)
+                && !(other.description?.isEmpty ?? true) {
+            merged.description = other.description
+        }
+        if arabicScore((other.genres ?? []).joined())
+            > arabicScore((merged.genres ?? []).joined())
+            || (merged.genres?.isEmpty ?? true)
+                && !(other.genres?.isEmpty ?? true) {
+            merged.genres = other.genres
+        }
+        if merged.poster == nil { merged.poster = other.poster }
+        if merged.background == nil {
+            merged.background = other.background
+        }
+        if merged.logo == nil { merged.logo = other.logo }
+        if merged.releaseInfo == nil {
+            merged.releaseInfo = other.releaseInfo
+        }
+        if merged.year == nil { merged.year = other.year }
+        if merged.imdbRating == nil {
+            merged.imdbRating = other.imdbRating
+        }
+        if merged.runtime == nil { merged.runtime = other.runtime }
+        if merged.certification == nil {
+            merged.certification = other.certification
+        }
+        if merged.imdbID == nil { merged.imdbID = other.imdbID }
+        if merged.sourceManifestURL == nil {
+            merged.sourceManifestURL = other.sourceManifestURL
+        }
+        return merged
+    }
+
     func streams(addon: InstalledAddon, type: String, videoID: String) async throws -> [AddonStream] {
-        let url = resourceURL(base: addon.baseURL, resource: "stream", type: type, id: videoID)
+        let url = resourceURL(addon: addon, resource: "stream", type: type, id: videoID)
         let response: StreamResponse = try await get(url)
         return response.streams
     }
@@ -297,7 +512,7 @@ struct AddonClient {
         extra: [String: String] = [:]
     ) async throws -> [AddonSubtitle] {
         let url = resourceURL(
-            base: addon.baseURL, resource: "subtitles",
+            addon: addon, resource: "subtitles",
             type: type, id: id, extra: extra)
         let response: SubtitlesResponse = try await get(url)
         return response.subtitles
@@ -377,9 +592,21 @@ struct AddonClient {
         ) { group in
             for (index, addon) in candidates {
                 group.addTask {
+                    // Some subtitle add-ons require the videoID
+                    // extra, others 404 on unknown extras: try
+                    // with, fall back to plain on failure/empty.
                     var subs = (try? await self.subtitles(
                         addon: addon, type: type, id: videoID,
                         extra: ["videoID": videoID])) ?? []
+                    if subs.isEmpty {
+                        subs = (try? await self.subtitles(
+                            addon: addon, type: type,
+                            id: videoID)) ?? []
+                    }
+                    subs = subs.filter {
+                        !$0.url.trimmingCharacters(
+                            in: .whitespaces).isEmpty
+                    }
                     for subIndex in subs.indices {
                         subs[subIndex].source = addon.manifest.name
                     }
@@ -388,8 +615,16 @@ struct AddonClient {
             }
             var collected: [(Int, [AddonSubtitle])] = []
             for await result in group { collected.append(result) }
+            // Dedupe identical files offered by several
+            // add-ons (same URL+language), first source wins.
+            var seen = Set<String>()
             return collected.sorted { $0.0 < $1.0 }
                 .flatMap { $0.1 }
+                .filter {
+                    seen.insert(
+                        $0.url + "|" + $0.lang.lowercased()
+                    ).inserted
+                }
         }
     }
 
@@ -432,14 +667,8 @@ struct AddonClient {
         for (_, items) in perCatalog {
             for item in items {
                 if let index = indexByID[item.id] {
-                    let existing = found[index]
-                    let newScore = Self.arabicScore(item.name)
-                        + Self.arabicScore(item.description ?? "")
-                    let oldScore = Self.arabicScore(existing.name)
-                        + Self.arabicScore(existing.description ?? "")
-                    if newScore > oldScore {
-                        found[index] = item
-                    }
+                    found[index] = Self.mergedPreview(
+                        found[index], item)
                 } else {
                     indexByID[item.id] = found.count
                     found.append(item)
@@ -496,6 +725,24 @@ struct AddonClient {
     /// `/{resource}/{type}/{id}.json` or `/{resource}/{type}/{id}/{extraArgs}.json`
     /// where extraArgs is a query-stringified object, e.g. `search=…&skip=100`.
     func resourceURL(
+        addon: InstalledAddon,
+        resource: String,
+        type: String,
+        id: String,
+        extra: [String: String] = [:]
+    ) -> String {
+        var url = resourceURL(
+            base: addon.baseURL, resource: resource,
+            type: type, id: id, extra: extra)
+        // Config query baked into the manifest URL rides at
+        // the end of every resource URL (see InstalledAddon).
+        if let query = addon.urlQuery {
+            url += "?" + query
+        }
+        return url
+    }
+
+    func resourceURL(
         base: String,
         resource: String,
         type: String,
@@ -528,6 +775,13 @@ struct AddonClient {
             throw ClientError.badURL(urlString)
         }
         var request = URLRequest(url: url)
+        // Never serve a locally cached body: URLCache keyed by
+        // URL alone returned the ENGLISH answer cached before
+        // the language header/extra existed (or before the
+        // add-on's config changed), so Arabic "never arrived"
+        // for titles already opened once. Add-on answers are
+        // small; correctness beats the cache here.
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let acceptLanguage {
             request.setValue(acceptLanguage,
@@ -539,6 +793,10 @@ struct AddonClient {
             throw ClientError.httpStatus(http.statusCode, urlString)
         }
         guard !data.isEmpty else { throw ClientError.emptyResponse }
-        return try JSONDecoder().decode(T.self, from: data)
+        do {
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch {
+            throw ClientError.badResponse(urlString)
+        }
     }
 }

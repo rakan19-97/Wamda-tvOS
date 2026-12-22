@@ -19,8 +19,12 @@ import Foundation
 //   POST /torrents/createtorrent    (multipart magnet, seed,
 //                                    allow_zip, add_only_if_cached)
 //   GET  /torrents/mylist?id=
-//   GET  /torrents/requestdl?torrent_id=&file_id= -> data URL
-//        (key in Authorization header only, never the query)
+//   GET  /torrents/requestdl?token=&torrent_id=&file_id=
+//        -> data URL. This ONE endpoint takes the key as the
+//        `token` query parameter (official SDKs fill it in);
+//        header-only auth there fails, which is why TorBox
+//        tested "connected" but never resolved a stream. The
+//        URL is never logged or shown in errors.
 //   Envelope: {success, error, detail, data}
 //
 // Wired in DetailView.debridResolved: playing an infoHash stream
@@ -219,17 +223,30 @@ enum DebridService {
         } catch {
             throw DebridError.network(error.localizedDescription)
         }
+        let json = (try? JSONSerialization.jsonObject(with: data))
+            as? [String: Any] ?? [:]
         if let http = response as? HTTPURLResponse {
             if http.statusCode == 401 || http.statusCode == 403 {
                 throw DebridError.invalidKey(provider)
             }
-            if !(200...299).contains(http.statusCode), data.isEmpty {
-                throw DebridError.server("HTTP \(http.statusCode)")
+            if !(200...299).contains(http.statusCode) {
+                // Surface the provider's own detail (TorBox
+                // envelope `detail`, RD `error`) instead of
+                // returning the error body as if it were data
+                // — that made failures look like empty success.
+                let detail = (json["detail"] as? String)
+                    ?? (json["error"] as? String)
+                    ?? "HTTP \(http.statusCode)"
+                let lowered = detail.lowercased()
+                if lowered.contains("auth")
+                    || lowered.contains("token")
+                    || lowered.contains("api key") {
+                    throw DebridError.invalidKey(provider)
+                }
+                throw DebridError.server(detail)
             }
         }
-        if data.isEmpty { return [:] }
-        return (try? JSONSerialization.jsonObject(with: data))
-            as? [String: Any] ?? [:]
+        return json
     }
 
     fileprivate static func escape(_ value: String) -> String {
@@ -390,6 +407,12 @@ private enum TorBox {
         if let success = json["success"] as? Bool, !success {
             let detail = (json["detail"] as? String)
                 ?? (json["error"] as? String) ?? "خطأ غير معروف"
+            let lowered = detail.lowercased()
+            if lowered.contains("auth")
+                || lowered.contains("token")
+                || lowered.contains("api key") {
+                throw DebridError.invalidKey(.torBox)
+            }
             throw DebridError.server(detail)
         }
         return json["data"]
@@ -399,14 +422,20 @@ private enum TorBox {
         let key = try DebridService.apiKey(for: .torBox)
         let json = try await DebridService.request(
             "\(base)/user/me", bearer: key, provider: .torBox)
-        guard let data = try unwrap(json) as? [String: Any] else {
+        guard let data = try unwrap(json) as? [String: Any],
+              data["email"] != nil || data["plan"] != nil else {
             throw DebridError.invalidKey(.torBox)
         }
         let email = (data["email"] as? String) ?? "TorBox"
         let plan = DebridService.intValue(data["plan"]) ?? 0
-        return plan > 0
-            ? "متصل: \(email) — خطة مدفوعة"
-            : "متصل: \(email) — خطة مجانية"
+        var status = plan > 0
+            ? "متصل فعليًا بـ TorBox: \(email) — خطة مدفوعة"
+            : "متصل فعليًا بـ TorBox: \(email) — خطة مجانية (روابط التورنت قد تكون محدودة)"
+        if let expiry = data["premium_expires_at"] as? String,
+           expiry.count >= 10 {
+            status += " — تنتهي \(expiry.prefix(10))"
+        }
+        return status
     }
 
     static func resolve(infoHash: String, fileIdx: Int?,
@@ -473,12 +502,17 @@ private enum TorBox {
         }
         var chosen = files[0]
         if let fileIdx {
-            if let match = files.first(where: {
+            // Stremio fileIdx is an INDEX into the torrent's
+            // file list; TorBox file ids are not guaranteed to
+            // equal that index (matching id first picked the
+            // wrong file when ids start at 1). Index first,
+            // id match only as a fallback.
+            if files.indices.contains(fileIdx) {
+                chosen = files[fileIdx]
+            } else if let match = files.first(where: {
                 DebridService.intValue($0["id"]) == fileIdx
             }) {
                 chosen = match
-            } else if files.indices.contains(fileIdx) {
-                chosen = files[fileIdx]
             }
         } else {
             chosen = files.max {
@@ -489,11 +523,16 @@ private enum TorBox {
         guard let fileID = DebridService.intValue(chosen["id"]) else {
             throw DebridError.server("ملف بدون معرّف")
         }
-        // Key travels in the Authorization header only — never in
-        // the URL query, where it would land in logs/history.
+        // requestdl authenticates via the `token` query
+        // parameter (official TorBox SDK behaviour); the
+        // bearer header alone is rejected there. This URL is
+        // built in memory only — never logged, never put in
+        // an error message.
         let dl = try await DebridService.request(
             "\(base)/torrents/requestdl"
-                + "?torrent_id=\(torrentID)&file_id=\(fileID)",
+                + "?token=\(DebridService.escape(key))"
+                + "&torrent_id=\(torrentID)&file_id=\(fileID)"
+                + "&zip_link=false&redirect=false",
             bearer: key, provider: .torBox)
         guard let link = try unwrap(dl) as? String,
               let url = URL(string: link) else {

@@ -40,6 +40,17 @@ final class AppStore: ObservableObject {
                     != settings.showMetacriticRating {
                 RatingsService.clearCache()
             }
+            if oldValue.language != settings.language {
+                // Cached answers fetched in the old language
+                // must not outlive the switch (Arabic-missing
+                // titles were often just stale English cache).
+                UserDefaults.standard.removeObject(
+                    forKey: "wamda.arabicSubtitleCache")
+                RatingsService.clearCache()
+                TrailerService.clearCache()
+                DiscoveryService.clearTrailerCache()
+                homeCatalogItems = []
+            }
             guard !isSwitchingProfile else { return }
             if let index = profiles.firstIndex(where: { $0.id == activeProfileID }) {
                 // Avoid a persist loop: write through without re-triggering
@@ -352,36 +363,62 @@ final class AppStore: ObservableObject {
                 defaults.removeObject(forKey: cacheKey)
             }
         }
-        // Re-fetch manifests for placeholder add-ons restored
-        // from refs (and any whose cached manifest is empty).
+        // Re-fetch manifests: placeholders restored from refs
+        // AND every installed add-on (a cached manifest never
+        // refreshed, so catalog/resource/language changes on
+        // the add-on side never reached the app).
         Task { @MainActor [weak self] in
-            await self?.restoreMissingAddonManifests()
+            await self?.refreshAddonManifests()
         }
     }
 
-    /// Placeholder/empty manifests get re-fetched by URL;
-    /// failures keep the placeholder (retried next launch),
-    /// never drop the add-on.
-    private func restoreMissingAddonManifests() async {
-        let missing = addons.filter {
-            $0.manifest.id.isEmpty
-                || (($0.manifest.catalogs ?? []).isEmpty
-                    && ($0.manifest.resources ?? []).isEmpty)
+    /// Add-on client speaking the active profile's language.
+    /// Call sites used to build `AddonClient()` bare, whose
+    /// default is Arabic regardless of the UI language.
+    var addonClient: AddonClient {
+        AddonClient(preferredLanguage:
+            settings.language == .arabic ? "ar" : "en")
+    }
+
+    /// Background manifest refresh for every installed add-on
+    /// (once per launch): placeholders restored from refs get
+    /// their manifest back, and stale cached manifests pick up
+    /// catalog/resource/language changes. Failures keep the
+    /// cached manifest — an add-on being down at launch never
+    /// drops or disables it. Enabled flags are preserved.
+    private func refreshAddonManifests() async {
+        guard !addons.isEmpty else { return }
+        let client = addonClient
+        let targets = addons
+        let fetched = await withTaskGroup(
+            of: (String, AddonManifest?).self
+        ) { group in
+            for target in targets {
+                group.addTask {
+                    (target.manifestURL,
+                     try? await client.fetchManifest(
+                        manifestURL: target.manifestURL))
+                }
+            }
+            var collected: [(String, AddonManifest?)] = []
+            for await result in group { collected.append(result) }
+            return collected
         }
-        guard !missing.isEmpty else { return }
-        let client = AddonClient()
-        for placeholder in missing {
-            guard let manifest = try? await client.fetchManifest(
-                manifestURL: placeholder.manifestURL),
+        var changed = false
+        for (url, manifest) in fetched {
+            guard let manifest,
                   let index = addons.firstIndex(where: {
-                      $0.manifestURL == placeholder.manifestURL
-                  }) else { continue }
-            // Preserve the user's enabled flag; only the
-            // manifest is restored.
+                      $0.manifestURL == url
+                  }),
+                  addons[index].manifest != manifest
+            else { continue }
             addons[index].manifest = manifest
+            changed = true
         }
-        refreshCatalogRows()
-        flushPersistence(forceRotation: true)
+        if changed {
+            refreshCatalogRows()
+            flushPersistence(forceRotation: true)
+        }
     }
 
     var activeProfile: Profile {
@@ -1029,25 +1066,67 @@ final class AppStore: ObservableObject {
     /// Import an add-on by manifest URL. This is the working path until
     /// Stremio/Nuvio account sync is verified and implemented.
     func importAddon(manifestURL rawURL: String) async throws {
-        let url = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let manifest = try await AddonClient().fetchManifest(manifestURL: url)
+        let url = Self.normalizedManifestURL(rawURL)
+        let manifest = try await addonClient.fetchManifest(
+            manifestURL: url)
         // AppStore is @MainActor, so this async method already
         // resumes on the main actor after the await above.
-        let addon = InstalledAddon(manifestURL: url, manifest: manifest)
-        if let index = addons.firstIndex(where: { $0.manifestURL == url }) {
-            addons[index] = addon
+        if let index = addons.firstIndex(where: {
+            $0.manifestURL == url
+        }) {
+            // Re-import refreshes the manifest but keeps the
+            // user's enabled flag (it used to silently
+            // re-enable a disabled add-on).
+            addons[index].manifest = manifest
+            ensureCatalogRows(for: addons[index])
         } else {
+            let addon = InstalledAddon(
+                manifestURL: url, manifest: manifest)
             addons.append(addon)
+            ensureCatalogRows(for: addon)
         }
-        ensureCatalogRows(for: addon)
         // Structural: write through immediately. The coalesced
         // persist left a window where installing an update
         // right after adding an add-on lost the add-on.
         flushPersistence(forceRotation: true)
     }
 
+    /// Accept the shapes users actually paste: `stremio://…`
+    /// install links, a bare host/path with no scheme, a
+    /// trailing slash, or the add-on's configure page URL
+    /// (`…/configure` -> `…/manifest.json`). Query strings
+    /// (baked config) are preserved.
+    static func normalizedManifestURL(_ raw: String) -> String {
+        var url = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if url.lowercased().hasPrefix("stremio://") {
+            url = "https://" + String(url.dropFirst(
+                "stremio://".count))
+        }
+        if !url.contains("://") {
+            url = "https://" + url
+        }
+        // Split query so path surgery never eats the config.
+        var query = ""
+        if let queryStart = url.firstIndex(of: "?") {
+            query = String(url[queryStart...])
+            url = String(url[..<queryStart])
+        }
+        while url.hasSuffix("/") { url.removeLast() }
+        if url.hasSuffix("/configure") {
+            url = String(url.dropLast("/configure".count))
+                + "/manifest.json"
+        } else if !url.hasSuffix("/manifest.json") {
+            url += "/manifest.json"
+        }
+        return url + query
+    }
+
     func removeAddon(manifestURL: String) {
         addons.removeAll { $0.manifestURL == manifestURL }
+        homeCatalogItems.removeAll {
+            $0.sourceManifestURL == manifestURL
+        }
         // Rows go from EVERY profile, not just the active one —
         // dead rows in other profiles rendered as empty/missing
         // Home sections (item 18).

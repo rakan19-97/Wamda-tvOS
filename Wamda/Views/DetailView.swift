@@ -1300,13 +1300,8 @@ struct DetailView: View {
                             .background(Color.white)
                             .cornerRadius(8)
                     }
-                    if let released = video.released {
-                        Text(airDateText(released))
-                            .font(.system(size: 24))
-                            .foregroundColor(
-                                store.palette.secondaryText)
-                            .lineLimit(1)
-                    }
+                    // Under the still: synopsis first, then the
+                    // release date (Rakan's order).
                     if !hideDetails,
                        let overview = episodeOverview(video) {
                         Text(overview)
@@ -1319,6 +1314,13 @@ struct DetailView: View {
                             .fixedSize(horizontal: false,
                                        vertical: true)
                             .frame(width: 480, alignment: .leading)
+                    }
+                    if let released = video.released {
+                        Text(airDateText(released))
+                            .font(.system(size: 24))
+                            .foregroundColor(
+                                store.palette.secondaryText)
+                            .lineLimit(1)
                     }
                 }
                 .frame(width: 480, alignment: .leading)
@@ -2323,7 +2325,7 @@ struct DetailView: View {
 
     @MainActor
     private func loadDetail() async {
-        let client = AddonClient()
+        let client = store.addonClient
         // Arabic-preferring merged meta from ALL metadata add-ons
         // (same add-ons show Arabic in Stremio; first-answer was English).
         if let loaded = await client.bestMeta(
@@ -2370,7 +2372,7 @@ struct DetailView: View {
         // (Play/bestStream) while this episode loads.
         streamGroups = []
         subtitles = []
-        let client = AddonClient()
+        let client = store.addonClient
         let groups = await client.allStreams(
             addons: store.enabledAddons, type: preview.type,
             videoID: requestedID)

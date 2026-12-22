@@ -107,7 +107,7 @@ enum DiscoveryService {
         -> [MetaPreview] {
         let wanted = Set((detail.genres ?? []).map { $0.lowercased() })
         guard !wanted.isEmpty else { return [] }
-        let client = AddonClient()
+        let client = store.addonClient
         var jobs: [(InstalledAddon, AddonCatalog)] = []
         for addon in store.enabledAddons {
             for catalog in addon.manifest.catalogs ?? []
@@ -177,7 +177,7 @@ enum DiscoveryService {
             }
         }
         // Fallback: parallel search of the user's add-on catalogs.
-        let found = await AddonClient().search(
+        let found = await store.addonClient.search(
             addons: store.enabledAddons, term: person.name)
         return store.kidsFiltered(found)
     }
@@ -198,13 +198,21 @@ enum DiscoveryService {
     static func arabicSubtitlesAvailable(store: AppStore, type: String,
                                          videoIDs: [String]) async
         -> Bool {
-        let cacheID = "\(type):\(videoIDs.first ?? "")"
+        // Key carries the enabled add-on set: a cached "no
+        // Arabic" from before a subtitle add-on was installed
+        // (or enabled) must not stick for 24 h.
+        let addonSignature = store.enabledAddons
+            .map(\.manifestURL).joined(separator: ",")
+            .unicodeScalars.reduce(5381) {
+                ($0 &* 33) &+ Int($1.value)
+            }
+        let cacheID = "\(type):\(videoIDs.first ?? ""):\(addonSignature)"
         var cache = loadSubtitleCache()
         if let entry = cache[cacheID],
            Date().timeIntervalSince1970 - entry.fetchedAt < 24 * 3600 {
             return entry.available
         }
-        let client = AddonClient()
+        let client = store.addonClient
         var available = false
         for videoID in videoIDs where !available {
             let subs = await client.allSubtitles(
@@ -247,6 +255,9 @@ enum DiscoveryService {
     @MainActor
     private static var trailerCache: [String: AddonStream?] = [:]
 
+    @MainActor
+    static func clearTrailerCache() { trailerCache.removeAll() }
+
     /// Direct-URL trailer for a catalog item, via add-on meta.
     /// Cached per session (including misses) so focus movement
     /// doesn't refetch. YouTube-only trailers return nil.
@@ -255,7 +266,7 @@ enum DiscoveryService {
                               store: AppStore) async -> AddonStream? {
         let key = "\(preview.type):\(preview.id)"
         if let cached = trailerCache[key] { return cached }
-        let client = AddonClient()
+        let client = store.addonClient
         var candidates: [InstalledAddon] = []
         if let source = preview.sourceManifestURL,
            let addon = store.enabledAddons.first(

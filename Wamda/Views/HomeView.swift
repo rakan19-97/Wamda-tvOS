@@ -1,13 +1,35 @@
 import SwiftUI
 
-/// Home screen: full-screen banner + configurable poster rows.
+/// Home screen: full-screen banner + the curated poster rows
+/// in fixed order (2026-12-22): 1 أفضل اختياراتنا،
+/// 2 أفضل ١٠ مسلسلات، 3 أفضل ١٠ أفلام، 4 مسلسلات رائجة،
+/// 5 أفلام رائجة، 6 مسلسلات جديدة، 7 أفلام جديدة،
+/// 8 مجموعات المنصات (animated platform tiles; pressing one
+/// shows that platform's series). Rows are derived from the
+/// enabled add-ons' catalogs/metadata — catalog names/ids
+/// classify popular/new/top-rated/platform, ratings and
+/// years break ties — never from invented data. A row with
+/// no backing data is omitted; the platform row falls back
+/// to honest tiles that say the add-ons expose no platform
+/// catalog/metadata instead of fabricating series.
 ///
 /// Layout (2026-12-22): the banner artwork fills the whole
 /// first screen (1920x1080) and extends BEHIND the first
 /// poster row — the row overlaps it in the bottom quarter
 /// (posters start ~y=824), the banner is never cut by the
 /// row starting below it. Scrolling down moves banner and
-/// rows together like one page.
+/// rows together like one page. The banner CONTAINER is
+/// only 704 tall in the stack (artwork overflows it,
+/// unclipped, behind the row): the old 1080 container plus
+/// a -376 negative padding on the first row left that row
+/// outside the LazyVStack's estimated visible region, so
+/// it was intermittently never instantiated — banner-down
+/// then assigned focus to a poster that did not exist, the
+/// assignment was dropped, and Home sat stuck on the
+/// banner. With the row at its natural layout position it
+/// always materializes. Mid-scroll, Home reports its
+/// scroll offset so RootView fades the top bar/logo/clock
+/// out instead of covering posters.
 ///
 /// Remote model — one focus state for the whole screen, no
 /// focus traps:
@@ -37,6 +59,10 @@ struct HomeView: View {
     /// returning to Home from another section does not yank
     /// focus out of the chrome.
     @Binding var initialFocusClaimed: Bool
+    /// True while Home is scrolled past the banner: RootView
+    /// fades the top bar, logo and clock out so they never
+    /// cover posters mid-scroll.
+    @Binding var chromeFaded: Bool
     /// True while the splash or the «من يشاهد؟» picker owns
     /// focus: Home must not claim focus behind them. When it
     /// clears, the pending launch claim runs.
@@ -94,6 +120,31 @@ struct HomeView: View {
     /// catalog item, so it runs when catalogs/recommendations/
     /// language change — never per focus move or body pass.
     @State private var cachedHeroCandidates: [MetaPreview] = []
+    /// Curated rows 1-7 + platform collections (row 8),
+    /// rebuilt when catalogs/recommendations/platform
+    /// fetches/language/profile change — never per body pass.
+    @State private var cachedDisplayRows: [DisplayRow] = []
+    @State private var cachedPlatforms: [PlatformCollection] = []
+    /// Platform items fetched via manifest-declared extras
+    /// (e.g. a catalog whose genre/provider options include
+    /// "Netflix"), keyed by platform id. Catalogs NAMED for a
+    /// platform arrive through the normal catalog pool.
+    @State private var platformExtraItems:
+        [String: [MetaPreview]] = [:]
+    /// Pressed platform tile: its series sheet.
+    @State private var selectedPlatform: PlatformCollection?
+    /// Focus-loss watchdog bookkeeping: chrome (nav pill /
+    /// launch picker) legitimately owns focus after a resign
+    /// notification or a banner move-up; any other focus-nil
+    /// while Home is visible is a dropped assignment (hero
+    /// identity change, lazy row churn) and gets restored.
+    @State private var chromeOwnsFocus = false
+    @State private var homeVisible = false
+    @State private var focusWatchdogToken = 0
+    /// Retry scroll target for a banner-down whose first
+    /// poster was not yet materialized.
+    @State private var scrollToRowID: String?
+    @State private var scrollToRowToken = 0
 
     /// Every focusable stop on Home.
     enum HomeFocus: Hashable {
@@ -102,6 +153,7 @@ struct HomeView: View {
         case onboarding
         case retry
         case poster(rowID: String, itemID: String)
+        case platform(id: String)
     }
 
     /// One rendered poster row (non-empty rows only).
@@ -109,30 +161,527 @@ struct HomeView: View {
         let id: String
         let title: String
         let items: [MetaPreview]
+        /// Top-10 rows draw a rank number on each poster.
+        var ranked: Bool = false
     }
 
+    /// Rows 1-7 in their fixed order (cached; see
+    /// refreshCuratedRows). Row 8, the platform collections,
+    /// renders after them from `platformCollections`.
     private var displayRows: [DisplayRow] {
-        // Defensive de-dup: duplicate row IDs (duplicate
-        // catalog entries in a manifest, legacy row configs)
-        // make ForEach drop/duplicate rows intermittently.
+        cachedDisplayRows
+    }
+
+    private var platformCollections: [PlatformCollection] {
+        cachedPlatforms
+    }
+
+    // MARK: Curated rows from catalogs/metadata
+    //
+    // The pool is every item the enabled add-ons' catalogs
+    // actually returned (configured/synthesized/fallback
+    // catalog rows; hidden rows stay excluded), plus Trakt
+    // recommendations. Catalog name/id classify each item
+    // as popular / new / top-rated / platform; item rating,
+    // year and catalog rank break ties. Nothing is invented:
+    // a row whose classification and fallback both come up
+    // short is omitted rather than padded.
+
+    private struct PoolItem {
+        var item: MetaPreview
+        var order: Int
+        var bestRank: Int
+        var popularRank: Int?
+        var newRank: Int?
+        var topRank: Int?
+        var platformIDs: Set<String> = []
+        var isRecommendation = false
+
+        var isSeries: Bool {
+            ["series", "tv", "show"].contains(
+                item.type.lowercased())
+        }
+        var isMovie: Bool {
+            ["movie", "film"].contains(
+                item.type.lowercased())
+        }
+        var rating: Double { item.imdbRating?.value ?? 0 }
+    }
+
+    private func refreshCuratedRows() {
+        let pool = catalogPool()
+        cachedDisplayRows = curatedRows(from: pool)
+        cachedPlatforms = platformCollections(from: pool)
+    }
+
+    private func catalogPool() -> [PoolItem] {
+        var byKey: [String: PoolItem] = [:]
+        var order = 0
+        func ingest(_ item: MetaPreview, rank: Int,
+                    catalogHaystack: String,
+                    isRecommendation: Bool = false) {
+            guard item.poster != nil
+                    || item.background != nil,
+                  !Self.isUtilityEntry(item) else { return }
+            let type = item.type.lowercased()
+            guard ["movie", "film", "series", "tv", "show"]
+                .contains(type) else { return }
+            let key = "\(type)|\(item.id)"
+            let popular = Self.catalogIsPopular(catalogHaystack)
+            let isNew = Self.catalogIsNew(catalogHaystack)
+            let top = Self.catalogIsTop(catalogHaystack)
+            let platforms = Self.platformIDs(
+                inCatalogText: catalogHaystack)
+            if var existing = byKey[key] {
+                // Keep the richest metadata copy; union the
+                // classifications from every catalog the
+                // title appeared in.
+                if Self.metadataScore(item)
+                    > Self.metadataScore(existing.item) {
+                    existing.item = item
+                }
+                existing.bestRank = min(existing.bestRank, rank)
+                if popular {
+                    existing.popularRank = min(
+                        existing.popularRank ?? rank, rank)
+                }
+                if isNew {
+                    existing.newRank = min(
+                        existing.newRank ?? rank, rank)
+                }
+                if top {
+                    existing.topRank = min(
+                        existing.topRank ?? rank, rank)
+                }
+                existing.platformIDs.formUnion(platforms)
+                existing.isRecommendation =
+                    existing.isRecommendation
+                    || isRecommendation
+                byKey[key] = existing
+            } else {
+                order += 1
+                byKey[key] = PoolItem(
+                    item: item, order: order,
+                    bestRank: rank,
+                    popularRank: popular ? rank : nil,
+                    newRank: isNew ? rank : nil,
+                    topRank: top ? rank : nil,
+                    platformIDs: platforms,
+                    isRecommendation: isRecommendation)
+            }
+        }
         var seenRowIDs = Set<String>()
-        var rows = visibleRows.filter {
-            seenRowIDs.insert($0.id).inserted
-        }.compactMap { row -> DisplayRow? in
-            let items = store.kidsFiltered(rowItems[row.id] ?? [])
-            guard !items.isEmpty else { return nil }
-            return DisplayRow(id: row.id, title: rowTitle(row),
-                              items: items)
+        for row in visibleRows where row.kind == .catalog {
+            guard seenRowIDs.insert(row.id).inserted,
+                  let items = rowItems[row.id] else { continue }
+            let haystack = (row.title + " "
+                + (row.catalogID ?? "") + " "
+                + (row.catalogType ?? "")).lowercased()
+            for (rank, item) in items.enumerated() {
+                ingest(item, rank: rank,
+                       catalogHaystack: haystack)
+            }
         }
-        let recs = store.kidsFiltered(recommendations)
-        if !recs.isEmpty {
+        for (rank, item) in recommendations.enumerated() {
+            ingest(item, rank: rank, catalogHaystack: "",
+                   isRecommendation: true)
+        }
+        return store.kidsFiltered(
+            byKey.values.sorted { $0.order < $1.order }
+                .map(\.item))
+            .compactMap { kept in
+                byKey["\(kept.type.lowercased())|\(kept.id)"]
+            }
+    }
+
+    private static func metadataScore(
+        _ item: MetaPreview) -> Int {
+        var score = 0
+        if item.poster != nil { score += 2 }
+        if item.background != nil { score += 2 }
+        if item.description?.isEmpty == false { score += 1 }
+        if item.imdbRating != nil { score += 1 }
+        if item.yearValue != nil { score += 1 }
+        if item.genres?.isEmpty == false { score += 1 }
+        return score
+    }
+
+    private static func catalogIsPopular(
+        _ haystack: String) -> Bool {
+        ["popular", "trending", "رائج", "شائع",
+         "الأكثر مشاهدة", "الأكثر رواج", "شعبية"]
+            .contains { haystack.contains($0) }
+    }
+
+    private static func catalogIsNew(
+        _ haystack: String) -> Bool {
+        ["latest", "recent", "new ", "new_", "new-",
+         "now playing", "in theaters", "this week",
+         "جديد", "أحدث", "حديث"]
+            .contains { haystack.contains($0) }
+            || haystack.hasSuffix("new")
+    }
+
+    private static func catalogIsTop(
+        _ haystack: String) -> Bool {
+        if ["top rated", "top-rated", "top_rated", "best",
+            "imdbrating", "imdb rating", "highest rated",
+            "top 10", "top10", "أعلى تقييم", "الأفضل"]
+            .contains(where: { haystack.contains($0) }) {
+            return true
+        }
+        // A bare "top" token (Cinemeta's catalog id is
+        // literally "top"); substring alone would match
+        // unrelated words.
+        let tokens = haystack.split(
+            whereSeparator: { !$0.isLetter && !$0.isNumber })
+        return tokens.contains("top")
+    }
+
+    /// Editorial score for أفضل اختياراتنا: rating first,
+    /// then real artwork/synopsis, recency, and how the
+    /// add-ons themselves ranked the title.
+    private func pickScore(_ entry: PoolItem) -> Double {
+        var score = entry.rating * 10
+        if Self.isBannerWorthy(entry.item) { score += 15 }
+        if entry.item.poster != nil { score += 5 }
+        if entry.item.background != nil { score += 5 }
+        if let year = entry.item.yearValue {
+            score += Double(min(max(year - 2015, 0), 10))
+        }
+        if entry.popularRank != nil { score += 8 }
+        if entry.topRank != nil { score += 8 }
+        if entry.newRank != nil { score += 4 }
+        if entry.isRecommendation { score += 12 }
+        score += Double(max(0, 10 - entry.bestRank)) * 0.5
+        return score
+    }
+
+    private func curatedRows(
+        from pool: [PoolItem]) -> [DisplayRow] {
+        guard !pool.isEmpty else { return [] }
+        let series = pool.filter(\.isSeries)
+        let movies = pool.filter(\.isMovie)
+
+        func top10(_ entries: [PoolItem]) -> [PoolItem] {
+            // A top-rated catalog's own order is the ranking
+            // when one exists; otherwise rating decides.
+            let ranked = entries.sorted { a, b in
+                let aTop = a.topRank ?? Int.max
+                let bTop = b.topRank ?? Int.max
+                if aTop != bTop { return aTop < bTop }
+                if a.rating != b.rating {
+                    return a.rating > b.rating
+                }
+                return pickScore(a) > pickScore(b)
+            }
+            return Array(ranked.prefix(10))
+        }
+        let topSeries = top10(series)
+        let topMovies = top10(movies)
+        let topIDs = Set((topSeries + topMovies)
+            .map { "\($0.item.type.lowercased())|\($0.item.id)" })
+
+        // 1 — أفضل اختياراتنا: best-scored mix of series and
+        // movies, skipping the Top-10 titles when enough
+        // other strong titles exist so rows 1-3 do not just
+        // repeat each other.
+        func picks() -> [MetaPreview] {
+            var candidates = pool.sorted {
+                pickScore($0) > pickScore($1)
+            }
+            let withoutTop = candidates.filter {
+                !topIDs.contains(
+                    "\($0.item.type.lowercased())|\($0.item.id)")
+            }
+            if withoutTop.count >= 12 {
+                candidates = withoutTop
+            }
+            var pickedSeries = candidates.filter(\.isSeries)
+            var pickedMovies = candidates.filter(\.isMovie)
+            var result: [PoolItem] = []
+            // Alternate series/movie, stronger head first,
+            // so the row is a mix whenever both exist.
+            while result.count < 20,
+                  !pickedSeries.isEmpty
+                    || !pickedMovies.isEmpty {
+                let takeSeries: Bool
+                if pickedMovies.isEmpty {
+                    takeSeries = true
+                } else if pickedSeries.isEmpty {
+                    takeSeries = false
+                } else {
+                    takeSeries = pickScore(pickedSeries[0])
+                        >= pickScore(pickedMovies[0])
+                }
+                result.append(takeSeries
+                    ? pickedSeries.removeFirst()
+                    : pickedMovies.removeFirst())
+            }
+            return result.map(\.item)
+        }
+
+        func popular(_ entries: [PoolItem],
+                     excluding: Set<String>)
+            -> [MetaPreview] {
+            // Popular/trending catalog order when the add-ons
+            // declare one; otherwise catalog order itself
+            // (catalogs are popularity-sorted by convention).
+            var ranked = entries.sorted { a, b in
+                let aRank = a.popularRank ?? Int.max
+                let bRank = b.popularRank ?? Int.max
+                if aRank != bRank { return aRank < bRank }
+                if a.bestRank != b.bestRank {
+                    return a.bestRank < b.bestRank
+                }
+                return a.order < b.order
+            }
+            let withoutExcluded = ranked.filter {
+                !excluding.contains(
+                    "\($0.item.type.lowercased())|\($0.item.id)")
+            }
+            if withoutExcluded.count >= 8 {
+                ranked = withoutExcluded
+            }
+            return Array(ranked.prefix(30)).map(\.item)
+        }
+
+        func new(_ entries: [PoolItem],
+                 excluding: Set<String>) -> [MetaPreview] {
+            let fromNewCatalogs = entries
+                .filter { $0.newRank != nil }
+                .sorted {
+                    ($0.newRank ?? Int.max)
+                        < ($1.newRank ?? Int.max)
+                }
+            var ranked: [PoolItem]
+            if fromNewCatalogs.count >= 4 {
+                ranked = fromNewCatalogs
+            } else {
+                // Fallback: newest years in the pool. Recent
+                // only when enough recent titles exist —
+                // never label a 1998 title "جديد".
+                let currentYear = Calendar.current.component(
+                    .year, from: Date())
+                let byYear = entries
+                    .filter { $0.item.yearValue != nil }
+                    .sorted { a, b in
+                        let aYear = a.item.yearValue ?? 0
+                        let bYear = b.item.yearValue ?? 0
+                        if aYear != bYear {
+                            return aYear > bYear
+                        }
+                        return pickScore(a) > pickScore(b)
+                    }
+                let recent = byYear.filter {
+                    ($0.item.yearValue ?? 0)
+                        >= currentYear - 2
+                }
+                ranked = recent.count >= 6 ? recent : byYear
+            }
+            let withoutExcluded = ranked.filter {
+                !excluding.contains(
+                    "\($0.item.type.lowercased())|\($0.item.id)")
+            }
+            if withoutExcluded.count >= 8 {
+                ranked = withoutExcluded
+            }
+            return Array(ranked.prefix(30)).map(\.item)
+        }
+
+        let popularSeries = popular(series, excluding: topIDs)
+        let popularMovies = popular(movies, excluding: topIDs)
+        let popularIDs = Set((popularSeries + popularMovies)
+            .map { "\($0.type.lowercased())|\($0.id)" })
+
+        var rows: [DisplayRow] = []
+        func add(_ id: String, _ arabic: String,
+                 _ english: String, _ items: [MetaPreview],
+                 minimum: Int, ranked: Bool = false) {
+            guard items.count >= minimum else { return }
             rows.append(DisplayRow(
-                id: "row.trakt.recommendations",
-                title: store.tr("مقترح لك من Trakt",
-                                "Recommended by Trakt"),
-                items: recs))
+                id: id, title: store.tr(arabic, english),
+                items: items, ranked: ranked))
         }
+        // The fixed order. Empty/short rows are omitted;
+        // the relative order never changes.
+        add("curated.picks", "أفضل اختياراتنا",
+            "Our Top Picks", picks(), minimum: 3)
+        add("curated.topSeries", "أفضل ١٠ مسلسلات",
+            "Top 10 Series", topSeries.map(\.item),
+            minimum: 4, ranked: true)
+        add("curated.topMovies", "أفضل ١٠ أفلام",
+            "Top 10 Movies", topMovies.map(\.item),
+            minimum: 4, ranked: true)
+        add("curated.popularSeries", "مسلسلات رائجة",
+            "Popular Series", popularSeries, minimum: 3)
+        add("curated.popularMovies", "أفلام رائجة",
+            "Popular Movies", popularMovies, minimum: 3)
+        add("curated.newSeries", "مسلسلات جديدة",
+            "New Series",
+            new(series, excluding: popularIDs), minimum: 3)
+        add("curated.newMovies", "أفلام جديدة",
+            "New Movies",
+            new(movies, excluding: popularIDs), minimum: 3)
         return rows
+    }
+
+    // MARK: Streaming-platform collections (row 8)
+    //
+    // A platform is real here only when the add-ons say so:
+    // a catalog named/id'd for it, or a catalog extra
+    // (genre/provider/network/…) whose declared options
+    // include it — those are fetched with that extra in
+    // loadCatalogRows and land in platformExtraItems.
+    // Item metadata carries no network field, so nothing is
+    // guessed from genres or titles. With no platform data
+    // at all, the row shows the well-known platforms as
+    // honest fallback tiles (detected == false): pressing
+    // one explains that the add-ons expose no platform
+    // catalog/metadata, instead of showing invented series.
+
+    struct PlatformCollection: Identifiable, Hashable {
+        var id: String
+        var name: String
+        var series: [MetaPreview]
+        var movies: [MetaPreview]
+        /// False only for the honest-fallback tiles.
+        var detected: Bool
+    }
+
+    private struct PlatformDef {
+        var id: String
+        var name: String
+        var aliases: [String]
+    }
+
+    private static let platformDefs: [PlatformDef] = [
+        .init(id: "netflix", name: "Netflix",
+              aliases: ["netflix", "نتفليكس"]),
+        .init(id: "max", name: "Max",
+              aliases: ["hbo max", "hbo", "max"]),
+        .init(id: "apple", name: "Apple TV+",
+              aliases: ["apple tv", "appletv",
+                        "apple originals", "آبل"]),
+        .init(id: "disney", name: "Disney+",
+              aliases: ["disney", "ديزني"]),
+        .init(id: "prime", name: "Prime Video",
+              aliases: ["prime video", "amazon prime",
+                        "amazon", "برايم"]),
+        .init(id: "paramount", name: "Paramount+",
+              aliases: ["paramount"]),
+        .init(id: "hulu", name: "Hulu",
+              aliases: ["hulu"]),
+        .init(id: "peacock", name: "Peacock",
+              aliases: ["peacock"]),
+        .init(id: "shahid", name: "شاهد",
+              aliases: ["shahid", "شاهد"]),
+        .init(id: "osn", name: "OSN+",
+              aliases: ["osn", "أو إس إن"]),
+        .init(id: "starz", name: "STARZ",
+              aliases: ["starz"]),
+        .init(id: "showtime", name: "Showtime",
+              aliases: ["showtime"]),
+        .init(id: "amc", name: "AMC+",
+              aliases: ["amc"]),
+        .init(id: "crunchyroll", name: "Crunchyroll",
+              aliases: ["crunchyroll"]),
+    ]
+
+    /// Platforms named in a catalog title/id or an extra
+    /// option. Short aliases (max/osn/amc/hbo) must match a
+    /// whole token so "imax"/"maximum" never read as Max.
+    private static func platformIDs(
+        inCatalogText text: String) -> Set<String> {
+        let haystack = text.lowercased()
+        let tokens = Set(haystack.split(
+            whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map(String.init))
+        var result = Set<String>()
+        for def in platformDefs {
+            for alias in def.aliases {
+                let matched = alias.count <= 3
+                    ? tokens.contains(alias)
+                    : haystack.contains(alias)
+                if matched {
+                    result.insert(def.id)
+                    break
+                }
+            }
+        }
+        return result
+    }
+
+    private func platformCollections(
+        from pool: [PoolItem]) -> [PlatformCollection] {
+        var seriesByPlatform: [String: [MetaPreview]] = [:]
+        var moviesByPlatform: [String: [MetaPreview]] = [:]
+        func ingest(_ item: MetaPreview,
+                    platformID: String) {
+            guard !Self.isUtilityEntry(item) else { return }
+            switch item.type.lowercased() {
+            case "series", "tv", "show":
+                seriesByPlatform[platformID, default: []]
+                    .append(item)
+            case "movie", "film":
+                moviesByPlatform[platformID, default: []]
+                    .append(item)
+            default:
+                break
+            }
+        }
+        for entry in pool {
+            for platformID in entry.platformIDs {
+                ingest(entry.item, platformID: platformID)
+            }
+        }
+        for (platformID, items) in platformExtraItems {
+            for item in items {
+                ingest(item, platformID: platformID)
+            }
+        }
+        func cleaned(_ items: [MetaPreview])
+            -> [MetaPreview] {
+            var seen = Set<String>()
+            return Array(store.kidsFiltered(items).filter {
+                seen.insert(
+                    "\($0.type.lowercased())|\($0.id)")
+                    .inserted
+            }.prefix(60))
+        }
+        let detected = Self.platformDefs.compactMap {
+            def -> PlatformCollection? in
+            let series = cleaned(
+                seriesByPlatform[def.id] ?? [])
+            let movies = cleaned(
+                moviesByPlatform[def.id] ?? [])
+            guard !series.isEmpty || !movies.isEmpty
+            else { return nil }
+            return PlatformCollection(
+                id: def.id, name: def.name,
+                series: series, movies: movies,
+                detected: true)
+        }.sorted {
+            if $0.series.count != $1.series.count {
+                return $0.series.count > $1.series.count
+            }
+            return $0.movies.count > $1.movies.count
+        }
+        if !detected.isEmpty { return detected }
+        // Honest fallback, only once real catalog content
+        // exists (an empty Home shows its empty state, not
+        // a row of platform logos over nothing).
+        guard !pool.isEmpty else { return [] }
+        let fallbackIDs = ["netflix", "max", "apple",
+                           "disney", "prime", "shahid",
+                           "osn", "paramount"]
+        return Self.platformDefs
+            .filter { fallbackIDs.contains($0.id) }
+            .map {
+                PlatformCollection(
+                    id: $0.id, name: $0.name,
+                    series: [], movies: [], detected: false)
+            }
     }
 
     private var visibleRows: [HomeRowConfig] {
@@ -200,8 +749,19 @@ struct HomeView: View {
 
     private func refreshHeroCandidates() {
         let fresh = computeHeroCandidates()
-        if fresh.map(\.id) != cachedHeroCandidates.map(\.id) {
-            cachedHeroCandidates = fresh
+        guard fresh.map(\.id)
+                != cachedHeroCandidates.map(\.id)
+        else { return }
+        // Keep showing the same title across a catalog
+        // refresh: swapping the banner (and its focusable
+        // link identity) under the cursor dropped focus to
+        // nil intermittently while rows were still loading.
+        let currentID = displayedHero?.id
+        cachedHeroCandidates = fresh
+        if let currentID,
+           let index = fresh.firstIndex(
+               where: { $0.id == currentID }) {
+            heroIndex = index
         }
     }
 
@@ -263,8 +823,15 @@ struct HomeView: View {
               description.count >= 30,
               description.lowercased() != item.name.lowercased()
         else { return false }
-        // Utility/junk entries («Delete all files» and kin):
-        // matched against name + id, English and Arabic.
+        return !isUtilityEntry(item)
+    }
+
+    /// Utility/junk entries («Delete all files» and kin)
+    /// injected into catalogs: matched against name + id,
+    /// English and Arabic. Never banner, row, or platform
+    /// material.
+    private static func isUtilityEntry(
+        _ item: MetaPreview) -> Bool {
         let haystack = (item.name + " " + item.id).lowercased()
         let utilityMarkers = [
             "delete", "remove all", "clear cache", "clear all",
@@ -274,7 +841,7 @@ struct HomeView: View {
             "حذف", "مسح", "إعدادات", "اعدادات", "تسجيل الدخول",
             "تحديث الإضافة", "كل الملفات",
         ]
-        return !utilityMarkers.contains { haystack.contains($0) }
+        return utilityMarkers.contains { haystack.contains($0) }
     }
 
     private static func hasArabic(_ text: String?) -> Bool {
@@ -340,42 +907,57 @@ struct HomeView: View {
                     .padding(.top, 60)
                     .padding(.bottom, 60)
             } else {
+                ScrollViewReader { scrollProxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 36) {
                         if let hero = displayedHero {
                             heroBanner(hero)
+                                .zIndex(0)
                         }
-                        if displayRows.isEmpty {
+                        if displayRows.isEmpty
+                            && platformCollections.isEmpty {
                             // No rows yet (loading) or none at
                             // all: Tonight stays reachable at
                             // the top instead of vanishing.
                             tonightButton
                         }
-                        ForEach(Array(displayRows.enumerated()),
-                                id: \.element.id) { index, row in
+                        // Rows 1-7, fixed order. The first
+                        // row sits at its natural layout
+                        // position (title y=740, posters
+                        // ~y=824) over the banner artwork,
+                        // which overflows its 704-tall
+                        // container behind it — no negative
+                        // padding, so the LazyVStack always
+                        // materializes the row banner-down
+                        // targets (the intermittent stuck
+                        // banner).
+                        ForEach(displayRows) { row in
                             HomePosterRow(
                                 rowID: row.id,
                                 title: row.title,
                                 items: row.items,
+                                ranked: row.ranked,
                                 focus: $focus)
-                            // First row overlaps the banner's
-                            // bottom quarter: banner is 1080
-                            // tall, row top lands at y=740 and
-                            // its posters at ~y=824, over the
-                            // artwork (which runs behind them
-                            // to the bottom edge, uncut).
-                            .padding(.top, index == 0
-                                     && displayedHero != nil
-                                     ? -376 : 0)
-                            if index == 0 {
-                                // Below the first row, never
-                                // between banner and posters:
-                                // banner-down goes straight to
-                                // the first poster.
-                                tonightButton
-                            }
+                            .id(row.id)
+                            .zIndex(1)
                         }
-                        if let loadError, displayRows.isEmpty {
+                        // Row 8: streaming-platform
+                        // collections.
+                        if !platformCollections.isEmpty {
+                            platformRow
+                                .zIndex(1)
+                        }
+                        if !displayRows.isEmpty
+                            || !platformCollections.isEmpty {
+                            // Below row 8, never between the
+                            // banner and the first posters:
+                            // banner-down goes straight to
+                            // the first poster, and the 1-8
+                            // order stays uninterrupted.
+                            tonightButton
+                        }
+                        if let loadError, displayRows.isEmpty,
+                           platformCollections.isEmpty {
                             Text(loadError)
                                 .font(WamdaTypography.font(
                                     store.settings, size: 27))
@@ -391,6 +973,7 @@ struct HomeView: View {
                                 .padding(.vertical, 60)
                         } else if catalogsLoadedOnce
                             && displayRows.isEmpty
+                            && platformCollections.isEmpty
                             && recommendations.isEmpty {
                             emptyCatalogState
                         }
@@ -404,10 +987,35 @@ struct HomeView: View {
                              ? noHeroTopPadding : 0)
                     .padding(.bottom, 60)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    // Scroll offset for the chrome fade:
+                    // content minY goes negative as Home
+                    // scrolls past the banner.
+                    .background(GeometryReader { geo in
+                        Color.clear.preference(
+                            key: HomeScrollOffsetKey.self,
+                            value: geo.frame(
+                                in: .named("wamdaHomeScroll"))
+                                .minY)
+                    })
+                }
+                .coordinateSpace(name: "wamdaHomeScroll")
+                .onPreferenceChange(HomeScrollOffsetKey.self) {
+                    updateChromeFaded(scrollOffset: $0)
                 }
                 // Banner artwork runs edge-to-edge under the
                 // chrome; rows/text carry their own insets.
                 .ignoresSafeArea()
+                .onChange(of: scrollToRowToken) { _, _ in
+                    // Banner-down retry: materialize the
+                    // first row before re-assigning focus.
+                    if let scrollToRowID {
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            scrollProxy.scrollTo(
+                                scrollToRowID, anchor: .top)
+                        }
+                    }
+                }
+                }
             }
         }
         .task(id: catalogLoadSignature) {
@@ -438,6 +1046,8 @@ struct HomeView: View {
             await loadRecommendations()
         }
         .onAppear {
+            homeVisible = true
+            refreshCuratedRows()
             // Detail-return restore: land back on the exact
             // poster/banner that was opened (focus scrolls
             // the page and the row back to it). Once only —
@@ -477,26 +1087,44 @@ struct HomeView: View {
         }
         .onChange(of: rowItems) { _, _ in
             refreshHeroCandidates()
+            refreshCuratedRows()
         }
         .onChange(of: recommendations) { _, _ in
             refreshHeroCandidates()
+            refreshCuratedRows()
+        }
+        .onChange(of: platformExtraItems) { _, _ in
+            refreshCuratedRows()
         }
         .onChange(of: store.settings.language) { _, _ in
             refreshHeroCandidates()
+            refreshCuratedRows()
+        }
+        .onChange(of: store.activeProfileID) { _, _ in
+            refreshCuratedRows()
         }
         .onDisappear {
             // Pushed page (or section switch, which destroys
             // this view anyway): remember where focus was.
+            homeVisible = false
             awaitingReturn = lastHomeFocus != nil
+            // The detail page / next section gets its chrome
+            // back; returning to a deep Home row re-fades it
+            // via the focus/scroll reports.
+            chromeFaded = false
             stopPreview()
         }
         .onChange(of: focus) { _, newFocus in
             if let newFocus {
+                chromeOwnsFocus = false
                 lastHomeFocus = newFocus
                 // Single owner: RootView resigns chrome
                 // focus now that Home holds it.
                 NotificationCenter.default.post(
                     name: .wamdaHomeClaimedFocus, object: nil)
+                updateChromeFaded(for: newFocus)
+            } else {
+                scheduleFocusWatchdog()
             }
             if newFocus == .banner {
                 // Resting on the banner previews its trailer.
@@ -518,7 +1146,10 @@ struct HomeView: View {
         }
         .onReceive(NotificationCenter.default.publisher(
             for: .wamdaResignHomeFocus)) { _ in
-            // Chrome / launch picker took focus.
+            // Chrome / launch picker took focus. Marking
+            // chrome as the owner keeps the focus-loss
+            // watchdog from yanking focus back into Home.
+            chromeOwnsFocus = true
             if focus != nil {
                 focus = nil
             }
@@ -537,6 +1168,37 @@ struct HomeView: View {
         }
         .sheet(isPresented: $showTonight) {
             TonightView().environmentObject(store)
+        }
+        .onChange(of: showTonight) { _, shown in
+            // Sheet dismissal can drop focus to nil; land
+            // back on Tonight instead of stranding arrows.
+            if !shown, focus == nil, homeVisible,
+               !chromeOwnsFocus {
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.25) {
+                    if focus == nil, homeVisible {
+                        focus = .tonight
+                    }
+                }
+            }
+        }
+        .sheet(item: $selectedPlatform) { platform in
+            PlatformSeriesSheet(platform: platform)
+                .environmentObject(store)
+        }
+        .onChange(of: selectedPlatform?.id) { _, platformID in
+            if platformID == nil, focus == nil, homeVisible,
+               !chromeOwnsFocus,
+               let lastHomeFocus,
+               case .platform = lastHomeFocus {
+                let target = lastHomeFocus
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.25) {
+                    if focus == nil, homeVisible {
+                        focus = target
+                    }
+                }
+            }
         }
     }
 
@@ -601,6 +1263,66 @@ struct HomeView: View {
         }
         .padding(.leading, 90 + leadingChromeInset)
         .padding(.trailing, 90)
+    }
+
+    /// Row 8: streaming-platform collections. Animated
+    /// tiles (moving poster artwork + shine, paused under
+    /// Reduce Motion); the row itself focus-scrolls natively
+    /// like every Home row, so tiles never slide out from
+    /// under the cursor. Pressing a tile opens that
+    /// platform's series (PlatformSeriesSheet), or the
+    /// honest no-data explanation for fallback tiles.
+    private var platformRow: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Text(store.tr("مجموعات المنصات",
+                          "Streaming Collections"))
+                .font(WamdaTypography.font(
+                    store.settings,
+                    size: WamdaMetrics.rowTitleSize,
+                    weight: .bold))
+                .foregroundColor(store.palette.primaryText)
+                .shadow(color: .black.opacity(0.45),
+                        radius: 8, y: 2)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, 90 + leadingChromeInset)
+                .padding(.trailing, 90)
+                .frame(maxWidth: .infinity,
+                       alignment: .leading)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 32) {
+                    ForEach(platformCollections) { platform in
+                        Button {
+                            selectedPlatform = platform
+                        } label: {
+                            PlatformTile(platform: platform)
+                        }
+                        .buttonStyle(
+                            WamdaScaleFocusButtonStyle(
+                                scale: 1.05,
+                                glassBorder: false))
+                        .focused($focus, equals: .platform(
+                            id: platform.id))
+                        .accessibilityLabel(platform.name)
+                    }
+                }
+                .padding(.leading, 90
+                         + (store.settings.language
+                                .layoutDirection
+                                == .rightToLeft
+                            ? 0 : leadingChromeInset))
+                .padding(.trailing, 90
+                         + (store.settings.language
+                                .layoutDirection
+                                == .rightToLeft
+                            ? leadingChromeInset : 0))
+                .padding(.vertical, 18)
+            }
+            .environment(\.layoutDirection, .leftToRight)
+            .frame(maxWidth: .infinity)
+            .focusSection()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// «وش أشوف الليلة؟» — centered frosted-glass pill, same
@@ -699,6 +1421,11 @@ struct HomeView: View {
             .frame(height: 1080)
             .allowsHitTesting(false)
             .animation(.easeInOut(duration: 0.8), value: meta.id)
+            // Artwork is 1080 tall inside a 704-tall stack
+            // slot: it overflows, unclipped, behind the
+            // first poster row (which therefore sits at its
+            // natural layout position and always
+            // materializes — see the header note).
 
             NavigationLink(value: meta) {
                 heroInfo(meta)
@@ -747,7 +1474,7 @@ struct HomeView: View {
             .accessibilityLabel(meta.name)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 1080)
+        .frame(height: 704)
     }
 
     /// Banner title / meta / synopsis / actions, ending above
@@ -925,6 +1652,64 @@ struct HomeView: View {
         store.settings.navigationStyle == .sidebar ? 60 : 168
     }
 
+    /// Chrome fade from scroll position, with hysteresis so
+    /// the bar never flickers at the threshold: fade out
+    /// once Home has scrolled well past the banner, back in
+    /// near the top. RootView owns the actual opacity (and
+    /// never fades while chrome holds focus).
+    private func updateChromeFaded(scrollOffset: CGFloat) {
+        if scrollOffset < -520 {
+            if !chromeFaded { chromeFaded = true }
+        } else if scrollOffset > -300 {
+            if chromeFaded { chromeFaded = false }
+        }
+    }
+
+    /// Focus-based backup for the same fade (detail-return
+    /// to a deep row, programmatic focus): banner and the
+    /// first row keep the chrome, anything deeper fades it.
+    private func updateChromeFaded(for target: HomeFocus) {
+        switch target {
+        case .banner, .onboarding, .retry:
+            chromeFaded = false
+        case .tonight, .platform:
+            chromeFaded = true
+        case .poster(let rowID, _):
+            let index = displayRows.firstIndex {
+                $0.id == rowID
+            } ?? 0
+            chromeFaded = index >= 1
+        }
+    }
+
+    /// Focus fell to nil while Home is on screen. If chrome
+    /// legitimately took it, the resign notification marks
+    /// chromeOwnsFocus within the same runloop and this
+    /// does nothing. Otherwise the assignment was dropped
+    /// (hero identity change mid-load, lazy-row churn —
+    /// the intermittent dead-arrows state): restore the
+    /// last Home focus, validated against what is on
+    /// screen now. Sheets, the launch picker/splash, and
+    /// pushed pages all suppress it.
+    private func scheduleFocusWatchdog() {
+        focusWatchdogToken += 1
+        let token = focusWatchdogToken
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.4) {
+            guard token == focusWatchdogToken,
+                  focus == nil, homeVisible,
+                  !chromeOwnsFocus, !focusBlocked,
+                  !showTonight, selectedPlatform == nil,
+                  !awaitingReturn,
+                  store.enabledAddons.isEmpty == false
+            else { return }
+            focus = validatedRestoreTarget()
+                ?? (displayedHero != nil
+                    ? .banner
+                    : (firstPosterFocus() ?? .tonight))
+        }
+    }
+
     /// Default focus: launch (or splash finish) lands on the
     /// banner; with no banner, on the first poster; with no
     /// content, on Tonight/retry/onboarding. Claimed once
@@ -957,6 +1742,9 @@ struct HomeView: View {
                 ? HomeFocus.poster(rowID: firstRow.id,
                                    itemID: firstItem.id)
                 : nil
+        } else if catalogsLoadedOnce,
+                  let platform = platformCollections.first {
+            target = .platform(id: platform.id)
         } else if catalogsLoadedOnce {
             target = .retry
         } else {
@@ -1012,6 +1800,12 @@ struct HomeView: View {
                 ? .poster(rowID: rowID, itemID: itemID)
                 : (displayedHero != nil
                    ? .banner : firstPosterFocus())
+        case .platform(let platformID):
+            return platformCollections.contains {
+                $0.id == platformID
+            } ? lastHomeFocus
+              : (displayedHero != nil
+                 ? .banner : firstPosterFocus())
         case .tonight, .onboarding, .retry:
             return lastHomeFocus
         case nil:
@@ -1054,13 +1848,48 @@ struct HomeView: View {
             // Resign Home focus before the chrome claims
             // it; two non-nil FocusStates fought and focus
             // snapped back (indicator stuck on الرئيسية).
+            chromeOwnsFocus = true
             focus = nil
             NotificationCenter.default.post(
                 name: .wamdaFocusChrome, object: nil)
         case .down:
-            focus = firstPosterFocus() ?? .tonight
+            moveDownFromBanner(attempt: 0)
         @unknown default:
             break
+        }
+    }
+
+    /// Banner-down, verified: the move command is consumed
+    /// by the banner, so a dropped focus assignment (first
+    /// row not yet materialized during catalog load) used
+    /// to strand the user on the banner with dead Down.
+    /// Assign, check it stuck, and on failure scroll the
+    /// first row into existence and retry — bounded, and
+    /// only while focus is still on the banner or nil, so
+    /// a user move in between is never yanked back.
+    private func moveDownFromBanner(attempt: Int) {
+        let target = firstPosterFocus()
+            ?? platformCollections.first.map {
+                HomeFocus.platform(id: $0.id)
+            }
+            ?? .tonight
+        if attempt >= 1, let firstRow = displayRows.first {
+            scrollToRowID = firstRow.id
+            scrollToRowToken += 1
+        }
+        focus = target
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.18) {
+            guard focus == .banner || focus == nil,
+                  homeVisible, !chromeOwnsFocus
+            else { return }
+            if attempt < 4 {
+                moveDownFromBanner(attempt: attempt + 1)
+            } else if focus != .tonight {
+                // Last resort: Tonight is always in the
+                // hierarchy, so Down always lands somewhere.
+                focus = .tonight
+            }
         }
     }
 
@@ -1166,21 +1995,6 @@ struct HomeView: View {
                 .foregroundColor(store.palette.primaryText)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 980, alignment: .leading)
-        }
-    }
-
-    private func rowTitle(_ row: HomeRowConfig) -> String {
-        switch row.kind {
-        case .continueWatching: return store.tr("أكمل المشاهدة", "Continue Watching")
-        case .library: return store.tr("قائمتي", "My List")
-        case .smartTopRated:
-            return store.tr("أعلى تقييم في قائمتي",
-                            "Highest Rated in My List")
-        case .smartUnwatched:
-            return store.tr("لم أشاهده بعد", "Not Watched Yet")
-        case .smartNewThisWeek:
-            return store.tr("جديد هذا الأسبوع", "New This Week")
-        case .catalog, .collection: return row.title
         }
     }
 
@@ -1417,7 +2231,133 @@ struct HomeView: View {
                 }
             }
         }
+        await fetchPlatformCatalogs(generation: generation)
+        guard !Task.isCancelled,
+              generation == catalogLoadGeneration else {
+            return
+        }
         publishCatalogItems()
+    }
+
+    /// Platform collections from manifest-declared extras:
+    /// a catalog whose extra options include a platform
+    /// (genre/provider/network = "Netflix" and kin) is
+    /// fetched with exactly that declared extra — the
+    /// protocol-correct way to ask an add-on for a
+    /// platform's titles. Catalogs NAMED for a platform
+    /// already arrive through the normal pool; a named
+    /// catalog that requires an extra (so the pool skipped
+    /// it) gets one bare attempt here. Series catalogs
+    /// first, bounded jobs, published only by the newest
+    /// load generation. No matches = no fetch, and the
+    /// platform row shows its honest fallback tiles.
+    private func fetchPlatformCatalogs(
+        generation: Int) async {
+        struct Job {
+            var platformID: String
+            var addon: InstalledAddon
+            var type: String
+            var catalogID: String
+            var extra: [String: String]
+            var isSeries: Bool
+        }
+        var jobs: [Job] = []
+        var seen = Set<String>()
+        for addon in store.enabledAddons {
+            for catalog in addon.manifest.catalogs ?? [] {
+                let type = catalog.type.lowercased()
+                guard ["series", "tv", "show",
+                       "movie", "film"].contains(type)
+                else { continue }
+                let isSeries = type != "movie"
+                    && type != "film"
+                for extra in catalog.extra ?? [] {
+                    for option in extra.options ?? [] {
+                        for platformID in Self.platformIDs(
+                            inCatalogText: option) {
+                            let key = "\(addon.manifestURL)"
+                                + "|\(catalog.type)"
+                                + "|\(catalog.id)"
+                                + "|\(extra.name)=\(option)"
+                            guard seen.insert(key).inserted
+                            else { continue }
+                            jobs.append(Job(
+                                platformID: platformID,
+                                addon: addon,
+                                type: catalog.type,
+                                catalogID: catalog.id,
+                                extra: [extra.name: option],
+                                isSeries: isSeries))
+                        }
+                    }
+                }
+                // Named for a platform but not bare-loadable
+                // (required extra): one bare attempt.
+                let requiresExtra = catalog.extra?.contains {
+                    $0.isRequired == true
+                } ?? false
+                if requiresExtra {
+                    let haystack = ((catalog.name ?? "")
+                        + " " + catalog.id).lowercased()
+                    for platformID in Self.platformIDs(
+                        inCatalogText: haystack) {
+                        let key = "\(addon.manifestURL)"
+                            + "|\(catalog.type)|\(catalog.id)"
+                            + "|bare"
+                        guard seen.insert(key).inserted
+                        else { continue }
+                        jobs.append(Job(
+                            platformID: platformID,
+                            addon: addon, type: catalog.type,
+                            catalogID: catalog.id, extra: [:],
+                            isSeries: isSeries))
+                    }
+                }
+            }
+        }
+        jobs.sort { $0.isSeries && !$1.isSeries }
+        jobs = Array(jobs.prefix(24))
+        guard !jobs.isEmpty else {
+            if generation == catalogLoadGeneration {
+                platformExtraItems = [:]
+            }
+            return
+        }
+        let client = AddonClient(
+            preferredLanguage:
+                store.settings.language == .arabic
+                    ? "ar" : "en")
+        var collected: [String: [MetaPreview]] = [:]
+        await withTaskGroup(
+            of: (String, [MetaPreview]).self) { group in
+            var iterator = jobs.makeIterator()
+            func enqueueNext() {
+                guard let job = iterator.next() else { return }
+                group.addTask {
+                    let items = (try? await client.catalog(
+                        addon: job.addon, type: job.type,
+                        catalogID: job.catalogID,
+                        extra: job.extra)) ?? []
+                    return (job.platformID,
+                            Array(items.prefix(60)))
+                }
+            }
+            for _ in 0..<min(4, jobs.count) { enqueueNext() }
+            for await (platformID, items) in group {
+                if Task.isCancelled
+                    || generation != catalogLoadGeneration {
+                    group.cancelAll()
+                    break
+                }
+                collected[platformID, default: []]
+                    .append(contentsOf: items)
+                enqueueNext()
+            }
+        }
+        guard !Task.isCancelled,
+              generation == catalogLoadGeneration
+        else { return }
+        platformExtraItems = collected
     }
 
     /// Rows for every bare-loadable catalog of every enabled
@@ -1546,12 +2486,16 @@ private struct HomePosterRow: View {
     let rowID: String
     let title: String
     let items: [MetaPreview]
+    /// Top-10 rows: rank number over each poster's corner.
+    var ranked: Bool = false
     @FocusState.Binding var focus: HomeView.HomeFocus?
 
     init(rowID: String, title: String, items: [MetaPreview],
+         ranked: Bool = false,
          focus: FocusState<HomeView.HomeFocus?>.Binding) {
         self.rowID = rowID
         self.title = title
+        self.ranked = ranked
         // Stable, unique IDs: add-on catalogs sometimes repeat
         // a title; duplicate ForEach IDs cause disappearing
         // cells and focus jumps, so de-duplicate once here.
@@ -1582,12 +2526,31 @@ private struct HomePosterRow: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top,
                            spacing: WamdaMetrics.itemSpacing) {
-                    ForEach(items) { meta in
+                    ForEach(Array(items.enumerated()),
+                            id: \.element.id) { index, meta in
                         NavigationLink(value: meta) {
                             // No morph (item 3): the focused
                             // poster stays a full portrait
                             // poster, scale + glass only.
                             PosterCard(meta: meta)
+                                .overlay(alignment: .bottomLeading) {
+                                    if ranked {
+                                        Text(rankLabel(index + 1))
+                                            .font(WamdaTypography
+                                                .displayFont(
+                                                    store.settings,
+                                                    size: 92,
+                                                    weight: .bold))
+                                            .foregroundColor(.white)
+                                            .shadow(
+                                                color: .black
+                                                    .opacity(0.85),
+                                                radius: 6, y: 3)
+                                            .padding(.leading, 10)
+                                            .padding(.bottom, 34)
+                                            .allowsHitTesting(false)
+                                    }
+                                }
                         }
                         .buttonStyle(
                             WamdaScaleFocusButtonStyle(
@@ -1621,5 +2584,270 @@ private struct HomePosterRow: View {
 
     private var isRTL: Bool {
         store.settings.language.layoutDirection == .rightToLeft
+    }
+
+    /// Rank in Arabic-Indic digits (١…١٠) in Arabic UI,
+    /// matching the أفضل ١٠ row titles.
+    private func rankLabel(_ rank: Int) -> String {
+        guard store.settings.language == .arabic
+        else { return "\(rank)" }
+        let digits = ["٠", "١", "٢", "٣", "٤",
+                      "٥", "٦", "٧", "٨", "٩"]
+        return String(rank).compactMap {
+            $0.wholeNumberValue.map { digits[$0] }
+        }.joined()
+    }
+}
+
+/// Home scroll offset (content minY) for the chrome fade.
+private struct HomeScrollOffsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat,
+                       nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+/// One streaming-platform tile (Home row 8): the platform's
+/// own series artwork slowly drifting (Ken Burns) under a
+/// moving shine and the platform name, so the row feels
+/// alive without sliding focusable tiles around. Fallback
+/// tiles (no platform data from the add-ons) keep the same
+/// animated treatment over a brand-tinted gradient.
+/// Snowy-glass focus border/glow like everywhere on Home.
+private struct PlatformTile: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.accessibilityReduceMotion)
+    private var reduceMotion
+    let platform: HomeView.PlatformCollection
+    @State private var drifting = false
+
+    private var artwork: MetaPreview? {
+        platform.series.first { $0.background != nil }
+            ?? platform.series.first
+            ?? platform.movies.first
+    }
+
+    private var tint: Color {
+        switch platform.id {
+        case "netflix": return Color(red: 0.72, green: 0.05,
+                                     blue: 0.08)
+        case "max": return Color(red: 0.10, green: 0.16,
+                                 blue: 0.72)
+        case "apple": return Color(red: 0.16, green: 0.16,
+                                   blue: 0.20)
+        case "disney": return Color(red: 0.05, green: 0.18,
+                                    blue: 0.55)
+        case "prime": return Color(red: 0.02, green: 0.42,
+                                   blue: 0.62)
+        case "shahid": return Color(red: 0.00, green: 0.48,
+                                    blue: 0.42)
+        case "osn": return Color(red: 0.42, green: 0.10,
+                                 blue: 0.62)
+        case "paramount": return Color(red: 0.02, green: 0.28,
+                                       blue: 0.72)
+        default: return Color(red: 0.22, green: 0.22,
+                              blue: 0.30)
+        }
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            if let artwork {
+                PosterImage(
+                    urlString: artwork.background
+                        ?? artwork.poster,
+                    title: platform.name, kind: .backdrop,
+                    fallbackURLString: artwork.poster,
+                    maxPixelSize: 900)
+                    .frame(width: 440, height: 250)
+                    .scaleEffect(drifting && !reduceMotion
+                                 ? 1.14 : 1.02)
+                    .offset(x: drifting && !reduceMotion
+                            ? -14 : 14,
+                            y: drifting && !reduceMotion
+                            ? -6 : 6)
+            } else {
+                // Static gradient (gradient points do not
+                // animate); the shine sweep above it is the
+                // moving part on fallback tiles.
+                LinearGradient(
+                    colors: [tint,
+                             tint.opacity(0.35),
+                             Color.black.opacity(0.85)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing)
+                    .frame(width: 440, height: 250)
+            }
+            LinearGradient(
+                colors: [.clear,
+                         Color.black.opacity(0.82)],
+                startPoint: .center, endPoint: .bottom)
+                .frame(width: 440, height: 250)
+            // Moving shine sweep.
+            LinearGradient(
+                colors: [.clear,
+                         Color.white.opacity(0.16),
+                         .clear],
+                startPoint: .leading, endPoint: .trailing)
+                .frame(width: 220, height: 250)
+                .rotationEffect(.degrees(18))
+                .offset(x: drifting && !reduceMotion
+                        ? 330 : -330)
+                .allowsHitTesting(false)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(platform.name)
+                    .font(WamdaTypography.displayFont(
+                        store.settings, size: 44,
+                        weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Text(platform.detected
+                     ? store.tr(
+                        "مسلسلات المنصة",
+                        "Series on this platform")
+                     : store.tr(
+                        "لا بيانات منصة من إضافاتك",
+                        "No platform data from your add-ons"))
+                    .font(WamdaTypography.font(
+                        store.settings, size: 24,
+                        weight: .semibold))
+                    .foregroundColor(
+                        Color.white.opacity(0.85))
+                    .lineLimit(1)
+            }
+            .padding(.leading, 28)
+            .padding(.trailing, 28)
+            .padding(.bottom, 24)
+            .frame(width: 440, alignment: .leading)
+        }
+        .frame(width: 440, height: 250)
+        .clipShape(RoundedRectangle(
+            cornerRadius: 24, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24,
+                             style: .continuous)
+                .stroke(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(
+                                isFocused ? 0.95 : 0.22),
+                            store.palette.focusRingColor
+                                .opacity(isFocused
+                                         ? 0.85 : 0.10)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing),
+                    lineWidth: isFocused
+                        ? store.palette.focusBorderWidth
+                        : 1.5))
+        .shadow(color: isFocused
+                ? store.palette.focusGlowColor
+                : Color.black.opacity(0.35),
+                radius: isFocused ? 20 : 12, y: 5)
+        .animation(.easeOut(duration: 0.2), value: isFocused)
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(.easeInOut(duration: 7)
+                .repeatForever(autoreverses: true)) {
+                drifting = true
+            }
+        }
+    }
+}
+
+/// Pressing a platform tile: that platform's series as a
+/// poster grid (movies below, labelled, only when the
+/// add-ons returned them too). Fallback tiles get the
+/// honest explanation instead of invented titles. Posters
+/// open the normal detail page; Menu dismisses the sheet.
+private struct PlatformSeriesSheet: View {
+    @EnvironmentObject private var store: AppStore
+    let platform: HomeView.PlatformCollection
+
+    private let columns = [
+        GridItem(.adaptive(minimum: 260, maximum: 300),
+                 spacing: 32)
+    ]
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 36) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(platform.name)
+                            .font(WamdaTypography.displayFont(
+                                store.settings, size: 60,
+                                weight: .bold))
+                            .foregroundColor(
+                                store.palette.primaryText)
+                            .lineLimit(1)
+                        Text(subtitle)
+                            .font(WamdaTypography.font(
+                                store.settings, size: 28))
+                            .foregroundColor(
+                                store.palette.secondaryText)
+                            .lineLimit(4)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                    }
+                    if !platform.series.isEmpty {
+                        grid(platform.series)
+                    }
+                    if !platform.movies.isEmpty {
+                        Text(store.tr("أفلام المنصة",
+                                      "Movies on this platform"))
+                            .font(WamdaTypography.font(
+                                store.settings,
+                                size: WamdaMetrics.rowTitleSize,
+                                weight: .bold))
+                            .foregroundColor(
+                                store.palette.primaryText)
+                            .lineLimit(1)
+                        grid(platform.movies)
+                    }
+                }
+                .padding(.horizontal, 90)
+                .padding(.vertical, 60)
+                .frame(maxWidth: .infinity,
+                       alignment: .leading)
+            }
+            .background(store.palette.background
+                .ignoresSafeArea())
+            .navigationDestination(for: MetaPreview.self) {
+                meta in
+                DetailView(preview: meta)
+            }
+        }
+    }
+
+    private var subtitle: String {
+        if !platform.detected {
+            return store.tr(
+                "إضافاتك الحالية لا تعرض كتالوجًا أو بيانات لهذه المنصة، فلا توجد مسلسلات مؤكدة لعرضها هنا. أضف إضافة بيانات تعرض كتالوجات المنصات (مثل Netflix) وستظهر مسلسلاتها هنا تلقائيًا.",
+                "Your current add-ons expose no catalog or metadata for this platform, so there are no confirmed series to show. Add a metadata add-on that declares platform catalogs (e.g. Netflix) and its series will appear here automatically.")
+        }
+        if platform.series.isEmpty {
+            return store.tr(
+                "إضافاتك أعادت أفلامًا لهذه المنصة فقط، بدون مسلسلات.",
+                "Your add-ons returned movies for this platform only, no series.")
+        }
+        return store.tr("مسلسلات المنصة من كتالوجات إضافاتك",
+                        "Series from your add-ons' catalogs")
+    }
+
+    private func grid(_ items: [MetaPreview]) -> some View {
+        LazyVGrid(columns: columns, alignment: .leading,
+                  spacing: 36) {
+            ForEach(items) { meta in
+                NavigationLink(value: meta) {
+                    PosterCard(meta: meta)
+                }
+                .buttonStyle(WamdaScaleFocusButtonStyle(
+                    scale: 1.06, glassBorder: false))
+            }
+        }
+        .focusSection()
     }
 }

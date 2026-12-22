@@ -116,6 +116,7 @@ enum CalendarService {
         // Bounded-concurrency meta fetch (6 at a time) instead of
         // 30 sequential round-trips freezing the screen.
         let addons = store.enabledAddons
+        let client = store.addonClient
         let addonEntries = await withTaskGroup(
             of: [CalendarEntry].self) { group in
             var collected: [CalendarEntry] = []
@@ -125,6 +126,7 @@ enum CalendarService {
                 nextIndex += 1
                 group.addTask {
                     await localEntries(for: item, addons: addons,
+                                       client: client,
                                        now: now, horizon: horizon)
                 }
             }
@@ -135,6 +137,7 @@ enum CalendarService {
                     nextIndex += 1
                     group.addTask {
                         await localEntries(for: item, addons: addons,
+                                       client: client,
                                            now: now, horizon: horizon)
                     }
                 }
@@ -179,8 +182,8 @@ enum CalendarService {
     private static func localEntries(
         for item: MediaCollection.Item,
         addons: [InstalledAddon],
+        client: AddonClient,
         now: Date, horizon: Date) async -> [CalendarEntry] {
-        let client = AddonClient()
         var detail: MetaDetail?
         for addon in addons {
             guard let resource = addon.manifest.resource(named: "meta"),

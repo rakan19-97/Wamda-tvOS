@@ -1076,8 +1076,13 @@ struct RatingsChipsRow: View {
 
 struct ScreensaverPostersView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.accessibilityReduceMotion)
+    private var reduceMotion
     var onExit: () -> Void
     @State private var index = 0
+    /// Slide underneath during a crossfade; removed once the
+    /// incoming slide has fully faded in.
+    @State private var previousIndex: Int?
     @FocusState private var focused: Bool
 
     private struct Slide: Identifiable {
@@ -1108,6 +1113,12 @@ struct ScreensaverPostersView: View {
         return Array(result.prefix(30))
     }
 
+    private func slide(at position: Int) -> Slide? {
+        guard !slides.isEmpty else { return nil }
+        let count = slides.count
+        return slides[((position % count) + count) % count]
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -1126,13 +1137,20 @@ struct ScreensaverPostersView: View {
                         .foregroundColor(.white)
                     ClockCapsuleView()
                 }
-            } else {
-                let slide = slides[index % slides.count]
-                PosterImage(urlString: slide.artwork,
-                            title: slide.name, kind: .backdrop,
-                            qualityOverride: .uhd4k,
-                            maxPixelSize: 2560)
-                    .ignoresSafeArea()
+            } else if let slide = slide(at: index) {
+                // True crossfade: the outgoing slide stays
+                // mounted underneath while the incoming one
+                // (preloaded before the switch, see advanceLoop)
+                // fades in over it. The old single layer swapped
+                // identity and showed its placeholder/blank
+                // until the new backdrop downloaded — a hard
+                // cut, not a fade.
+                if let previousIndex,
+                   let previous = slide(at: previousIndex),
+                   previous.id != slide.id {
+                    slideArtwork(previous)
+                }
+                slideArtwork(slide)
                     .id(slide.id)
                     .transition(.opacity)
                 LinearGradient(
@@ -1165,6 +1183,8 @@ struct ScreensaverPostersView: View {
                     .padding(.horizontal, WamdaMetrics.sideMargin)
                     .padding(.bottom, WamdaMetrics.verticalMargin)
                 }
+                .id(slide.id)
+                .transition(.opacity)
                 .allowsHitTesting(false)
             }
             // Invisible full-screen focus target: any press exits.
@@ -1175,6 +1195,10 @@ struct ScreensaverPostersView: View {
                 .opacity(0.01)
                 .focused($focused)
         }
+        .animation(reduceMotion
+                   ? .easeInOut(duration: 0.3)
+                   : .easeInOut(duration: 1.8),
+                   value: index)
         .onAppear { focused = true }
         .onExitCommand { onExit() }
         .onMoveCommand { _ in onExit() }
@@ -1182,15 +1206,48 @@ struct ScreensaverPostersView: View {
         .task { await advanceLoop() }
     }
 
+    private func slideArtwork(_ slide: Slide) -> some View {
+        PosterImage(urlString: slide.artwork,
+                    title: slide.name, kind: .backdrop,
+                    qualityOverride: .uhd4k,
+                    maxPixelSize: 2560,
+                    // No opaque placeholder: during the
+                    // crossfade the previous slide shows
+                    // through until this one has loaded.
+                    showsPlaceholder: false)
+            .ignoresSafeArea()
+    }
+
     @MainActor
     private func advanceLoop() async {
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 8_000_000_000)
-            guard !Task.isCancelled, slides.count > 1 else {
+            guard !Task.isCancelled, slides.count > 1,
+                  let next = slide(at: index + 1) else {
                 continue
             }
-            withAnimation(.easeInOut(duration: 2)) {
+            // Preload the incoming backdrop BEFORE switching,
+            // so the fade starts from a decoded image instead
+            // of fading in a placeholder.
+            if let url = ArtworkURL.upgraded(
+                next.artwork, quality: .uhd4k, kind: .backdrop) {
+                _ = await ArtworkImageCache.shared.image(
+                    urlString: url, maxPixelSize: 2560)
+            }
+            guard !Task.isCancelled else { return }
+            previousIndex = index
+            withAnimation(reduceMotion
+                          ? .easeInOut(duration: 0.3)
+                          : .easeInOut(duration: 1.8)) {
                 index += 1
+            }
+            // Drop the outgoing layer once the fade lands.
+            let landedIndex = index
+            try? await Task.sleep(
+                nanoseconds: reduceMotion
+                    ? 350_000_000 : 1_900_000_000)
+            if index == landedIndex {
+                previousIndex = nil
             }
         }
     }

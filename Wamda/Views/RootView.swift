@@ -1,24 +1,29 @@
 import SwiftUI
 import UIKit
 
-/// Navigation sections, in bar order (RTL: first item at the
-/// physical right of the pill): الرئيسية (house icon)، قائمتي،
-/// بحث، تقويم، إحصائيات، الإعدادات. (الإضافات is not a section
-/// and no longer sits in the top bar; it lives in Settings,
-/// with a shortcut kept only in the sidebar/minimal styles.)
-/// Discover (اكتشف) and Library (مكتبتي) were removed entirely
-/// (2026-12-22); legacy requests for them land on Home.
+/// Navigation sections, in EXACT bar order (RTL: first item
+/// at the physical right of the pill, reading right-to-left):
+/// الرئيسية، مسلسلات، أفلام، بحث، قائمتي، تقويم، إعدادات.
+/// Nothing else sits in the top bar — إحصائيات was removed
+/// (2026-12-22) and الإضافات lives in Settings (a shortcut
+/// remains only in the sidebar/minimal styles). Discover
+/// (اكتشف), Library (مكتبتي) and the old stats section are
+/// gone; legacy requests for them land on Home. مسلسلات /
+/// أفلام are real sections (CatalogTypeView below): every
+/// bare-loadable series/movie catalog from the enabled
+/// add-ons, as poster rows opening the normal detail page.
 enum AppSection: String, CaseIterable, Identifiable {
-    case home, myList, search, calendar, stats, settings
+    case home, series, movies, search, myList, calendar, settings
     var id: String { rawValue }
 
     var symbol: String {
         switch self {
         case .home: return "house.fill"
+        case .series: return "tv.fill"
+        case .movies: return "film.fill"
+        case .search: return "magnifyingglass"
         case .myList: return "bookmark.fill"
         case .calendar: return "calendar"
-        case .stats: return "chart.bar.fill"
-        case .search: return "magnifyingglass"
         case .settings: return "gearshape.fill"
         }
     }
@@ -27,11 +32,12 @@ enum AppSection: String, CaseIterable, Identifiable {
     func title(_ store: AppStore) -> String {
         switch self {
         case .home: return store.tr("الرئيسية", "Home")
+        case .series: return store.tr("مسلسلات", "Series")
+        case .movies: return store.tr("أفلام", "Movies")
+        case .search: return store.tr("بحث", "Search")
         case .myList: return store.tr("قائمتي", "My List")
         case .calendar: return store.tr("تقويم", "Calendar")
-        case .stats: return store.tr("إحصائيات", "Statistics")
-        case .search: return store.tr("بحث", "Search")
-        case .settings: return store.tr("الإعدادات", "Settings")
+        case .settings: return store.tr("إعدادات", "Settings")
         }
     }
 }
@@ -181,6 +187,20 @@ struct RootView: View {
     /// Picker selection needed a PIN: land on Home once the
     /// PIN sheet resolves instead of stranding focus.
     @State private var pendingHomeFocusAfterPIN = false
+    /// Home scrolled past the banner: the top bar, logo and
+    /// clock fade OUT instead of covering posters mid-scroll
+    /// (they return at the top of Home, and instantly when
+    /// chrome focus is claimed). Reported by HomeView from
+    /// its scroll offset / focused row; the sidebar style
+    /// reserves its own inset and never fades.
+    @State private var homeChromeFaded = false
+
+    private var chromeOpacity: Double {
+        section == .home && homeChromeFaded
+            && chromeFocus == nil
+            && store.settings.navigationStyle != .sidebar
+            ? 0 : 1
+    }
 
     /// Home is the only full-bleed banner section.
     private var isBannerSection: Bool {
@@ -244,7 +264,14 @@ struct RootView: View {
                 // pill) and the nav indicator never moved.
                 // Native geometry + the explicit banner
                 // handoffs are the single focus model now.
+                // Mid-scroll on Home the bar/logo fade away
+                // (chromeOpacity) rather than covering the
+                // posters passing underneath them.
                 chrome
+                    .opacity(chromeOpacity)
+                    .allowsHitTesting(chromeOpacity > 0)
+                    .animation(.easeInOut(duration: 0.35),
+                               value: chromeOpacity)
             }
             .overlay(alignment: .top) {
                 if let message = store.externalPlaybackMessage {
@@ -304,12 +331,13 @@ struct RootView: View {
                     else { return }
                     // Always clear, even for unknown values, so a
                     // stale request can never wedge future jumps.
-                    // Removed sections (discover/library) land
-                    // Home.
+                    // Removed sections (discover/library/
+                    // stats) land Home.
                     store.requestedAppSection = nil
                     let target: AppSection
                     switch requested {
-                    case "discover", "library": target = .home
+                    case "discover", "library", "stats":
+                        target = .home
                     default:
                         guard let parsed =
                             AppSection(rawValue: requested)
@@ -383,6 +411,11 @@ struct RootView: View {
                     .padding(.top, clockTopPadding)
                     // Fixed overlay, never scrolls, never
                     // intercepts focus or presses (item 4).
+                    // Fades with the top bar/logo mid-scroll
+                    // on Home so it never covers a poster.
+                    .opacity(chromeOpacity)
+                    .animation(.easeInOut(duration: 0.35),
+                               value: chromeOpacity)
                     .allowsHitTesting(false)
             }
         }
@@ -484,6 +517,7 @@ struct RootView: View {
             // out of the chrome when they return.
             if newSection != .home {
                 homeInitialFocusClaimed = true
+                homeChromeFaded = false
             }
         }
         .onChange(of: navPath.count) { _, _ in
@@ -521,6 +555,9 @@ struct RootView: View {
             // must resign its state (and vice versa below),
             // or the stale state snaps focus back.
             if newValue != nil {
+                // Chrome is being navigated: it must be
+                // visible, whatever Home last reported.
+                homeChromeFaded = false
                 NotificationCenter.default.post(
                     name: .wamdaResignHomeFocus, object: nil)
             }
@@ -556,8 +593,11 @@ struct RootView: View {
             // Banner move-up lands on the current section's
             // chrome item (الرئيسية on Home, in every style).
             lastInteraction = Date()
-            // Next runloop, after Home resigns its focus,
-            // so the two FocusStates never fight.
+            // Un-fade first, then claim focus next runloop,
+            // after Home resigns its focus, so the two
+            // FocusStates never fight and focus never lands
+            // on an invisible pill item.
+            homeChromeFaded = false
             DispatchQueue.main.async {
                 chromeFocus = section.rawValue
             }
@@ -728,13 +768,17 @@ struct RootView: View {
         case .home:
             HomeView(initialFocusClaimed:
                         $homeInitialFocusClaimed,
+                     chromeFaded: $homeChromeFaded,
                      focusBlocked: showLaunchProfilePicker
                         || (store.settings.splashEnabled
                             && !splashDone))
+        case .series:
+            CatalogTypeView(catalogType: "series")
+        case .movies:
+            CatalogTypeView(catalogType: "movie")
+        case .search: SearchView()
         case .myList: MyListView()
         case .calendar: CalendarView()
-        case .stats: StatsView()
-        case .search: SearchView()
         case .settings:
             SettingsView(initialSection:
                 (store.requestedSettingsSection == "addons"
@@ -809,10 +853,11 @@ struct RootView: View {
 
     // MARK: Top bar (approved reference shape, 2026-12-22)
     //
-    // Exactly the reference: «Wamda» wordmark top-left (plain
-    // text, not a focus stop), ONE centered frosted-glass pill
-    // — الرئيسية (house icon)، قائمتي، بحث، تقويم، إحصائيات،
-    // الإعدادات (no Add-ons item — that lives in Settings),
+    // Exactly: «Wamda» wordmark top-left (plain text, not a
+    // focus stop), ONE centered frosted-glass pill with the
+    // seven sections and nothing else — الرئيسية، مسلسلات،
+    // أفلام، بحث، قائمتي، تقويم، إعدادات (no إحصائيات, no
+    // Add-ons item — that lives in Settings),
     // icons + complete words, selected
     // item in its own lighter inner pill — and the clock
     // capsule top-right (overlay above), in the SAME glass
@@ -951,12 +996,13 @@ struct RootView: View {
                      ? 1.07 : 1.0)
     }
 
-    /// Pill labels are 27pt, text scale capped at 1.05 so all
-    /// six complete words always fit the widened bar in
-    /// either language; the rest of the UI uses the full
-    /// percent. Labels are fixed-size (never truncated).
+    /// Pill labels are 26pt, text scale capped at 1.02 so all
+    /// seven complete words always fit beside the logo and
+    /// the clock reserve in either language; the rest of the
+    /// UI uses the full percent. Labels are fixed-size
+    /// (never truncated).
     private var pillFontSize: CGFloat {
-        27 * min(max(store.settings.textScale, 0.9), 1.05)
+        26 * min(max(store.settings.textScale, 0.9), 1.02)
     }
 
     private var minimalBar: some View {
@@ -1406,7 +1452,7 @@ struct NavPillLabel: View {
                 .layoutPriority(1)
         }
         .foregroundColor(.white)
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.vertical, 12)
         // Frosted snowy glass focus (item 8): focused item
         // gets a translucent white glass fill + bright
@@ -1585,5 +1631,335 @@ struct AccentFocusRing<Content: View>: View {
             .animation(.easeOut(
                 duration: palette.focusAnimationDuration),
                        value: isFocused)
+    }
+}
+
+// MARK: - مسلسلات / أفلام sections
+//
+// Real sections behind the top-bar مسلسلات and أفلام items:
+// every bare-loadable catalog of that type from every enabled
+// add-on, one poster row per catalog (catalog name, else the
+// add-on's name), posters opening the normal detail page via
+// the shared PosterRow. Catalogs that require an extra
+// (genre/search/…) cannot load bare and are skipped — unless
+// NO bare catalog of the type exists, in which case a
+// genre-required catalog is loaded with its first declared
+// genre option and labelled with it, rather than showing an
+// empty section. Honest states throughout: no add-ons, still
+// loading, loaded-but-empty (with retry + add-ons jump), and
+// a fetch error only when nothing at all arrived.
+struct CatalogTypeView: View {
+    /// "series" or "movie" (the Stremio catalog type).
+    let catalogType: String
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.wamdaLeadingChromeInset)
+    private var leadingChromeInset
+
+    private struct Row: Identifiable {
+        var id: String          // manifestURL|type|catalogID|extra
+        var title: String
+        var items: [MetaPreview]
+    }
+
+    @State private var rows: [Row] = []
+    @State private var isLoading = false
+    @State private var loadError: String?
+    @State private var reloadToken = 0
+    /// Last focused poster, restored on return from detail.
+    @State private var lastFocusedItemID: String?
+    @FocusState private var retryFocused: Bool
+
+    private var isSeries: Bool { catalogType == "series" }
+    private var heading: String {
+        isSeries ? store.tr("مسلسلات", "Series")
+                 : store.tr("أفلام", "Movies")
+    }
+
+    /// Catalog `type` spellings that mean this section. The
+    /// fetch always uses the catalog's own declared type.
+    private var acceptedTypes: Set<String> {
+        isSeries ? ["series", "tv", "show"]
+                 : ["movie", "film"]
+    }
+
+    private var loadSignature: String {
+        store.addons.map {
+            "\($0.manifestURL):\($0.isEnabled ? 1 : 0)"
+                + ":\($0.manifest.catalogs?.count ?? 0)"
+        }.joined(separator: ",")
+            + "|\(catalogType)|\(reloadToken)"
+    }
+
+    var body: some View {
+        Group {
+            if store.enabledAddons.isEmpty {
+                VStack(spacing: 36) {
+                    EmptyStateView(
+                        symbol: isSeries ? "tv" : "film",
+                        title: heading,
+                        message: store.tr(
+                            "لا توجد إضافات مفعّلة بعد — المحتوى يجي من إضافاتك. أضف إضافة وبتظهر كتالوجاتها هنا.",
+                            "No enabled add-ons yet — content comes from your add-ons. Add one and its catalogs appear here."))
+                    addonsButton
+                }
+                .frame(maxWidth: .infinity,
+                       maxHeight: .infinity)
+                .padding(.leading, leadingChromeInset)
+            } else if isLoading && rows.isEmpty {
+                ProgressView()
+                    .frame(maxWidth: .infinity,
+                           maxHeight: .infinity)
+                    .padding(.leading, leadingChromeInset)
+            } else if rows.isEmpty {
+                VStack(alignment: .leading, spacing: 32) {
+                    Text(heading)
+                        .font(WamdaTypography.displayFont(
+                            store.settings, size: 56,
+                            weight: .bold))
+                        .foregroundColor(
+                            store.palette.primaryText)
+                        .lineLimit(1)
+                    Text(loadError ?? store.tr(
+                        isSeries
+                            ? "ما وصلت مسلسلات من إضافاتك بعد. تأكد أن الإضافة مفعّلة وفيها كتالوج مسلسلات، أو جرّب تحديثها من قسم الإضافات."
+                            : "ما وصلت أفلام من إضافاتك بعد. تأكد أن الإضافة مفعّلة وفيها كتالوج أفلام، أو جرّب تحديثها من قسم الإضافات.",
+                        isSeries
+                            ? "No series arrived from your add-ons yet. Check the add-on is enabled and declares a series catalog, or refresh it in the Add-ons section."
+                            : "No movies arrived from your add-ons yet. Check the add-on is enabled and declares a movie catalog, or refresh it in the Add-ons section."))
+                        .font(WamdaTypography.font(
+                            store.settings, size: 28))
+                        .foregroundColor(
+                            store.palette.secondaryText)
+                        .lineLimit(4)
+                        .fixedSize(horizontal: false,
+                                   vertical: true)
+                    HStack(spacing: 24) {
+                        Button {
+                            reloadToken += 1
+                        } label: {
+                            Label(store.tr("إعادة المحاولة",
+                                           "Retry"),
+                                  systemImage:
+                                    "arrow.clockwise")
+                                .font(WamdaTypography.font(
+                                    store.settings, size: 28,
+                                    weight: .bold))
+                                .foregroundColor(
+                                    store.palette.primaryText)
+                                .lineLimit(1)
+                                .fixedSize()
+                                .padding(.horizontal, 34)
+                                .padding(.vertical, 16)
+                                .background(
+                                    store.palette.surface)
+                                .cornerRadius(16)
+                        }
+                        .buttonStyle(
+                            WamdaScaleFocusButtonStyle(
+                                scale: 1.06))
+                        .focused($retryFocused)
+                        addonsButton
+                        Spacer(minLength: 0)
+                    }
+                }
+                .padding(.leading,
+                         90 + leadingChromeInset)
+                .padding(.trailing, 90)
+                .frame(maxWidth: .infinity,
+                       maxHeight: .infinity,
+                       alignment: .topLeading)
+                .focusSection()
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading,
+                               spacing: 36) {
+                        Text(heading)
+                            .font(WamdaTypography.displayFont(
+                                store.settings, size: 56,
+                                weight: .bold))
+                            .foregroundColor(
+                                store.palette.primaryText)
+                            .lineLimit(1)
+                            .padding(.leading,
+                                     90 + leadingChromeInset)
+                            .padding(.trailing, 90)
+                        ForEach(rows) { row in
+                            PosterRow(
+                                title: row.title,
+                                items: row.items,
+                                onFocusItem: { item in
+                                    if let item {
+                                        lastFocusedItemID =
+                                            item.id
+                                    }
+                                },
+                                restoreFocusID:
+                                    lastFocusedItemID)
+                        }
+                        if isLoading {
+                            ProgressView()
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 24)
+                        }
+                    }
+                    .padding(.bottom, 60)
+                    .frame(maxWidth: .infinity,
+                           alignment: .leading)
+                }
+                .focusSection()
+            }
+        }
+        .task(id: loadSignature) {
+            await load()
+        }
+    }
+
+    private var addonsButton: some View {
+        Button {
+            store.requestedSettingsSection = "addons"
+            store.requestedAppSection = "settings"
+        } label: {
+            Label(store.tr("قسم الإضافات", "Add-ons"),
+                  systemImage: "puzzlepiece.extension.fill")
+                .font(WamdaTypography.font(
+                    store.settings, size: 28, weight: .bold))
+                .foregroundColor(store.palette.primaryText)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 34)
+                .padding(.vertical, 16)
+                .background(store.palette.surface)
+                .cornerRadius(16)
+        }
+        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.06))
+    }
+
+    private struct Job {
+        var rowID: String
+        var title: String
+        var addon: InstalledAddon
+        var type: String
+        var catalogID: String
+        var extra: [String: String]
+        var order: Int
+    }
+
+    private func jobs() -> [Job] {
+        var bare: [Job] = []
+        var genreFallback: [Job] = []
+        var order = 0
+        for addon in store.enabledAddons {
+            for catalog in addon.manifest.catalogs ?? []
+            where acceptedTypes.contains(
+                catalog.type.lowercased()) {
+                order += 1
+                let baseTitle = catalog.name
+                    ?? addon.manifest.name
+                let required = (catalog.extra ?? []).filter {
+                    $0.isRequired == true
+                }
+                if required.isEmpty {
+                    bare.append(Job(
+                        rowID: "\(addon.manifestURL)"
+                            + "|\(catalog.type)|\(catalog.id)",
+                        title: baseTitle, addon: addon,
+                        type: catalog.type,
+                        catalogID: catalog.id,
+                        extra: [:], order: order))
+                } else if required.count == 1,
+                          let extra = required.first,
+                          extra.name.lowercased() == "genre",
+                          let option = extra.options?.first {
+                    // Only used when no bare catalog of
+                    // this type exists at all (see load).
+                    genreFallback.append(Job(
+                        rowID: "\(addon.manifestURL)"
+                            + "|\(catalog.type)|\(catalog.id)"
+                            + "|genre=\(option)",
+                        title: "\(baseTitle) — \(option)",
+                        addon: addon, type: catalog.type,
+                        catalogID: catalog.id,
+                        extra: [extra.name: option],
+                        order: order))
+                }
+            }
+        }
+        return bare.isEmpty ? genreFallback : bare
+    }
+
+    /// Concurrent fetches (4 at a time), each row publishes
+    /// as it lands in manifest order; a failed catalog keeps
+    /// whatever it had and only surfaces an error when the
+    /// whole section is empty.
+    private func load() async {
+        let jobs = jobs()
+        guard !jobs.isEmpty else {
+            rows = []
+            isLoading = false
+            return
+        }
+        isLoading = true
+        loadError = nil
+        defer { isLoading = false }
+        let client = AddonClient(
+            preferredLanguage:
+                store.settings.language == .arabic
+                    ? "ar" : "en")
+        var collected: [String: Row] = [:]
+        var firstError: String?
+        await withTaskGroup(
+            of: (Job, [MetaPreview]?, String?).self) { group in
+            var iterator = jobs.makeIterator()
+            func enqueueNext() {
+                guard let job = iterator.next() else { return }
+                group.addTask {
+                    do {
+                        let items = try await client.catalog(
+                            addon: job.addon, type: job.type,
+                            catalogID: job.catalogID,
+                            extra: job.extra)
+                        return (job, Array(items.prefix(60)),
+                                nil)
+                    } catch {
+                        return (job, nil,
+                                error.localizedDescription)
+                    }
+                }
+            }
+            for _ in 0..<min(4, jobs.count) { enqueueNext() }
+            for await (job, items, error) in group {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
+                if let items {
+                    // Keep this section to its own type
+                    // when the catalog labels items; a
+                    // catalog that labels everything else
+                    // is trusted as-is rather than blanked.
+                    let typed = items.filter {
+                        acceptedTypes.contains(
+                            $0.type.lowercased())
+                    }
+                    let kept = store.kidsFiltered(
+                        typed.isEmpty ? items : typed)
+                    if !kept.isEmpty {
+                        collected[job.rowID] = Row(
+                            id: job.rowID, title: job.title,
+                            items: kept)
+                    }
+                } else if firstError == nil {
+                    firstError = error
+                }
+                // Manifest order, stable row identity.
+                rows = jobs.compactMap {
+                    collected[$0.rowID]
+                }
+                enqueueNext()
+            }
+        }
+        if rows.isEmpty, let firstError {
+            loadError = firstError
+        }
     }
 }

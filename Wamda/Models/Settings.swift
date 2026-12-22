@@ -563,6 +563,12 @@ struct CustomizationSettings: Codable, Hashable {
     /// is kept, and re-picking `.smart` afterwards sticks
     /// because the flag is then present.
     var streamOrderMigrationApplied: Bool = true
+    /// One-time spoiler-default migration: hideSpoilers used to
+    /// default ON, so a pre-flag save holding `true` is
+    /// indistinguishable from an untouched setting. Such saves
+    /// switch OFF once (protection is opt-in only); enabling it
+    /// afterwards sticks because the flag is then present.
+    var hideSpoilersMigrationApplied: Bool = true
     // Language & appearance
     var language: AppLanguage = .arabic
     var theme: AppTheme = .dark
@@ -640,7 +646,9 @@ struct CustomizationSettings: Codable, Hashable {
 
     // Detail page
     var detailLayout: DetailLayout = .backdropFirst
-    var hideSpoilers: Bool = true
+    /// Episode spoiler protection. Default OFF always: only
+    /// the user's own toggle in Settings turns it on.
+    var hideSpoilers: Bool = false
 
     // Subtitles
     /// Legacy 3-step subtitle size, kept in sync (nearest step)
@@ -977,6 +985,16 @@ struct CustomizationSettings: Codable, Hashable {
             streamSortOrder = .addonOrder
         }
         streamOrderMigrationApplied = true
+        // Spoiler-default one-time migration: pre-flag saves
+        // reset to OFF once; only an explicit user toggle
+        // after this build turns protection on.
+        let hideSpoilersApplied = c.tolerant(
+            Bool.self, forKey: .hideSpoilersMigrationApplied,
+            default: false)
+        if !hideSpoilersApplied {
+            hideSpoilers = false
+        }
+        hideSpoilersMigrationApplied = true
     }
 }
 

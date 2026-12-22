@@ -503,7 +503,7 @@ struct DiscoverView: View {
         // it lands (kept in manifest order) so the screen fills in
         // instead of freezing until the slowest add-on answers.
         var loadedByOrder: [Int: Section] = [:]
-        let client = AddonClient()
+        let client = store.addonClient
         await withTaskGroup(of: (Int, Section?).self) { group in
             var iterator = jobs.makeIterator()
             func enqueueNext() {
@@ -686,10 +686,134 @@ struct SearchView: View {
     /// follows the UI language until the user toggles it.
     @State private var keyboardArabicOverride: Bool?
     @State private var showingNumbers = false
+    /// Result filters: type (all/movies/series) + genre.
+    /// Client-side over the live results, so they apply
+    /// instantly per letter and work whatever extras each
+    /// add-on's search catalog declares.
+    @State private var typeFilter: String? = nil
+    @State private var genreFilter: String? = nil
 
     private var keyboardIsArabic: Bool {
         keyboardArabicOverride
             ?? (store.settings.language == .arabic)
+    }
+
+    /// Canonical genre key: Arabic and English spellings of
+    /// one genre (from different add-ons) filter together.
+    private static func canonicalGenre(_ genre: String) -> String {
+        let value = genre.trimmingCharacters(
+            in: .whitespaces).lowercased()
+        let aliases: [String: String] = [
+            "action": "action", "أكشن": "action", "اكشن": "action",
+            "adventure": "adventure", "مغامرة": "adventure",
+            "مغامرات": "adventure",
+            "animation": "animation", "رسوم متحركة": "animation",
+            "أنمي": "animation", "انمي": "animation",
+            "comedy": "comedy", "كوميديا": "comedy",
+            "كوميدي": "comedy",
+            "crime": "crime", "جريمة": "crime",
+            "documentary": "documentary", "وثائقي": "documentary",
+            "drama": "drama", "دراما": "drama",
+            "family": "family", "عائلي": "family",
+            "fantasy": "fantasy", "خيال": "fantasy",
+            "فانتازيا": "fantasy",
+            "history": "history", "تاريخي": "history",
+            "horror": "horror", "رعب": "horror",
+            "music": "music", "موسيقى": "music",
+            "mystery": "mystery", "غموض": "mystery",
+            "romance": "romance", "رومانسي": "romance",
+            "رومانسية": "romance",
+            "science fiction": "scifi", "sci-fi": "scifi",
+            "خيال علمي": "scifi",
+            "thriller": "thriller", "إثارة": "thriller",
+            "اثارة": "thriller", "تشويق": "thriller",
+            "war": "war", "حرب": "war",
+            "western": "western", "غربي": "western",
+        ]
+        return aliases[value] ?? value
+    }
+
+    private func genreLabel(_ canonical: String,
+                            sample: String) -> String {
+        let arabic = store.settings.language == .arabic
+        let labels: [String: (String, String)] = [
+            "action": ("أكشن", "Action"),
+            "adventure": ("مغامرات", "Adventure"),
+            "animation": ("رسوم متحركة", "Animation"),
+            "comedy": ("كوميديا", "Comedy"),
+            "crime": ("جريمة", "Crime"),
+            "documentary": ("وثائقي", "Documentary"),
+            "drama": ("دراما", "Drama"),
+            "family": ("عائلي", "Family"),
+            "fantasy": ("فانتازيا", "Fantasy"),
+            "history": ("تاريخي", "History"),
+            "horror": ("رعب", "Horror"),
+            "music": ("موسيقى", "Music"),
+            "mystery": ("غموض", "Mystery"),
+            "romance": ("رومانسي", "Romance"),
+            "scifi": ("خيال علمي", "Sci-Fi"),
+            "thriller": ("إثارة", "Thriller"),
+            "war": ("حرب", "War"),
+            "western": ("غربي", "Western"),
+        ]
+        if let pair = labels[canonical] {
+            return arabic ? pair.0 : pair.1
+        }
+        return sample
+    }
+
+    /// Results after type + genre filters.
+    private var filteredResults: [MetaPreview] {
+        results.filter { item in
+            if let typeFilter,
+               !AddonResource.typesMatch(item.type, typeFilter) {
+                return false
+            }
+            if let genreFilter {
+                let genres = (item.genres ?? []).map {
+                    Self.canonicalGenre($0)
+                }
+                if !genres.contains(genreFilter) { return false }
+            }
+            return true
+        }
+    }
+
+    private struct GenreOption: Identifiable {
+        var key: String
+        var label: String
+        var id: String { key }
+    }
+
+    /// Genres actually present in the type-filtered results,
+    /// most frequent first (canonical key + a sample label).
+    private var availableGenres: [GenreOption] {
+        var counts: [String: Int] = [:]
+        var samples: [String: String] = [:]
+        for item in results {
+            if let typeFilter,
+               !AddonResource.typesMatch(item.type, typeFilter) {
+                continue
+            }
+            for genre in item.genres ?? [] {
+                let key = Self.canonicalGenre(genre)
+                guard !key.isEmpty else { continue }
+                counts[key, default: 0] += 1
+                if samples[key] == nil { samples[key] = genre }
+            }
+        }
+        return counts.keys
+            .sorted {
+                counts[$0, default: 0] != counts[$1, default: 0]
+                    ? counts[$0, default: 0]
+                        > counts[$1, default: 0]
+                    : $0 < $1
+            }
+            .prefix(18)
+            .map { GenreOption(
+                key: $0,
+                label: genreLabel(
+                    $0, sample: samples[$0] ?? $0)) }
     }
 
     /// Key rows in VISUAL left-to-right order (the panel forces
@@ -770,7 +894,7 @@ struct SearchView: View {
         .onChange(of: focusedResultID) { _, newValue in
             if let newValue { lastFocusedResultID = newValue }
         }
-        .onChange(of: results.map(\.id)) { _, newIDs in
+        .onChange(of: filteredResults.map(\.id)) { _, newIDs in
             // A live republish removed the focused poster:
             // keep focus in the grid (first result) or hand it
             // back to the keyboard, never drop it entirely.
@@ -807,6 +931,11 @@ struct SearchView: View {
                 } else {
                     focusedKeyID = keyboardEntryKeyID
                 }
+            }
+        }
+        .onChange(of: availableGenres.map { $0.key }) { _, keys in
+            if let genreFilter, !keys.contains(genreFilter) {
+                self.genreFilter = nil
             }
         }
         .onChange(of: query) { _, newValue in
@@ -1033,10 +1162,10 @@ struct SearchView: View {
 
     private func goToResults() {
         if let lastFocusedResultID,
-           results.contains(
+           filteredResults.contains(
             where: { $0.id == lastFocusedResultID }) {
             focusedResultID = lastFocusedResultID
-        } else if let first = results.first {
+        } else if let first = filteredResults.first {
             focusedResultID = first.id
         } else {
             // Nothing to cross to yet: search right now
@@ -1057,8 +1186,8 @@ struct SearchView: View {
                         weight: .bold))
                     .foregroundColor(.white)
                     .lineLimit(1)
-                if !results.isEmpty {
-                    Text("\(results.count)")
+                if !filteredResults.isEmpty {
+                    Text("\(filteredResults.count)")
                         .font(WamdaTypography.font(
                             store.settings, size: 28,
                             weight: .semibold))
@@ -1087,6 +1216,8 @@ struct SearchView: View {
                 .buttonStyle(SearchGlassKeyStyle(
                     cornerRadius: 29, expands: false))
             }
+
+            filterChips
 
             if store.enabledAddons.isEmpty {
                 searchEmptyState(
@@ -1128,6 +1259,15 @@ struct SearchView: View {
                     message: store.tr(
                         "جرّب كلمة ثانية، أو تأكد أن إضافاتك تدعم البحث.",
                         "Try another term, or check that your add-ons support search."))
+            } else if !results.isEmpty && filteredResults.isEmpty
+                        && !isSearching {
+                searchEmptyState(
+                    symbol: "line.3.horizontal.decrease.circle",
+                    title: store.tr("لا نتائج بهذا الفلتر",
+                                    "Nothing matches this filter"),
+                    message: store.tr(
+                        "جرّب تصنيفًا ثانيًا أو امسح الفلتر لعرض كل النتائج.",
+                        "Try another genre, or clear the filter to see all results."))
             } else {
                 ScrollView {
                     LazyVGrid(
@@ -1137,7 +1277,7 @@ struct SearchView: View {
                             spacing: WamdaMetrics.itemSpacing)],
                         spacing: WamdaMetrics.rowSpacing
                     ) {
-                        ForEach(results) { meta in
+                        ForEach(filteredResults) { meta in
                             NavigationLink(value: meta) {
                                 PosterCard(meta: meta)
                             }
@@ -1164,6 +1304,65 @@ struct SearchView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity,
                alignment: .topLeading)
         .focusSection()
+    }
+
+    /// Type (الكل/أفلام/مسلسلات) + genre filter chips.
+    /// Focusable white-glass pills; the selected one inverts
+    /// solid white like the keyboard keys.
+    private var filterChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 14) {
+                filterChip(
+                    title: store.tr("الكل", "All"),
+                    selected: typeFilter == nil
+                        && genreFilter == nil) {
+                    typeFilter = nil
+                    genreFilter = nil
+                }
+                filterChip(
+                    title: store.tr("أفلام", "Movies"),
+                    selected: typeFilter == "movie") {
+                    typeFilter = typeFilter == "movie"
+                        ? nil : "movie"
+                }
+                filterChip(
+                    title: store.tr("مسلسلات", "Series"),
+                    selected: typeFilter == "series") {
+                    typeFilter = typeFilter == "series"
+                        ? nil : "series"
+                }
+                ForEach(availableGenres) { genre in
+                    filterChip(
+                        title: genre.label,
+                        selected: genreFilter == genre.key) {
+                        genreFilter = genreFilter == genre.key
+                            ? nil : genre.key
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 14)
+        }
+        .padding(.horizontal, -14)
+        .padding(.vertical, -14)
+        .focusSection()
+    }
+
+    private func filterChip(title: String, selected: Bool,
+                            action: @escaping () -> Void)
+        -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(WamdaTypography.font(
+                    store.settings, size: 26,
+                    weight: selected ? .bold : .semibold))
+                .lineLimit(1)
+                .padding(.horizontal, 26)
+                .frame(height: 58)
+        }
+        .buttonStyle(SearchFilterChipStyle(selected: selected))
+        .accessibilityAddTraits(
+            selected ? [.isSelected] : [])
     }
 
     /// Compact empty state sized for the results column
@@ -1229,9 +1428,9 @@ struct SearchView: View {
             }
         }
 
-        let client = AddonClient()
+        let client = store.addonClient
         var found: [MetaPreview] = []
-        var seen = Set<String>()
+        var indexByID: [String: Int] = [:]
         await withTaskGroup(of: [MetaPreview].self) { group in
             var iterator = jobs.makeIterator()
             func enqueueNext() {
@@ -1250,8 +1449,17 @@ struct SearchView: View {
                     group.cancelAll()
                     break
                 }
-                for item in items where seen.insert(item.id).inserted {
-                    found.append(item)
+                // Merge duplicates field-by-field (Arabic
+                // wins): first-answer-wins kept the English
+                // copy when a later catalog had the Arabic one.
+                for item in items {
+                    if let index = indexByID[item.id] {
+                        found[index] = AddonClient.mergedPreview(
+                            found[index], item)
+                    } else {
+                        indexByID[item.id] = found.count
+                        found.append(item)
+                    }
                 }
                 // Publish progressively; drop stale generations.
                 if generation == searchGeneration,
@@ -1322,6 +1530,44 @@ private struct SearchGlassKeyStyle: ButtonStyle {
 }
 
 /// White ring + scale for result posters (no amber accent).
+/// Filter chip: white-glass pill, solid white when selected
+/// (and on focus), black text — same language as the keys.
+private struct SearchFilterChipStyle: ButtonStyle {
+    var selected: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        ChipBody(configuration: configuration, selected: selected)
+    }
+
+    private struct ChipBody: View {
+        @Environment(\.isFocused) private var isFocused
+        let configuration: ButtonStyleConfiguration
+        let selected: Bool
+
+        var body: some View {
+            let inverted = isFocused || selected
+            configuration.label
+                .foregroundColor(inverted ? .black : .white)
+                .background {
+                    if inverted {
+                        Capsule().fill(Color.white)
+                    } else {
+                        FrostedGlassBackground(cornerRadius: 29)
+                    }
+                }
+                .shadow(color: isFocused
+                        ? .white.opacity(0.30) : .clear,
+                        radius: 14, y: 4)
+                .focusEffectDisabled()
+                .scaleEffect(configuration.isPressed
+                             ? 0.96
+                             : (isFocused ? 1.06 : 1))
+                .animation(.easeOut(duration: 0.16),
+                           value: isFocused)
+        }
+    }
+}
+
 private struct SearchWhiteFocusStyle: ButtonStyle {
     var cornerRadius: CGFloat = 22
 

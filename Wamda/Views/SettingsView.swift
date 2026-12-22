@@ -1570,16 +1570,24 @@ struct SettingsView: View {
                     guard !key.isEmpty else { return }
                     DebridService.saveKey(key, for: provider)
                     keyInput.wrappedValue = ""
-                    store.settings.debridProvider = provider
                     accountRefreshTick += 1
                     debridStatus[provider.rawValue] = store.tr(
-                        "تم حفظ المفتاح في Keychain وصارت \(provider.label) هي الخدمة المستخدمة — جارٍ اختبار الاتصال…",
-                        "Key saved to Keychain and \(provider.label) is now the active service — testing connection…")
+                        "تم حفظ المفتاح في Keychain — جارٍ اختبار الاتصال فعليًا مع \(provider.label)…",
+                        "Key saved to Keychain — testing the real connection with \(provider.label)…")
                     // OK disables itself once the field clears;
                     // hand focus to Test (now enabled) first.
                     contentFocus =
                         "accounts.debrid.\(provider.rawValue).test"
-                    Task { await testDebrid(provider) }
+                    // Become the active service only after the
+                    // real API test passes: a bad key used to
+                    // activate anyway and every playback failed
+                    // later with no explanation here.
+                    Task {
+                        if await testDebrid(provider) {
+                            store.settings.debridProvider = provider
+                            accountRefreshTick += 1
+                        }
+                    }
                 }
                 .disabled(keyInput.wrappedValue.trimmingCharacters(
                     in: .whitespacesAndNewlines).isEmpty
@@ -1630,14 +1638,21 @@ struct SettingsView: View {
     }
 
     @MainActor
-    private func testDebrid(_ provider: DebridProvider) async {
+    /// Real API test (user/me etc.), result shown inline.
+    /// Returns whether the provider actually answered OK.
+    @discardableResult
+    private func testDebrid(_ provider: DebridProvider) async -> Bool {
         debridBusyProvider = provider
         defer { debridBusyProvider = nil }
         do {
             debridStatus[provider.rawValue] =
                 try await DebridService.testConnection(provider: provider)
+            return true
         } catch {
-            debridStatus[provider.rawValue] = error.localizedDescription
+            debridStatus[provider.rawValue] = store.tr(
+                "فشل الاتصال بـ \(provider.label): \(error.localizedDescription)",
+                "Connection to \(provider.label) failed: \(error.localizedDescription)")
+            return false
         }
     }
 

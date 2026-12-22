@@ -274,6 +274,256 @@ struct SkipSegment: Equatable {
     var isDefault: Bool = false
 }
 
+// MARK: - Player chrome layout + seek previews + remote presses
+//
+// One geometry for the slim glass control bar so the host's skip
+// pill can sit DIRECTLY above the bar's right edge and the
+// audio / subtitles / source row directly below it, all sharing
+// the same centred column width.
+enum PlayerChromeLayout {
+    static let barMaxWidth: CGFloat = 1540
+    static let barHeight: CGFloat = 114
+    static let belowRowHeight: CGFloat = 46
+    static let belowRowSpacing: CGFloat = 10
+    static let bottomPadding: CGFloat = 40
+    /// Skip pill bottom inset while the bar is on screen: exactly
+    /// one small gap above the bar's top edge.
+    static var skipBottomPaddingVisible: CGFloat {
+        bottomPadding + belowRowHeight + belowRowSpacing
+            + barHeight + 12
+    }
+    /// Skip pill bottom inset while the bar is hidden (platform
+    /// position, low in the corner); it glides up over the bar
+    /// when any remote press brings the bar back.
+    static let skipBottomPaddingHidden: CGFloat = 52
+}
+
+/// Best-effort seek-preview thumbnails.
+///
+/// AetherEngine exposes no frame/thumbnail API to the host, so
+/// previews come from AVAssetImageGenerator over the same URL +
+/// add-on headers. That works for AVFoundation-readable containers
+/// (MP4/MOV/HLS); for MKV remuxes the probe finds no video track
+/// and previews disable themselves for the session instead of
+/// competing with playback bandwidth — the time bubble still
+/// shows. Fluidity while scrubbing:
+/// - only the LATEST target is ever decoded (prior work cancels),
+/// - the previous frame stays on screen until its replacement
+///   lands (no flicker / blank bubble),
+/// - decode tolerance widens with scrub speed, so fast scrubbing
+///   trades frame exactness for frames that keep up,
+/// - frames cache in 5-second buckets and the next bucket in the
+///   scrub direction is prefetched, so steady scrubbing mostly
+///   hits cache.
+@MainActor
+final class SeekThumbnailProvider: ObservableObject {
+    @Published private(set) var image: CGImage?
+
+    private var asset: AVURLAsset?
+    private var generator: AVAssetImageGenerator?
+    private var configuredURL: URL?
+    private var cache: [Int: CGImage] = [:]
+    private var task: Task<Void, Never>?
+    private var generation = 0
+    private var probed = false
+    private var unavailable = false
+
+    nonisolated init() {}
+
+    func configure(url: URL, headers: [String: String]) {
+        guard configuredURL != url else { return }
+        configuredURL = url
+        let asset = headers.isEmpty
+            ? AVURLAsset(url: url)
+            : AVURLAsset(url: url, options: [
+                "AVURLAssetHTTPHeaderFieldsKey": headers])
+        self.asset = asset
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 480, height: 270)
+        self.generator = generator
+    }
+
+    /// Request the frame at `time`. `tolerance` (seconds) widens
+    /// with scrub speed; `direction`/`step` drive prefetch of the
+    /// next landing spot so the following press is instant.
+    func request(time: Double, tolerance: Double,
+                 direction: Double, step: Double) {
+        guard !unavailable, generator != nil else { return }
+        generation += 1
+        let token = generation
+        let bucket = Self.bucket(for: time)
+        if let cached = cache[bucket] {
+            image = cached
+        }
+        task?.cancel()
+        task = Task { [weak self] in
+            guard let self else { return }
+            if self.cache[bucket] == nil {
+                await self.loadFrame(at: time, bucket: bucket,
+                                     tolerance: tolerance,
+                                     token: token, publish: true)
+            }
+            // Prefetch where the next same-direction press lands.
+            guard token == self.generation, direction != 0,
+                  step > 0 else { return }
+            let nextTime = time + direction * step
+            guard nextTime >= 0 else { return }
+            let nextBucket = Self.bucket(for: nextTime)
+            if self.cache[nextBucket] == nil {
+                await self.loadFrame(at: nextTime,
+                                     bucket: nextBucket,
+                                     tolerance: tolerance,
+                                     token: token, publish: false)
+            }
+        }
+    }
+
+    func cancel() {
+        generation += 1
+        task?.cancel()
+        task = nil
+    }
+
+    private func loadFrame(at time: Double, bucket: Int,
+                           tolerance: Double, token: Int,
+                           publish: Bool) async {
+        guard let asset, let generator, !unavailable else { return }
+        if !probed {
+            probed = true
+            let tracks = try? await asset
+                .loadTracks(withMediaType: .video)
+            if tracks?.isEmpty != false {
+                // MKV/remux the AVFoundation stack cannot read:
+                // stop here, once, instead of range-requesting
+                // against the playing stream on every scrub.
+                unavailable = true
+                return
+            }
+        }
+        let toleranceTime = CMTime(seconds: tolerance,
+                                   preferredTimescale: 600)
+        generator.requestedTimeToleranceBefore = toleranceTime
+        generator.requestedTimeToleranceAfter = toleranceTime
+        guard let frame = try? await generator.image(
+            at: CMTime(seconds: time, preferredTimescale: 600)
+        ).image else { return }
+        cache[bucket] = frame
+        trimCache(around: bucket)
+        if publish, token == generation {
+            image = frame
+        }
+    }
+
+    private func trimCache(around bucket: Int) {
+        while cache.count > 48,
+              let farthest = cache.keys.max(by: {
+                  abs($0 - bucket) < abs($1 - bucket)
+              }) {
+            cache.removeValue(forKey: farthest)
+        }
+    }
+
+    private static func bucket(for time: Double) -> Int {
+        Int((time / 5).rounded())
+    }
+}
+
+/// Any-remote-press observer: a non-consuming gesture recognizer
+/// on the window that reports select / play-pause / arrow presses
+/// the moment they begin, wherever focus currently sits (hidden
+/// anchor, skip pill, transport edge, tools). It fails itself
+/// immediately and never cancels the real press, so focus
+/// movement and button activation proceed untouched; the proven
+/// focus/move/play-pause paths still run alongside it. Menu is
+/// deliberately excluded: Menu keeps its hide-then-exit meaning.
+private final class RemotePressGestureRecognizer:
+    UIGestureRecognizer {
+    var onPress: ((UIPress.PressType) -> Void)?
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>,
+                               with event: UIPressesEvent?) {
+        let watched: Set<UIPress.PressType> = [
+            .select, .playPause,
+            .upArrow, .downArrow, .leftArrow, .rightArrow
+        ]
+        for press in presses where watched.contains(press.type) {
+            onPress?(press.type)
+        }
+        state = .failed
+    }
+}
+
+private struct RemotePressObserver: UIViewRepresentable {
+    var onPress: (UIPress.PressType) -> Void
+
+    final class Coordinator: NSObject,
+        UIGestureRecognizerDelegate {
+        var onPress: (UIPress.PressType) -> Void
+        private var recognizer: RemotePressGestureRecognizer?
+
+        init(onPress: @escaping (UIPress.PressType) -> Void) {
+            self.onPress = onPress
+        }
+
+        func attach(to view: UIView) {
+            guard recognizer == nil, let window = view.window
+            else { return }
+            let recognizer = RemotePressGestureRecognizer(
+                target: nil, action: nil)
+            recognizer.onPress = { [weak self] type in
+                self?.onPress(type)
+            }
+            recognizer.delegate = self
+            window.addGestureRecognizer(recognizer)
+            self.recognizer = recognizer
+        }
+
+        func detach() {
+            if let recognizer {
+                recognizer.view?.removeGestureRecognizer(recognizer)
+            }
+            recognizer = nil
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool { true }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPress: onPress)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        let coordinator = context.coordinator
+        DispatchQueue.main.async { coordinator.attach(to: view) }
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onPress = onPress
+        let coordinator = context.coordinator
+        DispatchQueue.main.async { coordinator.attach(to: uiView) }
+    }
+
+    static func dismantleUIView(_ uiView: UIView,
+                                coordinator: Coordinator) {
+        coordinator.detach()
+    }
+}
+
 // MARK: - Player screen (engine host + fallback ladder)
 
 struct PlayerView: View {
@@ -360,6 +610,22 @@ struct PlayerView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
+            // Any remote press brings the control bar back and
+            // restarts its hide timer, wherever focus sits.
+            // Exception: Select on the skip pill while chrome is
+            // hidden must reach the pill itself (showing chrome
+            // on press-begin would steal its focus before the
+            // press lands); the skip action shows chrome itself.
+            RemotePressObserver { type in
+                if type == .select, !controlsVisible,
+                   activeSkipSegment != nil {
+                    return
+                }
+                showControls()
+            }
+            .frame(width: 1, height: 1)
+            .opacity(0.01)
+            .allowsHitTesting(false)
             if let urlString = request.stream.url, let url = URL(string: urlString) {
                 switch engine {
                 case .native:
@@ -421,19 +687,17 @@ struct PlayerView: View {
                 .opacity(0.01)
                 // Move handling lives ONLY on this hidden anchor:
                 // a player-wide onMoveCommand competed with focus
-                // movement between transport controls (item
-                // 10/11). While chrome is hidden, left/right
-                // seek (RTL: right = back toward the start at
-                // the right edge, left = forward) and show the
-                // bar; up/down just show it.
+                // movement between transport controls. While
+                // chrome is hidden, left/right seek and show the
+                // bar; up/down just show it. The time bar is
+                // always LTR (start at the left in both
+                // languages), so left = back, right = forward.
                 .onMoveCommand { direction in
-                    let rtl = store.settings.language
-                        .layoutDirection == .rightToLeft
                     switch direction {
                     case .left:
-                        seekPlayback(by: rtl ? 10 : -10)
+                        seekPlayback(by: -10)
                     case .right:
-                        seekPlayback(by: rtl ? -10 : 10)
+                        seekPlayback(by: 10)
                     default:
                         break
                     }
@@ -456,7 +720,11 @@ struct PlayerView: View {
                 .allowsHitTesting(controlsVisible)
             if showStats, controlsVisible,
                !store.cinemaModeActive { statsOverlay }
-            if durationSeconds > 0, !request.isTrailer {
+            // Remux shows remaining / ends-at in the row under
+            // its glass bar; the badge remains for the native
+            // (AVKit) path, which has no custom bar.
+            if engine == .native, durationSeconds > 0,
+               !request.isTrailer {
                 finishTimeBadge
                     .opacity(controlsVisible ? 1 : 0)
             }
@@ -782,29 +1050,30 @@ struct PlayerView: View {
                 Color.clear
                     .onAppear { applySkip(segment, automatic: true) }
             } else {
-                // Item 9: skip pill anchored to the LEADING
-                // bottom corner (physical right in Arabic),
-                // while the remaining-time / ends-at badge
-                // lives at the opposite (trailing) corner — the
-                // two can never overlap. Primary skip first in
-                // reading order, then next-episode, then dismiss.
+                // Skip pill DIRECTLY above the control bar,
+                // aligned to the bar's physical right edge (same
+                // centred column as the bar), in both languages.
+                // Primary skip is rightmost, then next-episode,
+                // then dismiss. While the bar is hidden the pill
+                // rests low in the corner and glides up over the
+                // bar when any press brings the bar back.
                 VStack {
                     Spacer()
-                    HStack(alignment: .center, spacing: 14) {
+                    HStack(alignment: .center, spacing: 12) {
+                        Spacer()
                         Button {
-                            applySkip(segment, automatic: false)
+                            dismissedSegments.insert(segment.kind)
+                            showControls()
                         } label: {
-                            Label(skipTitle(segment.kind),
-                                  systemImage: "forward.end.fill")
-                                .font(.system(size: 23, weight: .semibold))
-                                .padding(.horizontal, 24)
-                                .padding(.vertical, 12)
-                                .frostedGlass(cornerRadius: 12)
-                                .foregroundColor(.white)
+                            Text(store.tr("إخفاء", "Dismiss"))
+                                .font(.system(size: 22, weight: .medium))
+                                .foregroundColor(.white.opacity(0.85))
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
+                                .frostedGlass(cornerRadius: 999)
                         }
                         .buttonStyle(SnowyGlassFocusButtonStyle(
-                            cornerRadius: 12, scale: 1.06))
-                        .focused($skipButtonFocused)
+                            cornerRadius: 999, scale: 1.06))
                         if segment.kind == .outro,
                            request.hasNextEpisode,
                            store.settings.showNextEpisode,
@@ -818,35 +1087,39 @@ struct PlayerView: View {
                                 Label(store.tr("الحلقة التالية",
                                                "Next Episode"),
                                       systemImage: "forward.end.fill")
-                                    .font(.system(size: 23,
+                                    .font(.system(size: 22,
                                                   weight: .semibold))
                                     .padding(.horizontal, 18)
                                     .padding(.vertical, 10)
-                                    .frostedGlass(cornerRadius: 12)
+                                    .frostedGlass(cornerRadius: 999)
                                     .foregroundColor(.white)
                             }
                             .buttonStyle(SnowyGlassFocusButtonStyle(
-                                cornerRadius: 12, scale: 1.06))
+                                cornerRadius: 999, scale: 1.06))
                         }
                         Button {
-                            dismissedSegments.insert(segment.kind)
-                            showControls()
+                            applySkip(segment, automatic: false)
                         } label: {
-                            Text(store.tr("إخفاء", "Dismiss"))
-                                .font(.system(size: 23, weight: .medium))
-                                .foregroundColor(.white.opacity(0.85))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
+                            Label(skipTitle(segment.kind),
+                                  systemImage: "forward.end.fill")
+                                .font(.system(size: 22, weight: .semibold))
+                                .padding(.horizontal, 22)
+                                .padding(.vertical, 10)
+                                .frostedGlass(cornerRadius: 999)
+                                .foregroundColor(.white)
                         }
                         .buttonStyle(SnowyGlassFocusButtonStyle(
-                            cornerRadius: 12, scale: 1.06))
-                        Spacer()
+                            cornerRadius: 999, scale: 1.06))
+                        .focused($skipButtonFocused)
                     }
+                    .frame(maxWidth: PlayerChromeLayout.barMaxWidth)
                 }
-                .environment(\.layoutDirection,
-                             store.settings.language.layoutDirection)
-                .padding(.horizontal, 90)
-                .padding(.bottom, controlsVisible ? 250 : 60)
+                .frame(maxWidth: .infinity)
+                .environment(\.layoutDirection, .leftToRight)
+                .padding(.horizontal, 60)
+                .padding(.bottom, controlsVisible
+                         ? PlayerChromeLayout.skipBottomPaddingVisible
+                         : PlayerChromeLayout.skipBottomPaddingHidden)
                 .animation(.easeOut(duration: 0.25),
                            value: controlsVisible)
             }
@@ -2078,7 +2351,26 @@ struct RemuxPlayerView: View {
     @State private var bufferedPosition: Double = 0
     /// Which transport control holds focus; any focus move is a
     /// remote press, so it restarts the host auto-hide timer.
+    /// 0 = time bar (scrub), 1...7 = transport, 8/9/10 = audio /
+    /// subtitles / source under the bar, 11 = close.
     @FocusState private var focusedControl: Int?
+    // Scrubbing: presses accumulate into scrubTarget with a
+    // preview bubble; the engine seek commits after a short
+    // idle pause (or Select), so rapid presses glide instead
+    // of stutter-seeking the remux engine on every press.
+    @State private var scrubTarget: Double?
+    @State private var scrubStartTime: Double = 0
+    @State private var scrubDirection: Double = 1
+    @State private var scrubRepeatCount = 0
+    @State private var lastScrubPressAt = Date.distantPast
+    @State private var scrubGeneration = 0
+    @State private var scrubCommitTask: Task<Void, Never>?
+    @StateObject private var thumbnailProvider =
+        SeekThumbnailProvider()
+
+    /// What the time bar / labels show: the scrub target while
+    /// scrubbing, otherwise the live playhead.
+    private var displayTime: Double { scrubTarget ?? currentTime }
 
     private var engine: AetherEngine? { RemuxEngineHost.shared.engine }
     private var isPlaying: Bool { state == .playing }
@@ -2146,27 +2438,39 @@ struct RemuxPlayerView: View {
                         else { engine.play() }
                     }
                     .onChange(of: seekNonce) { _ in
+                        cancelScrub()
                         let target = seekTarget
                         Task { await engine.seek(to: target) }
                     }
                     .onChange(of: subtitleSelectionNonce) { _ in
                         applySubtitleSelection(engine)
                     }
-                    .onDisappear { engine.stop() }
+                    .onDisappear {
+                        scrubCommitTask?.cancel()
+                        thumbnailProvider.cancel()
+                        engine.stop()
+                    }
             }
 
             subtitleOverlay
             if isLoading, loadError == nil { loadingOverlay }
-            VStack {
+            VStack(spacing: 0) {
                 topBar
                 Spacer()
                 transportBar
+                belowBarRow
+                    .padding(.top,
+                             PlayerChromeLayout.belowRowSpacing)
             }
-            .padding(.horizontal, 90)
-            .padding(.vertical, 60)
-            // Item 28: chrome + time indicator auto-hide together;
-            // hidden controls are unfocusable so Select cannot hit
-            // an invisible button.
+            .frame(maxWidth: PlayerChromeLayout.barMaxWidth)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 60)
+            .padding(.top, 56)
+            .padding(.bottom, PlayerChromeLayout.bottomPadding)
+            // Chrome + time indicator auto-hide together; hidden
+            // controls are unfocusable so Select cannot hit an
+            // invisible button. Any remote press brings it back
+            // (host press observer + focus moves + play/pause).
             .opacity(controlsVisible ? 1 : 0)
             .focusable(controlsVisible)
             .allowsHitTesting(controlsVisible)
@@ -2174,7 +2478,12 @@ struct RemuxPlayerView: View {
                        value: controlsVisible)
             .environment(\.layoutDirection,
                          store.settings.language.layoutDirection)
-            .onChange(of: focusedControl) { _ in onInteraction() }
+            .onChange(of: focusedControl) { control in
+                // Focus ARRIVING somewhere is a remote press;
+                // focus clearing is chrome hiding, not a press
+                // (counting it would instantly re-show the bar).
+                if control != nil { onInteraction() }
+            }
             .onChange(of: controlsVisible) { visible in
                 if visible {
                     // Land on play/pause when chrome reappears.
@@ -2182,14 +2491,20 @@ struct RemuxPlayerView: View {
                 } else {
                     // Release transport focus so the host's
                     // hidden anchor / skip button is the single
-                    // focus owner while chrome is hidden.
+                    // focus owner while chrome is hidden. A
+                    // scrub still open when chrome hides (Menu)
+                    // is discarded, not committed.
                     focusedControl = nil
+                    cancelScrub()
                 }
             }
             .onAppear {
                 // Default focus on entry is play/pause too
                 // (controls start visible, so onChange never fires).
                 if controlsVisible { focusedControl = 4 }
+                thumbnailProvider.configure(
+                    url: url,
+                    headers: request.stream.requestHeaders)
             }
         }
     }
@@ -2393,20 +2708,19 @@ struct RemuxPlayerView: View {
             }
             .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 26, scale: 1.1))
             .foregroundColor(.white.opacity(0.85))
+            .focused($focusedControl, equals: 11)
         }
     }
 
+    /// Buffering: a lone spinning indicator, nothing else —
+    /// no card, no text over the picture.
     private var loadingOverlay: some View {
-        VStack(spacing: 24) {
-            ProgressView()
-                .scaleEffect(1.6)
-            Text(store.tr("جارٍ تحميل الملف… ملفات الريمكس الثقيلة تحتاج لحظات واتصالًا سريعًا",
-                          "Loading… heavy remux files need a moment and a fast connection"))
-                .font(.system(size: 27))
-                .foregroundColor(.white.opacity(0.85))
-        }
-        .padding(40)
-        .frostedGlass(cornerRadius: 24)
+        ProgressView()
+            .progressViewStyle(.circular)
+            .tint(.white)
+            .scaleEffect(1.8)
+            .shadow(color: .black.opacity(0.6), radius: 12)
+            .allowsHitTesting(false)
     }
 
     /// Host-drawn subtitles: text cues styled per settings, PGS bitmap
@@ -2426,11 +2740,11 @@ struct RemuxPlayerView: View {
                     cueView(cue)
                 }
                 if store.settings.subtitlePosition == .lowerThird {
-                    Spacer().frame(height: controlsVisible ? 260 : 120)
+                    Spacer().frame(height: controlsVisible ? 245 : 110)
                 } else if store.settings.subtitlePosition == .center {
                     Spacer()
                 } else {
-                    Spacer().frame(height: controlsVisible ? 270 : 150)
+                    Spacer().frame(height: controlsVisible ? 255 : 140)
                 }
             }
             .padding(.horizontal, 90)
@@ -2471,100 +2785,191 @@ struct RemuxPlayerView: View {
         }
     }
 
-    /// Item 27: progress fills right-to-left in Arabic (current
-    /// time at the right, fill grows leftwards, buffered ahead of
-    /// the playhead); left-to-right in English. The bar forces a
-    /// physical LTR layout internally so anchoring is explicit
-    /// and never double-flips with the RTL environment.
+    /// Time bar: ALWAYS left-to-right, in both languages —
+    /// start at the left, fill grows rightwards, current time
+    /// at the left, remaining at the right. Focusable: with the
+    /// bar focused, left/right scrub (accelerating, with the
+    /// preview bubble), Select commits, Up goes to close, Down
+    /// back to play/pause.
     private var progressBar: some View {
         let fraction: CGFloat = duration > 0
-            ? CGFloat(min(max(currentTime / duration, 0), 1)) : 0
+            ? CGFloat(min(max(displayTime / duration, 0), 1)) : 0
         let bufferedFraction: CGFloat = duration > 0
             ? CGFloat(min(max(bufferedPosition / duration, 0), 1)) : 0
-        let isRTL = store.settings.language.layoutDirection
-            == .rightToLeft
-        let anchor: Alignment = isRTL ? .trailing : .leading
+        let scrubbing = scrubTarget != nil
+        let focused = focusedControl == 0
+        let trackHeight: CGFloat = focused || scrubbing ? 10 : 6
+        let knobSize: CGFloat = focused || scrubbing ? 22 : 15
         return GeometryReader { geometry in
-            ZStack(alignment: anchor) {
+            ZStack(alignment: .leading) {
                 Capsule()
                     .fill(Color.white.opacity(0.25))
-                    .frame(height: 6)
+                    .frame(height: trackHeight)
                 Capsule()
                     .fill(Color.white.opacity(0.45))
                     .frame(width: geometry.size.width
-                           * bufferedFraction, height: 6)
+                           * bufferedFraction, height: trackHeight)
                 Capsule()
                     .fill(Color.white)
                     .frame(width: geometry.size.width * fraction,
-                           height: 6)
+                           height: trackHeight)
                 Circle()
                     .fill(Color.white)
-                    .frame(width: 16, height: 16)
-                    .offset(x: isRTL
-                            ? -(geometry.size.width * fraction) + 8
-                            : (geometry.size.width * fraction) - 8)
+                    .frame(width: knobSize, height: knobSize)
+                    .shadow(color: .black.opacity(0.45), radius: 5)
+                    .offset(x: geometry.size.width * fraction
+                            - knobSize / 2)
             }
             .frame(maxHeight: .infinity)
+            .overlay(alignment: .topLeading) {
+                if scrubbing {
+                    scrubPreviewBubble
+                        .offset(
+                            x: min(max(geometry.size.width * fraction
+                                       - 150, -100),
+                                   max(geometry.size.width - 200,
+                                       -100)),
+                            y: -188)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.easeOut(duration: 0.15), value: scrubbing)
         }
-        .frame(height: 16)
+        .frame(height: 26)
         .environment(\.layoutDirection, .leftToRight)
+        .focusable(true)
+        .focused($focusedControl, equals: 0)
+        .onMoveCommand { direction in
+            switch direction {
+            case .left:
+                scrub(by: -10)
+            case .right:
+                scrub(by: 10)
+            case .up:
+                focusedControl = 11
+            case .down:
+                focusedControl = 4
+            @unknown default:
+                break
+            }
+        }
+        .onTapGesture { commitScrub() }
+        .accessibilityLabel(store.tr(
+            "شريط الوقت — يمين ويسار للتنقل",
+            "Time bar — left and right to scrub"))
     }
 
-    /// Items 10/11: fully RTL (Arabic) frosted-glass transport
-    /// bar. Reading order = code order: previous episode,
-    /// seek back, play/pause, seek forward, next episode, then
-    /// audio / subtitles at the trailing edge. In Arabic the
-    /// first control rests at the physical right and focus
-    /// walks leftwards; progress fills right-to-left with the
-    /// current time at the right (see progressBar).
+    /// Seek preview bubble floating over the scrub position:
+    /// frame thumbnail when the engine/container allows one
+    /// (best effort, see SeekThumbnailProvider), always the
+    /// target time and signed jump. The previous frame stays
+    /// until the next lands, so fast scrubbing reads as fluid
+    /// motion rather than flicker.
+    private var scrubPreviewBubble: some View {
+        let target = scrubTarget ?? currentTime
+        return ZStack(alignment: .bottom) {
+            if let image = thumbnailProvider.image {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 300, height: 169)
+                    .clipped()
+            } else {
+                ZStack {
+                    Color.black.opacity(0.55)
+                    Image(systemName: "film")
+                        .font(.system(size: 40))
+                        .foregroundColor(.white.opacity(0.65))
+                }
+                .frame(width: 300, height: 169)
+            }
+            Text("\(Self.formatTime(target))  \(Self.deltaText(target - scrubStartTime))")
+                .font(.system(size: 22, weight: .semibold,
+                              design: .monospaced))
+                .foregroundColor(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 5)
+                .background(Color.black.opacity(0.72))
+                .clipShape(Capsule())
+                .padding(.bottom, 10)
+        }
+        .frame(width: 300, height: 169)
+        .clipShape(RoundedRectangle(cornerRadius: 18,
+                                    style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18,
+                                  style: .continuous)
+            .stroke(Color.white.opacity(0.35), lineWidth: 1))
+        .shadow(color: .black.opacity(0.55), radius: 18, y: 8)
+        .allowsHitTesting(false)
+    }
+
+    private static func deltaText(_ delta: Double) -> String {
+        let sign = delta < 0 ? "-" : "+"
+        let total = Int(abs(delta).rounded())
+        if total >= 3600 {
+            return String(format: "%@%d:%02d:%02d", sign,
+                          total / 3600, (total % 3600) / 60,
+                          total % 60)
+        }
+        return String(format: "%@%d:%02d", sign,
+                      total / 60, total % 60)
+    }
+
+    /// Modern slim glass control bar: one centred floating
+    /// capsule — LTR time bar on top, compact transport under
+    /// it. Audio / subtitles / source live in the row below
+    /// the bar (belowBarRow), skip directly above it.
     private var transportBar: some View {
-        VStack(spacing: 18) {
-            HStack(spacing: 20) {
-                Text(Self.formatTime(currentTime))
-                    .font(.system(size: 24, design: .monospaced))
+        VStack(spacing: 8) {
+            HStack(spacing: 16) {
+                Text(Self.formatTime(displayTime))
+                    .font(.system(size: 20, design: .monospaced))
+                    .frame(minWidth: 92, alignment: .leading)
                     .accessibilityLabel(store.tr(
                         "الوقت الحالي", "Current time"))
                 progressBar
                 Text("-" + Self.formatTime(
-                        max(duration - currentTime, 0)))
-                    .font(.system(size: 24, design: .monospaced))
+                        max(duration - displayTime, 0)))
+                    .font(.system(size: 20, design: .monospaced))
+                    .frame(minWidth: 92, alignment: .trailing)
                     .accessibilityLabel(store.tr(
                         "الوقت المتبقي", "Time remaining"))
             }
             .foregroundColor(.white)
 
-            HStack(spacing: 16) {
+            HStack(spacing: 10) {
                 if request.type == "series" {
-                transportButton(
-                    symbol: "backward.end.fill", focus: 1,
-                    label: store.tr("الحلقة السابقة",
-                                    "Previous Episode"),
-                    enabled: onPreviousEpisode != nil) {
-                    onPreviousEpisode?()
-                }
+                    transportButton(
+                        symbol: "backward.end.fill", focus: 1,
+                        label: store.tr("الحلقة السابقة",
+                                        "Previous Episode"),
+                        enabled: onPreviousEpisode != nil) {
+                        onPreviousEpisode?()
+                    }
                 }
                 transportButton(
                     symbol: "gobackward.60", focus: 2,
                     label: store.tr("رجوع ٦٠ ثانية",
                                     "Back 60 seconds")) {
-                    seek(by: -60)
+                    scrub(by: -60)
                 }
                 transportButton(
                     symbol: "gobackward.10", focus: 3,
                     label: store.tr("رجوع ١٠ ثوانٍ",
                                     "Back 10 seconds")) {
-                    seek(by: -10)
+                    scrub(by: -10)
                 }
                 Button {
                     onInteraction()
+                    commitScrub()
                     if isPlaying { engine?.pause() }
                     else { engine?.play() }
                 } label: {
                     Image(systemName: isPlaying
                           ? "pause.fill" : "play.fill")
-                        .font(.system(size: 44))
-                        .padding(.horizontal, 26)
-                        .padding(.vertical, 12)
+                        .font(.system(size: 34))
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 8)
                 }
                 .focused($focusedControl, equals: 4)
                 .accessibilityLabel(isPlaying
@@ -2574,78 +2979,211 @@ struct RemuxPlayerView: View {
                     symbol: "goforward.10", focus: 5,
                     label: store.tr("تقديم ١٠ ثوانٍ",
                                     "Forward 10 seconds")) {
-                    seek(by: 10)
+                    scrub(by: 10)
                 }
                 transportButton(
                     symbol: "goforward.60", focus: 6,
                     label: store.tr("تقديم ٦٠ ثانية",
                                     "Forward 60 seconds")) {
-                    seek(by: 60)
+                    scrub(by: 60)
                 }
                 if request.type == "series" {
-                transportButton(
-                    symbol: "forward.end.fill", focus: 7,
-                    label: store.tr("الحلقة التالية",
-                                    "Next Episode"),
-                    enabled: onNextEpisode != nil) {
-                    onNextEpisode?()
+                    transportButton(
+                        symbol: "forward.end.fill", focus: 7,
+                        label: store.tr("الحلقة التالية",
+                                        "Next Episode"),
+                        enabled: onNextEpisode != nil) {
+                        onNextEpisode?()
+                    }
                 }
-                }
-
-                Spacer()
-
-                Button {
-                    onInteraction()
-                    cycleAudioTrack()
-                } label: {
-                    Label(trackLabel(audioTracks,
-                                     activeID: activeAudioID,
-                                     fallback: store.tr(
-                                        "الصوت", "Audio")),
-                          systemImage: "speaker.wave.2.fill")
-                        .lineLimit(1)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                }
-                .disabled(audioTracks.count < 2)
-                .opacity(audioTracks.count < 2 ? 0.45 : 1)
-                .focused($focusedControl, equals: 8)
-                .accessibilityLabel(store.tr(
-                    "مسار الصوت — اضغط للتبديل",
-                    "Audio track — press to switch"))
-
-                Button {
-                    onInteraction()
-                    cycleSubtitleTrack()
-                } label: {
-                    Label(trackLabel(subtitleTracks,
-                                     activeID: activeSubtitleID,
-                                     fallback: store.tr(
-                                        "الترجمة", "Subtitles")),
-                          systemImage: "captions.bubble.fill")
-                        .lineLimit(1)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                }
-                .disabled(subtitleTracks.isEmpty)
-                .opacity(subtitleTracks.isEmpty ? 0.45 : 1)
-                .focused($focusedControl, equals: 9)
-                .accessibilityLabel(store.tr(
-                    "الترجمة — اضغط للتبديل أو الإيقاف",
-                    "Subtitles — press to switch or turn off"))
             }
-            .font(.system(size: 27))
+            .font(.system(size: 26))
             .foregroundColor(.white)
-            // Items 5/8: one snowy-glass focus ring per button.
             .buttonStyle(SnowyGlassFocusButtonStyle(
                 cornerRadius: 14, scale: 1.08))
         }
-        // Frosted snowy glass bar (ultra-thin material + snow
-        // wash + white gradient edge via frostedGlass).
-        .padding(.horizontal, 34)
-        .padding(.vertical, 22)
+        .padding(.horizontal, 26)
+        .padding(.vertical, 14)
+        .frame(height: PlayerChromeLayout.barHeight)
         .frostedGlass(cornerRadius: 28)
         .opacity(store.cinemaModeActive ? 0.85 : 1)
+        .environment(\.layoutDirection, .leftToRight)
+    }
+
+    /// Row directly BELOW the bar: remaining / ends-at at the
+    /// left; audio, subtitles and source pills grouped at the
+    /// physical right (audio rightmost), switchable
+    /// mid-episode without leaving playback.
+    private var belowBarRow: some View {
+        HStack(spacing: 12) {
+            if duration > 0, !request.isTrailer {
+                let remaining = max(duration - displayTime, 0)
+                let finish = Date().addingTimeInterval(
+                    remaining / max(speed, 0.1))
+                Text(store.tr(
+                    "المتبقي \(Self.formatTime(remaining)) • ينتهي الساعة \(Self.clockText(finish))",
+                    "\(Self.formatTime(remaining)) left • Ends at \(Self.clockText(finish))"))
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundColor(.white.opacity(0.75))
+                    .lineLimit(1)
+                    .shadow(color: .black.opacity(0.8),
+                            radius: 6, y: 1)
+            }
+            Spacer()
+            sourceMenu
+            subtitlesMenu
+            audioMenu
+        }
+        .frame(height: PlayerChromeLayout.belowRowHeight)
+        .font(.system(size: 22, weight: .semibold))
+        .foregroundColor(.white)
+        .buttonStyle(SnowyGlassFocusButtonStyle(
+            cornerRadius: 999, scale: 1.06))
+        .environment(\.layoutDirection, .leftToRight)
+    }
+
+    private static func clockText(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: date)
+    }
+
+    private func belowBarPill(_ title: String,
+                              symbol: String) -> some View {
+        Label(title, systemImage: symbol)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 9)
+            .frostedGlass(cornerRadius: 999)
+    }
+
+    private var audioMenu: some View {
+        Menu {
+            if audioTracks.isEmpty {
+                Text(store.tr("لا مسارات صوت",
+                              "No audio tracks"))
+            }
+            ForEach(audioTracks, id: \.id) { track in
+                Button {
+                    onInteraction()
+                    engine?.selectAudioTrack(index: track.id)
+                } label: {
+                    Label(trackLabel([track], activeID: track.id,
+                                     fallback: store.tr(
+                                        "الصوت", "Audio")),
+                          systemImage: track.id == activeAudioID
+                              ? "checkmark.circle.fill" : "circle")
+                }
+            }
+        } label: {
+            belowBarPill(
+                shortTrackLabel(audioTracks,
+                                activeID: activeAudioID,
+                                fallback: store.tr(
+                                    "الصوت", "Audio")),
+                symbol: "speaker.wave.2.fill")
+        }
+        .buttonStyle(SnowyGlassFocusButtonStyle(
+            cornerRadius: 999, scale: 1.06))
+        .focused($focusedControl, equals: 8)
+        .opacity(audioTracks.isEmpty ? 0.45 : 1)
+        .accessibilityLabel(store.tr(
+            "مسار الصوت — اضغط للتبديل أثناء التشغيل",
+            "Audio track — press to switch during playback"))
+    }
+
+    private var subtitlesMenu: some View {
+        Menu {
+            Button {
+                onInteraction()
+                engine?.clearSubtitle()
+            } label: {
+                Label(store.tr("إيقاف الترجمة", "Subtitles Off"),
+                      systemImage: activeSubtitleID == nil
+                          ? "checkmark.circle.fill" : "circle")
+            }
+            ForEach(subtitleTracks, id: \.id) { track in
+                Button {
+                    onInteraction()
+                    engine?.selectSubtitleTrack(index: track.id)
+                } label: {
+                    Label(trackLabel([track], activeID: track.id,
+                                     fallback: store.tr(
+                                        "الترجمة", "Subtitles")),
+                          systemImage: track.id == activeSubtitleID
+                              ? "checkmark.circle.fill" : "circle")
+                }
+            }
+        } label: {
+            belowBarPill(
+                activeSubtitleID == nil
+                    ? store.tr("الترجمة: إيقاف", "Subtitles: Off")
+                    : shortTrackLabel(subtitleTracks,
+                                      activeID: activeSubtitleID,
+                                      fallback: store.tr(
+                                        "الترجمة", "Subtitles")),
+                symbol: "captions.bubble.fill")
+        }
+        .buttonStyle(SnowyGlassFocusButtonStyle(
+            cornerRadius: 999, scale: 1.06))
+        .focused($focusedControl, equals: 9)
+        .opacity(subtitleTracks.isEmpty ? 0.45 : 1)
+        .accessibilityLabel(store.tr(
+            "الترجمة — اضغط للتبديل أو الإيقاف أثناء التشغيل",
+            "Subtitles — press to switch or turn off during playback"))
+    }
+
+    /// Current source, mid-episode: name + parsed quality.
+    /// Switching to a different stream needs the stream list
+    /// (the player is handed one stream), so the menu states
+    /// that plainly instead of pretending to switch in place.
+    private var sourceMenu: some View {
+        let info = StreamParser.parse(request.stream)
+        let quality = [info.qualityLabel,
+                       info.hdr.isHDR ? info.hdr.label : ""]
+            .filter { !$0.isEmpty }.joined(separator: " ")
+        return Menu {
+            Text(request.stream.displayName)
+            if !quality.isEmpty || !info.codecLabel.isEmpty {
+                Text([quality, info.codecLabel, info.audioLabel]
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " • "))
+            }
+            Divider()
+            Text(store.tr(
+                "المصدر الحالي — التبديل لمصدر آخر من قائمة الروابط",
+                "Current source — switch from the stream list"))
+        } label: {
+            belowBarPill(
+                quality.isEmpty
+                    ? store.tr("المصدر", "Source")
+                    : store.tr("المصدر • \(quality)",
+                               "Source • \(quality)"),
+                symbol: "antenna.radiowaves.left.and.right")
+        }
+        .buttonStyle(SnowyGlassFocusButtonStyle(
+            cornerRadius: 999, scale: 1.06))
+        .focused($focusedControl, equals: 10)
+        .accessibilityLabel(store.tr(
+            "المصدر الحالي", "Current source"))
+    }
+
+    /// Compact pill label: language + codec when known.
+    private func shortTrackLabel(_ tracks: [TrackInfo],
+                                 activeID: Int?,
+                                 fallback: String) -> String {
+        guard let activeID,
+              let track = tracks.first(where: { $0.id == activeID })
+        else { return fallback }
+        let parts = [track.language, track.codec]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+        if !parts.isEmpty {
+            return fallback + " • " + parts.joined(separator: " ")
+        }
+        return trackLabel(tracks, activeID: activeID,
+                          fallback: fallback)
     }
 
     private func transportButton(
@@ -2657,8 +3195,8 @@ struct RemuxPlayerView: View {
             action()
         } label: {
             Image(systemName: symbol)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
         }
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.35)
@@ -2668,12 +3206,83 @@ struct RemuxPlayerView: View {
 
     // MARK: Transport helpers
 
-    private func seek(by seconds: Double) {
-        guard let engine else { return }
-        let target = min(max(currentTime + seconds, 0),
-                         duration > 0 ? duration : currentTime + seconds)
-        learnFromSeek(from: currentTime, to: target)
-        Task { await engine.seek(to: target) }
+    /// One scrub press. Presses accumulate into a preview
+    /// target instead of seeking the engine every time; the
+    /// step accelerates with press cadence (rapid repeats
+    /// ×2/×4/×8) and the bubble glides with an animation
+    /// matched to that cadence, thumbnails coalescing to the
+    /// latest target (see SeekThumbnailProvider). The real
+    /// seek commits after ~0.85 s without a press, or on
+    /// Select / play-pause.
+    private func scrub(by baseStep: Double) {
+        onInteraction()
+        guard duration > 0 else { return }
+        let now = Date()
+        let direction: Double = baseStep >= 0 ? 1 : -1
+        let interval = now.timeIntervalSince(lastScrubPressAt)
+        if scrubTarget != nil, direction == scrubDirection,
+           interval < 0.85 {
+            scrubRepeatCount += 1
+        } else {
+            scrubRepeatCount = 0
+            if scrubTarget == nil { scrubStartTime = currentTime }
+        }
+        scrubDirection = direction
+        lastScrubPressAt = now
+        let multiplier: Double = scrubRepeatCount >= 7 ? 8
+            : scrubRepeatCount >= 4 ? 4
+            : scrubRepeatCount >= 2 ? 2 : 1
+        let step = min(abs(baseStep) * multiplier, 240)
+        let base = scrubTarget ?? currentTime
+        let target = min(max(base + direction * step, 0),
+                         max(duration - 1, 0))
+        scrubGeneration += 1
+        // Glide duration follows press cadence: fast presses,
+        // fast glide; a lone press settles gently.
+        withAnimation(.easeOut(
+            duration: min(max(interval, 0.12), 0.32))) {
+            scrubTarget = target
+        }
+        thumbnailProvider.request(
+            time: target,
+            tolerance: min(max(step * 0.5, 2), 30),
+            direction: direction, step: step)
+        scrubCommitTask?.cancel()
+        let generation = scrubGeneration
+        scrubCommitTask = Task {
+            try? await Task.sleep(nanoseconds: 850_000_000)
+            guard !Task.isCancelled,
+                  generation == scrubGeneration else { return }
+            commitScrub()
+        }
+    }
+
+    /// Commit the preview target to the engine. The bubble
+    /// stays up until the seek lands, so the bar never snaps
+    /// back to the pre-scrub position in between.
+    private func commitScrub() {
+        guard let target = scrubTarget, let engine else { return }
+        scrubCommitTask?.cancel()
+        scrubCommitTask = nil
+        learnFromSeek(from: scrubStartTime, to: target)
+        scrubGeneration += 1
+        let generation = scrubGeneration
+        Task {
+            await engine.seek(to: target)
+            guard generation == scrubGeneration else { return }
+            withAnimation(.easeOut(duration: 0.2)) {
+                scrubTarget = nil
+            }
+            thumbnailProvider.cancel()
+        }
+    }
+
+    private func cancelScrub() {
+        scrubCommitTask?.cancel()
+        scrubCommitTask = nil
+        scrubGeneration += 1
+        scrubTarget = nil
+        thumbnailProvider.cancel()
     }
 
     /// Smart skip learning: a forward seek from the very start
@@ -2695,29 +3304,6 @@ struct RemuxPlayerView: View {
             store.learnOutroStart(
                 showID: showID,
                 secondsBeforeEnd: duration - from)
-        }
-    }
-
-    private func cycleAudioTrack() {
-        guard let engine, audioTracks.count > 1 else { return }
-        let index = audioTracks.firstIndex { $0.id == activeAudioID } ?? -1
-        let next = audioTracks[(index + 1) % audioTracks.count]
-        engine.selectAudioTrack(index: next.id)
-    }
-
-    private func cycleSubtitleTrack() {
-        guard let engine, !subtitleTracks.isEmpty else { return }
-        // Cycle: off → track 1 → track 2 → … → off.
-        guard let activeSubtitleID,
-              let index = subtitleTracks.firstIndex(where: { $0.id == activeSubtitleID })
-        else {
-            engine.selectSubtitleTrack(index: subtitleTracks[0].id)
-            return
-        }
-        if index + 1 < subtitleTracks.count {
-            engine.selectSubtitleTrack(index: subtitleTracks[index + 1].id)
-        } else {
-            engine.clearSubtitle()
         }
     }
 
