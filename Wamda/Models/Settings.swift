@@ -653,6 +653,11 @@ struct CustomizationSettings: Codable, Hashable {
     /// capability; leave off unless the TV is known to support DV and
     /// playback falls back to HDR10 without it.
     var panelPresentsDolbyVision: Bool = true   // LG C2 presents Dolby Vision
+    /// Route Dolby Vision Profile 7 (dual-layer FEL) streams to
+    /// Infuse automatically instead of the internal player.
+    /// Default OFF: internal playback stays the behaviour until
+    /// the user explicitly enables the Infuse handoff.
+    var routeProfile7ToInfuse: Bool = false
     /// Dialogue lift (center-channel gain) for TV-speaker downmix.
     var dialogueBoost: Bool = true
     /// Loudness normalization target for quiet remux mixes.
@@ -824,6 +829,7 @@ struct CustomizationSettings: Codable, Hashable {
         subtitleFormat = c.tolerant(SubtitleFormatPreference.self, forKey: .subtitleFormat, default: d.subtitleFormat)
         matchContentEnabled = c.tolerant(Bool.self, forKey: .matchContentEnabled, default: d.matchContentEnabled)
         panelPresentsDolbyVision = c.tolerant(Bool.self, forKey: .panelPresentsDolbyVision, default: d.panelPresentsDolbyVision)
+        routeProfile7ToInfuse = c.tolerant(Bool.self, forKey: .routeProfile7ToInfuse, default: d.routeProfile7ToInfuse)
         dialogueBoost = c.tolerant(Bool.self, forKey: .dialogueBoost, default: d.dialogueBoost)
         loudnessNormalization = c.tolerant(Bool.self, forKey: .loudnessNormalization, default: d.loudnessNormalization)
         activeProvider = c.tolerant(AccountProvider.self, forKey: .activeProvider, default: d.activeProvider)

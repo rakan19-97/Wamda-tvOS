@@ -27,6 +27,54 @@ enum WamdaTypography {
     }
 }
 
+/// tvOS layout metrics (proportions overhaul): one source of
+/// truth for Browse/Components so every screen shares the same
+/// margins, poster geometry, spacing, and type floors instead
+/// of per-view magic numbers drifting apart. Content sits
+/// 90pt from each side (plus any overlay-sidebar clearance the
+/// caller adds) and 60pt top/bottom; the standard portrait
+/// poster is 260x390 and the focused landscape morph widens
+/// at that same height. Body text never goes below 27,
+/// captions never below 23, chips/buttons are at least 56 tall.
+enum WamdaMetrics {
+    static let sideMargin: CGFloat = 90
+    static let verticalMargin: CGFloat = 60
+    static let itemSpacing: CGFloat = 32
+    static let rowSpacing: CGFloat = 36
+    static let chipMinHeight: CGFloat = 56
+    static let rowTitleSize: CGFloat = 38
+    static let bodySize: CGFloat = 27
+    static let captionSize: CGFloat = 23
+
+    /// Portrait poster width per size setting (standard 260).
+    /// Normalised here because PosterSize.width (180/240/320)
+    /// made standard rows read small on a 1080p TV.
+    static func portraitWidth(
+        _ settings: CustomizationSettings) -> CGFloat {
+        switch settings.posterSize {
+        case .compact: return 220
+        case .standard: return 260
+        case .large: return 300
+        }
+    }
+
+    /// Card width in rows AND grids (one geometry everywhere).
+    /// Landscape shape keeps the old 1.5x width so a landscape
+    /// row still shows several titles; only the focus morph
+    /// widens at full portrait height.
+    static func posterWidth(
+        _ settings: CustomizationSettings) -> CGFloat {
+        let portrait = portraitWidth(settings)
+        return settings.posterShape == .landscape
+            ? portrait * 1.5 : portrait
+    }
+
+    static func posterHeight(
+        _ settings: CustomizationSettings) -> CGFloat {
+        posterWidth(settings) / settings.posterShape.aspectRatio
+    }
+}
+
 /// Width of the overlay sidebar when it floats over a full-bleed
 /// banner section (Home/Discover): banner artwork ignores it,
 /// row titles / poster rows / hero text inset by it so nothing
@@ -128,7 +176,7 @@ struct WamdaFocusButtonStyle: ButtonStyle {
         /// (full-screen banner, where scaling would crop art).
         private var focusedScale: CGFloat {
             guard scale > 1 else { return 1 }
-            return max(scale, min(store.palette.focusScale, 1.08))
+            return min(max(scale, store.palette.focusScale, 1.04), 1.08)
         }
 
         var body: some View {
@@ -350,7 +398,7 @@ struct PosterImage: View {
                 if !title.isEmpty {
                     Text(title)
                         .font(WamdaTypography.font(
-                            store.settings, size: 20))
+                            store.settings, size: WamdaMetrics.captionSize))
                         .lineLimit(3)
                         .multilineTextAlignment(.center)
                         .foregroundColor(store.palette.secondaryText)
@@ -394,11 +442,10 @@ struct PosterCard: View {
     }
 
     private var baseWidth: CGFloat {
-        let base = store.settings.posterSize.width
-        return store.settings.posterShape == .landscape ? base * 1.5 : base
+        WamdaMetrics.posterWidth(store.settings)
     }
     private var height: CGFloat {
-        baseWidth / store.settings.posterShape.aspectRatio
+        WamdaMetrics.posterHeight(store.settings)
     }
     /// Focused landscape width: 2.4x the portrait width at the
     /// same height (~1.6 aspect, backdrop lightly side-cropped).
@@ -447,7 +494,7 @@ struct PosterCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             ZStack(alignment: .topLeading) {
                 // Poster layer: always mounted, so the morph has
                 // artwork at every width and unfocusing never
@@ -518,7 +565,7 @@ struct PosterCard: View {
                 // word in half; fixed two-line height keeps rows even.
                 Text(meta.name)
                     .font(WamdaTypography.font(
-                        store.settings, size: 25, weight: .semibold))
+                        store.settings, size: WamdaMetrics.bodySize, weight: .semibold))
                     .lineLimit(2)
                     .minimumScaleFactor(0.8)
                     .fixedSize(horizontal: false, vertical: true)
@@ -528,7 +575,7 @@ struct PosterCard: View {
                     // morph: animating it would re-wrap the text
                     // every frame.
                     .frame(width: baseWidth,
-                           height: 68 * min(store.settings.textScale, 1.6),
+                           height: 76 * min(store.settings.textScale, 1.6),
                            alignment: .topLeading)
             }
         }
@@ -589,14 +636,14 @@ struct PosterCard: View {
     private func badge(_ text: String) -> some View {
         Text(text)
             .font(WamdaTypography.displayFont(
-                store.settings, size: 18, weight: .semibold))
+                store.settings, size: WamdaMetrics.captionSize, weight: .semibold))
             .foregroundColor(.white)
             .lineLimit(1)
             .fixedSize()
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
+            .padding(.horizontal, 16)
+            .frame(minHeight: WamdaMetrics.chipMinHeight)
             .background(Color.black.opacity(0.65))
-            .cornerRadius(8)
+            .cornerRadius(12)
     }
 }
 
@@ -658,11 +705,16 @@ struct PosterRow: View {
     /// banner above the row can hand focus down explicitly
     /// (its move commands are intercepted for title switching).
     var firstItemFocus: FocusState<Bool>.Binding? = nil
+    /// Item to refocus when the row reappears (returning from a
+    /// detail page restores scroll/focus instead of jumping to
+    /// the banner — Rakan 2026-12-22).
+    var restoreFocusID: String? = nil
     @FocusState private var focusedID: String?
 
     init(title: String, items: [MetaPreview],
          onFocusItem: ((MetaPreview?) -> Void)? = nil,
-         firstItemFocus: FocusState<Bool>.Binding? = nil) {
+         firstItemFocus: FocusState<Bool>.Binding? = nil,
+         restoreFocusID: String? = nil) {
         self.title = title
         // Stable, unique IDs: add-on catalogs sometimes repeat a
         // title; duplicate ForEach IDs cause disappearing cells and
@@ -673,17 +725,18 @@ struct PosterRow: View {
         }.prefix(60))
         self.onFocusItem = onFocusItem
         self.firstItemFocus = firstItemFocus
+        self.restoreFocusID = restoreFocusID
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 24) {
             HStack(spacing: 14) {
                 RoundedRectangle(cornerRadius: 3)
                     .fill(store.palette.accent)
-                    .frame(width: 7, height: 38)
+                    .frame(width: 8, height: 44)
                 Text(title)
                     .font(WamdaTypography.font(
-                        store.settings, size: 36, weight: .bold))
+                        store.settings, size: WamdaMetrics.rowTitleSize, weight: .bold))
                     .foregroundColor(store.palette.primaryText)
                     // Full row titles: wrap to two lines / scale
                     // instead of clipping («TMDB Trending» was cut).
@@ -699,23 +752,25 @@ struct PosterRow: View {
                         .foregroundColor(store.palette.secondaryText)
                         .lineLimit(1)
                         .fixedSize()
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 4)
+                        .padding(.horizontal, 18)
+                        .frame(minHeight: WamdaMetrics.chipMinHeight)
                         .background(store.palette.surface)
-                        .cornerRadius(12)
+                        .cornerRadius(16)
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.leading, 60 + leadingChromeInset)
-            .padding(.trailing, 60)
+            .padding(.leading, WamdaMetrics.sideMargin
+                     + leadingChromeInset)
+            .padding(.trailing, WamdaMetrics.sideMargin)
 
             if items.isEmpty {
                 Text(store.tr("لا يوجد محتوى بعد", "Nothing here yet"))
-                    .font(WamdaTypography.font(store.settings,
-                                               size: 26))
+                    .font(WamdaTypography.font(
+                        store.settings, size: WamdaMetrics.bodySize))
                     .foregroundColor(store.palette.secondaryText)
-                    .padding(.leading, 60 + leadingChromeInset)
-                    .padding(.trailing, 60)
+                    .padding(.leading, WamdaMetrics.sideMargin
+                             + leadingChromeInset)
+                    .padding(.trailing, WamdaMetrics.sideMargin)
                     .padding(.bottom, 8)
             } else {
                 // RTL focus fix: with the whole app in
@@ -730,7 +785,7 @@ struct PosterRow: View {
                 // the row title above and the text inside each
                 // PosterCard stay in the UI language direction.
                 ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(alignment: .top, spacing: 32) {
+                    LazyHStack(alignment: .top, spacing: WamdaMetrics.itemSpacing) {
                         ForEach(items) { meta in
                             if meta.id == items.first?.id,
                                let firstItemFocus {
@@ -760,13 +815,13 @@ struct PosterRow: View {
                     // first poster needs its clearance at the
                     // row's trailing end in RTL and leading end
                     // in LTR.
-                    .padding(.leading, 60 + (isRTL
-                        ? 0 : leadingChromeInset))
-                    .padding(.trailing, 60 + (isRTL
-                        ? leadingChromeInset : 0))
+                    .padding(.leading, WamdaMetrics.sideMargin
+                             + (isRTL ? 0 : leadingChromeInset))
+                    .padding(.trailing, WamdaMetrics.sideMargin
+                             + (isRTL ? leadingChromeInset : 0))
                     // Room for the focus ring + subtle scale so the
                     // focused poster is never clipped by the row.
-                    .padding(.vertical, 24)
+                    .padding(.vertical, 16)
                 }
                 .environment(\.layoutDirection, .leftToRight)
                 .frame(maxWidth: .infinity)
@@ -777,6 +832,30 @@ struct PosterRow: View {
         .onChange(of: focusedID) { _, newValue in
             onFocusItem?(items.first { $0.id == newValue })
             prefetchArtwork(around: newValue)
+        }
+        .onChange(of: firstItemFocus?.wrappedValue) { _, focused in
+            // The first poster binds the caller's Bool (banner
+            // move-down / screen default focus), not focusedID,
+            // so report it through the same callback + prefetch
+            // path as every other poster; otherwise returning
+            // from its detail page lost restoration.
+            if focused == true, let first = items.first {
+                onFocusItem?(first)
+                prefetchArtwork(around: first.id)
+            }
+        }
+        .onAppear {
+            // Restore: only the row containing the last focused
+            // title claims focus, and tvOS scrolls it into view.
+            if let restoreFocusID,
+               items.contains(where: { $0.id == restoreFocusID }) {
+                if restoreFocusID == items.first?.id,
+                   let firstItemFocus {
+                    firstItemFocus.wrappedValue = true
+                } else {
+                    focusedID = restoreFocusID
+                }
+            }
         }
     }
 
@@ -794,9 +873,8 @@ struct PosterRow: View {
                 where: { $0.id == focusedID }) else { return }
         let quality = store.settings.posterQuality
         let landscape = store.settings.posterShape == .landscape
-        let cap = max(store.settings.posterSize.width * 2.4,
-                      store.settings.posterSize.width
-                        / store.settings.posterShape.aspectRatio) * 2
+        let cap = max(WamdaMetrics.posterWidth(store.settings) * 2.4,
+                      WamdaMetrics.posterHeight(store.settings)) * 2
         for meta in items[index..<min(index + 7, items.count)] {
             let raw = landscape
                 ? (meta.background ?? meta.poster) : meta.poster
@@ -821,7 +899,7 @@ struct EmptyStateView: View {
     let message: String
 
     var body: some View {
-        VStack(spacing: 24) {
+        VStack(spacing: 28) {
             Image(systemName: symbol)
                 .font(.system(size: 72))
                 .foregroundColor(store.palette.secondaryText)
@@ -837,7 +915,7 @@ struct EmptyStateView: View {
                 .foregroundColor(store.palette.secondaryText)
                 .frame(maxWidth: 900)
         }
-        .padding(64)
+        .padding(60)
         .background(
             RoundedRectangle(
                 cornerRadius: store.palette.cardCornerRadius + 10,
@@ -857,7 +935,7 @@ struct EmptyStateView: View {
                             store.palette.theme == .glass
                                 ? 0.20 : 0.08),
                                 lineWidth: 1)))
-        .padding(.horizontal, 140)
+        .padding(.horizontal, WamdaMetrics.sideMargin)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .focusSection()
     }
@@ -879,8 +957,8 @@ struct ClockCapsuleView: View {
                 .foregroundColor(.white)
                 .lineLimit(1)
                 .fixedSize()
-                .padding(.horizontal, 26)
-                .padding(.vertical, 12)
+                .padding(.horizontal, 28)
+                .frame(minHeight: WamdaMetrics.chipMinHeight)
                 .background(
                     Capsule(style: .continuous)
                         .fill(.ultraThinMaterial))
@@ -912,7 +990,7 @@ struct RatingsChipsRow: View {
     let ratings: [TitleRating]
 
     var body: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 16) {
             ForEach(ratings) { rating in
                 HStack(spacing: 10) {
                     Circle()
@@ -928,17 +1006,18 @@ struct RatingsChipsRow: View {
                             .fixedSize()
                         Text(rating.source.label)
                             .font(WamdaTypography.displayFont(
-                                store.settings, size: 17,
+                                store.settings, size: WamdaMetrics.captionSize,
                                 weight: .semibold))
                             .foregroundColor(.white.opacity(0.65))
                             .lineLimit(1)
                             .fixedSize()
                     }
                 }
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 20)
                 .padding(.vertical, 10)
+                .frame(minHeight: 72)
                 .background(
-                    RoundedRectangle(cornerRadius: 14,
+                    RoundedRectangle(cornerRadius: 16,
                                      style: .continuous)
                         .fill(.ultraThinMaterial.opacity(0.85)))
                 .overlay(
@@ -1040,7 +1119,7 @@ struct ScreensaverPostersView: View {
                     .allowsHitTesting(false)
                 VStack {
                     Spacer()
-                    HStack(alignment: .bottom, spacing: 32) {
+                    HStack(alignment: .bottom, spacing: WamdaMetrics.itemSpacing) {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(slide.name)
                                 .font(WamdaTypography.displayFont(
@@ -1060,7 +1139,8 @@ struct ScreensaverPostersView: View {
                         Spacer()
                         ClockCapsuleView()
                     }
-                    .padding(64)
+                    .padding(.horizontal, WamdaMetrics.sideMargin)
+                    .padding(.bottom, WamdaMetrics.verticalMargin)
                 }
                 .allowsHitTesting(false)
             }

@@ -42,23 +42,34 @@ struct DiscoverView: View {
     // Muted trailer preview when banner focus rests (direct only).
     @State private var bannerTrailer: AddonStream?
     @State private var bannerPreviewTask: Task<Void, Never>?
+    /// Last focused poster, restored on return from detail.
+    @State private var lastFocusedItemID: String?
+    /// Default focus is claimed once, when the banner (or, with
+    /// no banner, the first row) first exists; restoration after
+    /// a detail page must never be overridden by it.
+    @State private var didClaimDefaultFocus = false
+    @FocusState private var retryFocused: Bool
 
     var body: some View {
         Group {
-            if isSearching {
+            if isLoading && !sections.isEmpty {
                 HStack(spacing: 18) {
                     ProgressView()
                     Text(store.tr("جارٍ البحث في إضافاتك…",
                                   "Searching your add-ons…"))
                         .font(WamdaTypography.font(
-                            store.settings, size: 25,
+                            store.settings, size: WamdaMetrics.bodySize,
                             weight: .semibold))
                         .foregroundColor(
                             store.palette.secondaryText)
                         .lineLimit(1)
                     Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 60)
+                .padding(.horizontal, WamdaMetrics.sideMargin)
+                .padding(.top, WamdaMetrics.verticalMargin)
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: .topLeading)
+                .allowsHitTesting(false)
                 .accessibilityElement(children: .combine)
             }
 
@@ -74,17 +85,17 @@ struct DiscoverView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 36) {
+                    LazyVStack(alignment: .leading, spacing: WamdaMetrics.rowSpacing) {
                         if let hero = bannerHero {
                             discoverBanner(hero)
                         }
                         if sections.isEmpty && !isLoading {
-                            VStack(alignment: .leading, spacing: 28) {
+                            VStack(alignment: .leading, spacing: 32) {
                                 Text(store.tr(
                                     "ما وصل محتوى من إضافاتك بعد. تأكد أن الإضافة مفعّلة، أو جرّب تحديثها من قسم الإضافات.",
                                     "No content arrived from your add-ons yet. Check the add-on is enabled, or refresh it in the Add-ons section."))
                                     .font(WamdaTypography.font(
-                                        store.settings, size: 26))
+                                        store.settings, size: WamdaMetrics.bodySize))
                                     .foregroundColor(
                                         store.palette.secondaryText)
                                     .lineLimit(4)
@@ -103,17 +114,20 @@ struct DiscoverView: View {
                                         .foregroundColor(
                                             store.palette.primaryText)
                                         .lineLimit(1)
-                                        .padding(.horizontal, 34)
-                                        .padding(.vertical, 16)
+                                        .padding(.horizontal, 36)
+                                        .frame(minHeight:
+                                            WamdaMetrics.chipMinHeight)
                                         .background(
                                             store.palette.surface)
                                         .cornerRadius(16)
                                 }
                                 .buttonStyle(WamdaFocusButtonStyle(
                                     cornerRadius: 16, scale: 1.06))
+                                .focused($retryFocused)
                             }
-                            .padding(.leading, 60 + leadingChromeInset)
-                            .padding(.trailing, 60)
+                            .padding(.leading, WamdaMetrics.sideMargin
+                                     + leadingChromeInset)
+                            .padding(.trailing, WamdaMetrics.sideMargin)
                             .padding(.top, 140)
                             .focusSection()
                         }
@@ -121,9 +135,15 @@ struct DiscoverView: View {
                             PosterRow(
                                 title: section.title,
                                 items: section.items,
+                                onFocusItem: { item in
+                                    if let item {
+                                        lastFocusedItemID = item.id
+                                    }
+                                },
                                 firstItemFocus: section.id
                                     == sections.first?.id
-                                    ? $firstRowFocused : nil)
+                                    ? $firstRowFocused : nil,
+                                restoreFocusID: lastFocusedItemID)
                         }
                         if isLoading {
                             ProgressView()
@@ -131,8 +151,13 @@ struct DiscoverView: View {
                                 .padding(.vertical, 24)
                         }
                     }
+                    // No banner: 170 clears the overlay chrome;
+                    // with a banner the art is full-bleed and
+                    // rows start below it. Bottom is the shared
+                    // 60pt margin so the last row can scroll
+                    // clear of the screen edge under focus.
                     .padding(.top, bannerHero == nil ? 170 : 0)
-                    .padding(.bottom, 40)
+                    .padding(.bottom, WamdaMetrics.verticalMargin)
                 }
                 // Banner artwork edge-to-edge under the chrome.
                 .ignoresSafeArea()
@@ -164,6 +189,14 @@ struct DiscoverView: View {
         // on screen then.)
         .onExitCommand {
             store.requestedAppSection = "home"
+        }
+        .onChange(of: bannerHero?.id) { _, heroID in
+            claimDefaultFocusIfNeeded(heroID: heroID)
+        }
+        .onChange(of: isLoading) { _, loading in
+            if !loading {
+                claimDefaultFocusIfNeeded(heroID: bannerHero?.id)
+            }
         }
         .onChange(of: bannerFocused) { _, focused in
             if focused, let hero = bannerHero {
@@ -240,10 +273,10 @@ struct DiscoverView: View {
                     startPoint: .center, endPoint: .bottom)
                     .frame(height: 1080)
                     .allowsHitTesting(false)
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 16) {
                     Text(store.tr("مسلسلات مميزة", "Featured Series"))
                         .font(WamdaTypography.font(
-                            store.settings, size: 26, weight: .bold))
+                            store.settings, size: WamdaMetrics.bodySize, weight: .bold))
                         .foregroundColor(Color.white.opacity(0.85))
                         .lineLimit(1)
                     Text(meta.name)
@@ -284,7 +317,7 @@ struct DiscoverView: View {
                             .frame(maxWidth: 1150,
                                    alignment: .leading)
                     }
-                    HStack(spacing: 24) {
+                    HStack(spacing: 28) {
                         Label(store.tr("اضغط للتفاصيل والتشغيل",
                                        "Select for Details & Play"),
                               systemImage: "play.fill")
@@ -293,8 +326,8 @@ struct DiscoverView: View {
                                 weight: .bold))
                             .foregroundColor(.white)
                             .lineLimit(1)
-                            .padding(.horizontal, 30)
-                            .padding(.vertical, 14)
+                            .padding(.horizontal, 32)
+                            .frame(minHeight: WamdaMetrics.chipMinHeight)
                             .background(
                                 Capsule(style: .continuous)
                                     .fill(.ultraThinMaterial
@@ -308,7 +341,7 @@ struct DiscoverView: View {
                             HStack(spacing: 10) {
                                 Image(systemName:
                                     "chevron.left.chevron.right")
-                                    .font(.system(size: 22,
+                                    .font(.system(size: 23,
                                                   weight: .semibold))
                                 ForEach(bannerCandidates.indices,
                                         id: \.self) { index in
@@ -328,9 +361,10 @@ struct DiscoverView: View {
                         }
                     }
                 }
-                .padding(.leading, 60 + leadingChromeInset)
-                .padding(.trailing, 60)
-                .padding(.bottom, 40)
+                .padding(.leading, WamdaMetrics.sideMargin
+                         + leadingChromeInset)
+                .padding(.trailing, WamdaMetrics.sideMargin)
+                .padding(.bottom, WamdaMetrics.verticalMargin)
                 .id(meta.id)
                 .transition(.opacity)
             }
@@ -376,6 +410,28 @@ struct DiscoverView: View {
             firstRowFocused = true
         @unknown default:
             break
+        }
+    }
+
+    /// First entry lands on the banner (Discover's default
+    /// focus); with no banner it lands on the first poster, or
+    /// Retry when nothing loaded. Claimed once only, and never
+    /// when a poster is waiting to be restored, so returning
+    /// from a detail page keeps the user's place. Deferred a
+    /// runloop turn so the target exists in the focus engine.
+    private func claimDefaultFocusIfNeeded(heroID: String?) {
+        guard !didClaimDefaultFocus, lastFocusedItemID == nil
+        else { return }
+        if heroID != nil {
+            didClaimDefaultFocus = true
+            Task { @MainActor in bannerFocused = true }
+        } else if !isLoading, !sections.isEmpty {
+            didClaimDefaultFocus = true
+            Task { @MainActor in firstRowFocused = true }
+        } else if !isLoading, sections.isEmpty,
+                  !store.enabledAddons.isEmpty {
+            didClaimDefaultFocus = true
+            Task { @MainActor in retryFocused = true }
         }
     }
 
@@ -468,7 +524,7 @@ struct DiscoverView: View {
                         items: Array(unique.prefix(40))))
                 }
             }
-            for _ in 0..<min(4, jobs.count) { enqueueNext() }
+            for _ in 0..<min(8, jobs.count) { enqueueNext() }
             for await (order, section) in group {
                 if Task.isCancelled {
                     group.cancelAll()
@@ -509,11 +565,22 @@ struct DiscoverView: View {
 
 struct LibraryView: View {
     @EnvironmentObject private var store: AppStore
+    /// Default focus: first poster of the first non-empty row.
+    @FocusState private var firstItemFocused: Bool
+    /// Last focused poster, restored on return from detail.
+    @State private var lastFocusedItemID: String?
 
     private var items: [MetaPreview] {
         store.kidsFiltered(store.myListItems.map {
             MetaPreview(id: $0.metaID, type: $0.type, name: $0.name, poster: $0.poster)
         })
+    }
+
+    /// First collection that actually has posters (an empty
+    /// row has nothing focusable to claim default focus on).
+    private var firstNonEmptyCollectionID: String? {
+        store.activeProfile.collections
+            .first(where: { !$0.items.isEmpty })?.id
     }
 
     var body: some View {
@@ -527,20 +594,53 @@ struct LibraryView: View {
                         "Add movies and shows from their detail pages; they'll appear here with your collections."))
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 44) {
-                        PosterRow(title: store.tr("قائمتي", "My List"), items: items)
+                    LazyVStack(alignment: .leading,
+                               spacing: WamdaMetrics.rowSpacing) {
+                        PosterRow(
+                            title: store.tr("قائمتي", "My List"),
+                            items: items,
+                            onFocusItem: { item in
+                                if let item {
+                                    lastFocusedItemID = item.id
+                                }
+                            },
+                            firstItemFocus: items.isEmpty
+                                ? nil : $firstItemFocused,
+                            restoreFocusID: lastFocusedItemID)
                         ForEach(store.activeProfile.collections) { collection in
                             PosterRow(
                                 title: collection.name,
                                 items: collection.items.map {
                                     MetaPreview(id: $0.metaID, type: $0.type,
                                                 name: $0.name, poster: $0.poster)
-                                })
+                                },
+                                onFocusItem: { item in
+                                    if let item {
+                                        lastFocusedItemID = item.id
+                                    }
+                                },
+                                firstItemFocus: items.isEmpty
+                                    && collection.id
+                                        == firstNonEmptyCollectionID
+                                    ? $firstItemFocused : nil,
+                                restoreFocusID: lastFocusedItemID)
                         }
                     }
-                    .padding(.vertical, 40)
+                    .padding(.top, WamdaMetrics.verticalMargin)
+                    .padding(.bottom, WamdaMetrics.verticalMargin)
                 }
                 .focusSection()
+                // First entry: first poster. Restoration is
+                // handled by PosterRow (restoreFocusID), which
+                // runs on the row's own appear; only claim the
+                // default when nothing is being restored.
+                .onAppear {
+                    if lastFocusedItemID == nil {
+                        Task { @MainActor in
+                            firstItemFocused = true
+                        }
+                    }
+                }
             }
         }
     }
@@ -568,15 +668,20 @@ struct SearchView: View {
     /// from an older query never overwrite newer results.
     @State private var searchGeneration = 0
     @FocusState private var searchFieldFocused: Bool
+    /// Focused result, restored on return from a detail page
+    /// (the field only claims default focus on first entry).
+    @FocusState private var focusedResultID: String?
+    @State private var lastFocusedResultID: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 32) {
-            HStack(spacing: 24) {
+        VStack(alignment: .leading, spacing: 28) {
+            HStack(spacing: 28) {
                 TextField(store.tr("ابحث عن فيلم أو مسلسل…",
                                    "Search movies & shows…"),
                           text: $query)
                     .font(WamdaTypography.font(store.settings,
                                                size: 32))
+                    .frame(minHeight: 72)
                     .focused($searchFieldFocused)
                     .submitLabel(.search)
                     .autocorrectionDisabled(true)
@@ -610,18 +715,18 @@ struct SearchView: View {
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 60)
-            .padding(.top, 48)
+            .padding(.horizontal, WamdaMetrics.sideMargin)
+            .padding(.top, WamdaMetrics.verticalMargin)
             .focusSection()
             Text(store.tr(
                 "اختر حقل البحث لفتح لوحة المفاتيح، ومنها زر الميكروفون للإملاء الصوتي بالعربي أو الإنجليزي. النتائج تتحدث أثناء الكتابة.",
                 "Select the search field to open the keyboard; its microphone button dictates in Arabic or English. Results update as you type."))
                 .font(WamdaTypography.font(store.settings,
-                                           size: 23))
+                                           size: WamdaMetrics.captionSize))
                 .foregroundColor(store.palette.secondaryText)
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 60)
+                .padding(.horizontal, WamdaMetrics.sideMargin)
 
             if store.enabledAddons.isEmpty {
                 EmptyStateView(
@@ -644,8 +749,10 @@ struct SearchView: View {
                 ScrollView {
                     LazyVGrid(
                         columns: [GridItem(.adaptive(
-                            minimum: store.settings.posterSize.width), spacing: 40)],
-                        spacing: 48
+                            minimum: WamdaMetrics.posterWidth(
+                                store.settings)),
+                            spacing: WamdaMetrics.itemSpacing)],
+                        spacing: WamdaMetrics.rowSpacing
                     ) {
                         ForEach(results) { meta in
                             NavigationLink(value: meta) {
@@ -654,10 +761,13 @@ struct SearchView: View {
                             .buttonStyle(WamdaFocusButtonStyle(
                                 cornerRadius: store.palette
                                     .cardCornerRadius))
+                            .focused($focusedResultID,
+                                     equals: meta.id)
                         }
                     }
-                    .padding(.horizontal, 60)
-                    .padding(.vertical, 24)
+                    .padding(.horizontal, WamdaMetrics.sideMargin)
+                    .padding(.top, 28)
+                    .padding(.bottom, WamdaMetrics.verticalMargin)
                     // LTR grid geometry (RTL focus fix, see
                     // PosterRow); card text stays RTL-aware.
                     .environment(\.layoutDirection, .leftToRight)
@@ -667,8 +777,21 @@ struct SearchView: View {
         }
         .focusSection()
         .defaultFocus($searchFieldFocused, true)
+        .onChange(of: focusedResultID) { _, newValue in
+            if let newValue { lastFocusedResultID = newValue }
+        }
         .onAppear {
-            Task { @MainActor in searchFieldFocused = true }
+            // Returning from a result's detail page restores
+            // that poster; first entry focuses the field.
+            Task { @MainActor in
+                if let lastFocusedResultID,
+                   results.contains(
+                    where: { $0.id == lastFocusedResultID }) {
+                    focusedResultID = lastFocusedResultID
+                } else {
+                    searchFieldFocused = true
+                }
+            }
         }
         .onChange(of: query) { _, newValue in
             // Live results while typing/dictating (debounced so
@@ -682,9 +805,13 @@ struct SearchView: View {
                 isSearching = false
                 return
             }
-            guard term.count >= 2 else { return }
+            // Live per-letter (Rakan 2026-12-22): every
+            // character searches after a short 300ms debounce;
+            // cancelling the task + bumping the generation
+            // drops stale in-flight responses.
+            searchGeneration += 1
             searchTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 600_000_000)
+                try? await Task.sleep(nanoseconds: 300_000_000)
                 guard !Task.isCancelled else { return }
                 await search(term: term)
             }
@@ -706,7 +833,8 @@ struct SearchView: View {
         let generation = searchGeneration
         isSearching = true
         searchedOnce = true
-        results = []
+        // Keep previous results on screen while the new query
+        // loads — blanking on every keystroke felt like lag.
 
         struct SearchJob {
             var addon: InstalledAddon
@@ -765,6 +893,9 @@ struct SearchView: View {
 
 struct MyListView: View {
     @EnvironmentObject private var store: AppStore
+    /// Default focus: first poster; restored after detail.
+    @FocusState private var focusedItemID: String?
+    @State private var lastFocusedItemID: String?
 
     /// Clean default order (most recently added first); the old
     /// top sort bar was removed.
@@ -788,7 +919,8 @@ struct MyListView: View {
                         "Add titles from their detail page with Add to My List, or long-press any poster. Your list syncs automatically with your Trakt watchlist when connected, so it shows in Infuse too."))
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 32) {
+                    VStack(alignment: .leading,
+                           spacing: WamdaMetrics.rowSpacing) {
                         Text(store.tr("قائمتي", "My List"))
                             .font(WamdaTypography.displayFont(
                                 store.settings, size: 48,
@@ -799,9 +931,10 @@ struct MyListView: View {
                             .minimumScaleFactor(0.8)
                         LazyVGrid(
                             columns: [GridItem(.adaptive(
-                                minimum: store.settings.posterSize
-                                    .width), spacing: 40)],
-                            spacing: 48) {
+                                minimum: WamdaMetrics.posterWidth(
+                                    store.settings)),
+                                spacing: WamdaMetrics.itemSpacing)],
+                            spacing: WamdaMetrics.rowSpacing) {
                             ForEach(items) { meta in
                                 NavigationLink(value: meta) {
                                     PosterCard(meta: meta)
@@ -809,14 +942,36 @@ struct MyListView: View {
                                 .buttonStyle(WamdaFocusButtonStyle(
                                 cornerRadius: store.palette
                                     .cardCornerRadius))
+                                .focused($focusedItemID,
+                                         equals: meta.id)
                             }
                         }
                         .environment(\.layoutDirection, .leftToRight)
                     }
-                    .padding(.horizontal, 60)
-                    .padding(.vertical, 48)
+                    .padding(.horizontal, WamdaMetrics.sideMargin)
+                    .padding(.top, WamdaMetrics.verticalMargin)
+                    .padding(.bottom, WamdaMetrics.verticalMargin)
                 }
                 .focusSection()
+                .onChange(of: focusedItemID) { _, newValue in
+                    if let newValue {
+                        lastFocusedItemID = newValue
+                    }
+                }
+                .onAppear {
+                    // Restore the last poster after detail;
+                    // first entry lands on the first poster.
+                    Task { @MainActor in
+                        if let lastFocusedItemID,
+                           items.contains(where: {
+                               $0.id == lastFocusedItemID
+                           }) {
+                            focusedItemID = lastFocusedItemID
+                        } else {
+                            focusedItemID = items.first?.id
+                        }
+                    }
+                }
             }
         }
     }
@@ -831,18 +986,21 @@ struct PersonWorksView: View {
     let person: PersonRef
     @State private var works: [MetaPreview] = []
     @State private var loaded = false
+    /// Default focus: first work; restored after detail.
+    @FocusState private var focusedWorkID: String?
+    @State private var lastFocusedWorkID: String?
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 36) {
-                HStack(spacing: 36) {
+            VStack(alignment: .leading, spacing: WamdaMetrics.rowSpacing) {
+                HStack(spacing: WamdaMetrics.rowSpacing) {
                     PosterImage(urlString: person.photoURL,
                                 title: person.name,
                                 qualityOverride: .uhd4k,
                                 maxPixelSize: 640)
-                        .frame(width: 240, height: 320)
+                        .frame(width: 260, height: 390)
                         .cornerRadius(20)
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 16) {
                         Text(person.name)
                             .font(WamdaTypography.displayFont(
                                 store.settings, size: 52,
@@ -866,16 +1024,17 @@ struct PersonWorksView: View {
                         "ما لقينا أعمالًا لهذا الشخص من إضافاتك. الفيلموغرافيا الكاملة تظهر إذا حفظت توكن TMDB في قسم المزامنة؛ بدونها نبحث بالاسم في كتالوجات إضافاتك فقط.",
                         "No works found from your add-ons. A full filmography needs a TMDB token in Sync; otherwise we search your add-on catalogs by name only."))
                         .font(WamdaTypography.font(
-                            store.settings, size: 26))
+                            store.settings, size: WamdaMetrics.bodySize))
                         .foregroundColor(store.palette.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: 1500, alignment: .leading)
                 } else {
                     LazyVGrid(
                         columns: [GridItem(.adaptive(
-                            minimum: store.settings.posterSize.width),
-                            spacing: 40)],
-                        spacing: 48) {
+                            minimum: WamdaMetrics.posterWidth(
+                                store.settings)),
+                            spacing: WamdaMetrics.itemSpacing)],
+                        spacing: WamdaMetrics.rowSpacing) {
                         ForEach(works) { meta in
                             NavigationLink(value: meta) {
                                 PosterCard(meta: meta)
@@ -883,20 +1042,38 @@ struct PersonWorksView: View {
                             .buttonStyle(WamdaFocusButtonStyle(
                                 cornerRadius: store.palette
                                     .cardCornerRadius))
+                            .focused($focusedWorkID,
+                                     equals: meta.id)
                         }
                     }
                     .environment(\.layoutDirection, .leftToRight)
                 }
             }
-            .padding(60)
+            .padding(.horizontal, WamdaMetrics.sideMargin)
+            .padding(.top, WamdaMetrics.verticalMargin)
+            .padding(.bottom, WamdaMetrics.verticalMargin)
         }
         .focusSection()
+        .onChange(of: focusedWorkID) { _, newValue in
+            if let newValue { lastFocusedWorkID = newValue }
+        }
+        .onAppear {
+            if let lastFocusedWorkID,
+               works.contains(where: { $0.id == lastFocusedWorkID }) {
+                Task { @MainActor in
+                    focusedWorkID = lastFocusedWorkID
+                }
+            }
+        }
         .background(store.palette.background.ignoresSafeArea())
         .onExitCommand { dismiss() }
         .task {
             works = await DiscoveryService.personWorks(
                 person, store: store)
             loaded = true
+            if focusedWorkID == nil, lastFocusedWorkID == nil {
+                focusedWorkID = works.first?.id
+            }
         }
     }
 }
@@ -909,10 +1086,12 @@ struct ServerComparisonView: View {
     let streams: [RankedStream]
     let arabicSubtitles: Bool?
     var onPick: (RankedStream) -> Void
+    /// Default focus: first playable source row.
+    @FocusState private var focusedStreamID: String?
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 28) {
                 HStack {
                     Text(store.tr("مقارنة المصادر",
                                   "Source Comparison"))
@@ -930,8 +1109,9 @@ struct ServerComparisonView: View {
                             .foregroundColor(
                                 store.palette.primaryText)
                             .lineLimit(1)
-                            .padding(.horizontal, 30)
-                            .padding(.vertical, 12)
+                            .padding(.horizontal, 32)
+                            .frame(minHeight:
+                                WamdaMetrics.chipMinHeight)
                             .background(store.palette.surface)
                             .cornerRadius(14)
                     }
@@ -942,7 +1122,7 @@ struct ServerComparisonView: View {
                     "البيانات مستخرجة من أسماء الروابط كما ترسلها إضافاتك؛ الفراغ يعني أن الإضافة ما ذكرته. الترجمة العربية على مستوى العنوان، مو كل رابط لحاله.",
                     "Data is parsed from stream names as your add-ons send them; blank means the add-on didn't state it. Arabic subtitles are title-level, not per-stream."))
                     .font(WamdaTypography.font(store.settings,
-                                               size: 23))
+                                               size: WamdaMetrics.captionSize))
                     .foregroundColor(store.palette.secondaryText)
 
                 // Header row
@@ -984,11 +1164,22 @@ struct ServerComparisonView: View {
                         }
                     }
                     .buttonStyle(.plain)
+                    .focused($focusedStreamID, equals: ranked.id)
                 }
             }
-            .padding(56)
+            .padding(.horizontal, WamdaMetrics.sideMargin)
+            .padding(.top, WamdaMetrics.verticalMargin)
+            .padding(.bottom, WamdaMetrics.verticalMargin)
         }
         .focusSection()
+        .onAppear {
+            Task { @MainActor in
+                focusedStreamID = streams.first(where: {
+                    $0.stream.isPlayable
+                        || $0.stream.isDebridResolvable
+                })?.id ?? streams.first?.id
+            }
+        }
         .background(store.palette.background.ignoresSafeArea())
     }
 
@@ -1010,19 +1201,24 @@ struct ServerComparisonView: View {
                 Text(cells[index].isEmpty ? "—" : cells[index])
                     .font(WamdaTypography.font(
                         store.settings,
-                        size: isHeader ? 24 : 26,
+                        size: isHeader
+                            ? WamdaMetrics.captionSize
+                            : WamdaMetrics.bodySize,
                         weight: isHeader ? .bold : .medium))
                     .foregroundColor(isHeader
                                      ? store.palette.secondaryText
                                      : store.palette.primaryText)
                     .lineLimit(2)
-                    .frame(width: index == 0 ? 380 : 250,
+                    // Column widths fit 1920 with the 90pt
+                    // side margins (340 + 5x228 + spacing).
+                    .frame(width: index == 0 ? 340 : 228,
                            alignment: .leading)
             }
             Spacer()
         }
         .padding(.horizontal, 24)
-        .padding(.vertical, 16)
+        .padding(.vertical, 14)
+        .frame(minHeight: WamdaMetrics.chipMinHeight)
         .background(isHeader ? Color.clear : store.palette.surface)
         .cornerRadius(14)
     }
@@ -1036,6 +1232,11 @@ struct TonightView: View {
     @State private var mood: TonightMood = .any
     @State private var pick: MetaPreview?
     @State private var tried = false
+    /// Default focus: the Suggest button (pickers are one
+    /// move left from it; the pick card is one move down).
+    @FocusState private var suggestFocused: Bool
+    @FocusState private var pickFocused: Bool
+    @State private var lastFocusWasPick = false
 
     private func moodLabel(_ mood: TonightMood) -> String {
         switch mood {
@@ -1051,7 +1252,7 @@ struct TonightView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 36) {
+            VStack(alignment: .leading, spacing: WamdaMetrics.rowSpacing) {
                 Text(store.tr("وش أشوف الليلة؟",
                               "What Should I Watch Tonight?"))
                     .font(WamdaTypography.displayFont(
@@ -1090,7 +1291,7 @@ struct TonightView: View {
                                 store.palette.primaryText)
                             .lineLimit(1)
                             .padding(.horizontal, 36)
-                            .padding(.vertical, 16)
+                            .frame(minHeight: WamdaMetrics.chipMinHeight)
                             .background(
                                 Capsule(style: .continuous)
                                     .fill(.ultraThinMaterial
@@ -1102,18 +1303,19 @@ struct TonightView: View {
                     }
                     .buttonStyle(WamdaFocusButtonStyle(
                         cornerRadius: 40, scale: 1.07))
+                    .focused($suggestFocused)
                     Spacer()
                 }
                 if let pick {
                     NavigationLink(value: pick) {
-                        HStack(spacing: 40) {
+                        HStack(spacing: WamdaMetrics.rowSpacing) {
                             PosterImage(urlString: pick.poster,
                                         title: pick.name,
                                         fallbackURLString: pick.background,
                                         maxPixelSize: 1020)
-                                .frame(width: 340, height: 510)
+                                .frame(width: 300, height: 450)
                                 .cornerRadius(22)
-                            VStack(alignment: .leading, spacing: 16) {
+                            VStack(alignment: .leading, spacing: 18) {
                                 Text(pick.name)
                                     .font(WamdaTypography.displayFont(
                                         store.settings, size: 46,
@@ -1151,7 +1353,7 @@ struct TonightView: View {
                                     "اضغط لفتح صفحة العمل والتشغيل",
                                     "Select to open and play"))
                                     .font(WamdaTypography.font(
-                                        store.settings, size: 25,
+                                        store.settings, size: WamdaMetrics.bodySize,
                                         weight: .semibold))
                                     .foregroundColor(
                                         store.palette.primaryText)
@@ -1159,11 +1361,14 @@ struct TonightView: View {
                             Spacer()
                         }
                         .padding(36)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
                         .background(store.palette.surface)
                         .cornerRadius(24)
                     }
                     .buttonStyle(WamdaFocusButtonStyle(
                         cornerRadius: 24, scale: 1.02))
+                    .focused($pickFocused)
                 } else if tried {
                     Text(store.tr(
                         "قائمتك فارغة أو كلها مشاهَدة. أضف عناوين لقائمتك أولًا وبرجع أقترح منها.",
@@ -1180,9 +1385,27 @@ struct TonightView: View {
                         .foregroundColor(store.palette.secondaryText)
                 }
             }
-            .padding(60)
+            .padding(.horizontal, WamdaMetrics.sideMargin)
+            .padding(.top, WamdaMetrics.verticalMargin)
+            .padding(.bottom, WamdaMetrics.verticalMargin)
         }
         .focusSection()
+        .defaultFocus($suggestFocused, true)
+        .onChange(of: pickFocused) { _, focused in
+            if focused { lastFocusWasPick = true }
+        }
+        .onChange(of: suggestFocused) { _, focused in
+            if focused { lastFocusWasPick = false }
+        }
+        .onAppear {
+            Task { @MainActor in
+                if pick != nil, lastFocusWasPick {
+                    pickFocused = true
+                } else {
+                    suggestFocused = true
+                }
+            }
+        }
         .background(store.palette.background.ignoresSafeArea())
     }
 }

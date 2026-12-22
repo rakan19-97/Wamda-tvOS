@@ -37,6 +37,8 @@ struct StreamInfo: Hashable {
     var isRemux: Bool = false
     var codecLabel: String = ""
     var audioLabel: String = ""
+    /// "Profile 7 FEL" / "Profile 8" / "Profile 5" hint.
+    var dvProfileLabel: String = ""
     var sizeGB: Double? = nil
     var bitrateMbps: Double? = nil
     var languageHints: [String] = []
@@ -93,6 +95,16 @@ enum StreamParser {
             info.hdr = .hlg
         } else if containsAny(lower, [" sdr "]) {
             info.hdr = .sdr
+        }
+
+        // Dolby Vision profile hint from the stream title, for
+        // the stats overlay (screenshot-verifiable FEL handling).
+        if containsAny(lower, ["profile 7", "p7 fel", "fel"]) {
+            info.dvProfileLabel = "Profile 7 FEL"
+        } else if containsAny(lower, ["profile 8", "p8"]) {
+            info.dvProfileLabel = "Profile 8"
+        } else if containsAny(lower, ["profile 5", "p5"]) {
+            info.dvProfileLabel = "Profile 5"
         }
 
         info.isRemux = containsAny(lower, ["remux", "bluray", "blu-ray",

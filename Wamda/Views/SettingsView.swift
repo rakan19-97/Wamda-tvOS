@@ -1,5 +1,37 @@
 import SwiftUI
 
+/// tvOS proportions for Settings (one geometry everywhere):
+/// 90 side margin / 60 top-bottom margin (the app-wide
+/// WamdaMetrics), a ~420 section sidebar, content takes the
+/// rest, section + setting rows at least 72 high, labels
+/// 29-31, values 27, headers 44-52, one card radius (20) and
+/// one chip radius (16) for rows, value chips and popups.
+/// All sizes are at 100% text size; scaledFont applies the
+/// user's numeric text size (clamped) on top.
+private enum SettingsMetrics {
+    static let sideMargin: CGFloat = WamdaMetrics.sideMargin
+    static let verticalMargin: CGFloat = WamdaMetrics.verticalMargin
+    static let sidebarWidth: CGFloat = 420
+    /// Gap between the sidebar panel and the content pane.
+    static let paneGap: CGFloat = 48
+    /// Inset inside the sidebar panel so the 1.03 focus scale
+    /// of a section row is never clipped by the panel edge.
+    static let sidebarInset: CGFloat = 16
+    static let sectionRowMinHeight: CGFloat = 72
+    static let rowMinHeight: CGFloat = 72
+    static let chipMinHeight: CGFloat = 64
+    static let valueChipWidth: CGFloat = 380
+    static let labelSize: CGFloat = 30
+    static let valueSize: CGFloat = 27
+    static let bodySize: CGFloat = 26
+    static let captionSize: CGFloat = 23
+    static let headerSize: CGFloat = 48
+    static let popupTitleSize: CGFloat = 44
+    static let cardRadius: CGFloat = 20
+    static let chipRadius: CGFloat = 16
+    static let rowSpacing: CGFloat = 20
+}
+
 /// Full customization UI. Every option Rakan asked for lives here and
 /// writes straight into the active profile's persisted settings.
 struct SettingsView: View {
@@ -35,6 +67,13 @@ struct SettingsView: View {
     @State private var ratingTesting: String?
     @State private var selectedSection: SettingsSection = .profiles
     @State private var didInitialSection = false
+    /// Last focused row per section, so leaving a section and
+    /// coming back restores section + row (and its scroll
+    /// position) instead of always restarting at the top.
+    @State private var lastContentFocus: [SettingsSection: String] = [:]
+    /// Popup focus scope: the currently-selected choice takes
+    /// default focus when a popup opens, not the Close button.
+    @Namespace private var popupFocusScope
     @FocusState private var sideFocus: SettingsSection?
     /// Focus inside the content pane, addressed by stable string IDs
     /// (first control per section + text-size stepper neighbours).
@@ -61,22 +100,29 @@ struct SettingsView: View {
                 .foregroundColor(store.palette.accent)
             Text(store.tr("الإعدادات مقفلة في ملف الأطفال",
                           "Settings are locked in the kids profile"))
-                .font(.system(size: 40, weight: .bold))
+                .font(scaledFont(SettingsMetrics.headerSize, weight: .bold))
                 .foregroundColor(store.palette.primaryText)
             Text(store.tr(
                 "إدارة الإضافات وتغيير الإعدادات تحتاج الرقم السري للوالدين. إذا ما عيّنت رقمًا سريًا بعد، اضغط فتح وعيّنه من قسم الملفات الشخصية.",
                 "Add-on management and settings changes need the parent PIN. If no PIN is set yet, tap Unlock and set one in the Profiles section."))
+                .font(scaledFont(SettingsMetrics.bodySize))
                 .foregroundColor(store.palette.secondaryText)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 1100)
             Button(store.tr("فتح بالرقم السري", "Unlock with PIN")) {
                 store.requestUnlockSettings()
             }
-            .font(.system(size: 30, weight: .semibold))
+            .font(scaledFont(SettingsMetrics.labelSize,
+                             weight: .semibold))
+            .padding(.horizontal, 32)
+            .padding(.vertical, 18)
+            .frame(minHeight: SettingsMetrics.sectionRowMinHeight)
             .buttonStyle(WamdaFocusButtonStyle(
-                cornerRadius: 16, scale: 1.04))
+                cornerRadius: SettingsMetrics.chipRadius,
+                scale: 1.04))
         }
-        .padding(60)
+        .padding(.horizontal, SettingsMetrics.sideMargin)
+        .padding(.vertical, SettingsMetrics.verticalMargin)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -89,16 +135,18 @@ struct SettingsView: View {
     private var settingsScroll: some View {
         HStack(alignment: .top, spacing: 0) {
             sectionList
-            Divider()
-                .background(Color.white.opacity(0.08))
             sectionContent
         }
-        // Every button without an explicit style inherits this:
-        // focus = gentle scale + accent ring only. The tvOS default
-        // big white highlight never appears in Settings, and the
-        // accent touches the cursor, never the text under it.
-        .buttonStyle(WamdaFocusButtonStyle(
-            cornerRadius: 18, scale: 1.03))
+        // 90 side margin inside whatever region RootView gives
+        // Settings (it already insets for its own chrome); the
+        // 60 top/bottom margin lives inside each pane so the
+        // sidebar panel can run full height.
+        .padding(.horizontal, SettingsMetrics.sideMargin)
+        .font(scaledFont(SettingsMetrics.bodySize))
+        // Every plain button (OK / confirm / test / delete...)
+        // is the same chip: same height, radius, focus scale.
+        // Buttons with an explicit style keep theirs.
+        .buttonStyle(SettingsChipButtonStyle())
         .sheet(item: $activePopup) { popup in
             popupView(popup)
         }
@@ -111,7 +159,8 @@ struct SettingsView: View {
             } else if !didInitialSection {
                 if store.addons.isEmpty {
                     // First run: land on Add-ons, the one section
-                    // that makes the app show content.
+                    // that makes the app show content. Otherwise
+                    // the first section (Profiles) is the default.
                     selectedSection = .addons
                 }
                 sideFocus = selectedSection
@@ -131,142 +180,209 @@ struct SettingsView: View {
                 sideFocus = target
             }
         }
+        // Remember the focused row of the current section for
+        // restoration. IDs are section-prefixed, so a stale ID
+        // from another section can never be recorded here.
+        .onChange(of: contentFocus) { _, focused in
+            guard let focused,
+                  focused.hasPrefix(selectedSection.rawValue + ".")
+            else { return }
+            lastContentFocus[selectedSection] = focused
+        }
     }
 
     @MainActor
     private var sectionList: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 10) {
-                Text(store.tr("الإعدادات", "Settings"))
-                    .font(.system(size: 44, weight: .bold,
-                                  design: store.settings.fontChoice.design))
-                    .foregroundColor(store.palette.primaryText)
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 18)
-                ForEach(SettingsSection.allCases) { section in
-                    Button {
-                        selectedSection = section
-                        // Pressing a section moves focus into its
-                        // content (first control), so the content
-                        // pane scrolls with the arrows immediately
-                        // instead of needing a lucky right-press.
-                        if let first = firstContentFocusID(section) {
-                            contentFocus = first
+        VStack(alignment: .leading, spacing: 0) {
+            Text(store.tr("الإعدادات", "Settings"))
+                .font(scaledFont(SettingsMetrics.headerSize,
+                                 weight: .bold))
+                .foregroundColor(store.palette.primaryText)
+                // Aligns with the section-row icons below.
+                .padding(.horizontal,
+                         SettingsMetrics.sidebarInset + 22)
+                .padding(.top, SettingsMetrics.verticalMargin)
+                .padding(.bottom, 24)
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(SettingsSection.allCases) { section in
+                        Button {
+                            selectedSection = section
+                            // Select moves focus into the content:
+                            // the remembered row, else the first
+                            // control. The arrows then scroll the
+                            // content from the first press.
+                            enterContent(section)
+                        } label: {
+                            SettingsSectionLabel(
+                                symbol: section.symbol,
+                                title: section.title(store),
+                                isSelected: selectedSection == section,
+                                accent: store.palette.accent,
+                                textColor: store.palette.primaryText,
+                                regularFont: scaledFont(
+                                    SettingsMetrics.labelSize,
+                                    weight: .medium),
+                                boldFont: scaledFont(
+                                    SettingsMetrics.labelSize,
+                                    weight: .bold))
                         }
-                    } label: {
-                        SettingsSectionLabel(
-                            symbol: section.symbol,
-                            title: section.title(store),
-                            isSelected: selectedSection == section,
-                            accent: store.palette.accent,
-                            textColor: store.palette.primaryText)
+                        .buttonStyle(.plain)
+                        .focused($sideFocus, equals: section)
                     }
-                    .buttonStyle(.plain)
-                    .focused($sideFocus, equals: section)
-                    .onChange(of: sideFocus) { _, focused in
-                        // Browsing the list previews the section,
-                        // like Apple TV Settings.
-                        if let focused { selectedSection = focused }
-                    }
-                }
-                if store.isGuestMode {
-                    // Guest-mode end button, always reachable from
-                    // the section list (item 1).
-                    Button {
-                        store.exitGuestMode()
-                        statusMessage = store.tr(
-                            "انتهى وضع الضيف",
-                            "Guest mode ended")
-                    } label: {
-                        Label(store.tr("إنهاء وضع الضيف",
-                                       "Exit Guest Mode"),
-                              systemImage: "person.crop.circle.badge.xmark")
-                            .font(.system(size: 27, weight: .bold))
-                            .foregroundColor(store.palette.primaryText)
-                            .padding(.horizontal, 22)
-                            .padding(.vertical, 16)
-                            .frame(maxWidth: .infinity,
-                                   alignment: .leading)
-                            .background(
-                                RoundedRectangle(cornerRadius: 18,
-                                                 style: .continuous)
-                                    .fill(store.palette.surface))
-                    }
-                    .padding(.top, 18)
-                }
-                if let statusMessage {
-                    Text(statusMessage)
-                        .foregroundColor(store.palette.accent)
-                        .font(.system(size: 24))
-                        .padding(.horizontal, 20)
+                    if store.isGuestMode {
+                        // Guest-mode end button, always reachable
+                        // from the section list (item 1).
+                        Button {
+                            store.exitGuestMode()
+                            statusMessage = store.tr(
+                                "انتهى وضع الضيف",
+                                "Guest mode ended")
+                        } label: {
+                            Label(store.tr("إنهاء وضع الضيف",
+                                           "Exit Guest Mode"),
+                                  systemImage: "person.crop.circle.badge.xmark")
+                                .font(scaledFont(
+                                    SettingsMetrics.labelSize,
+                                    weight: .bold))
+                                .frame(maxWidth: .infinity,
+                                       minHeight: 44,
+                                       alignment: .leading)
+                        }
                         .padding(.top, 18)
+                    }
+                    if let statusMessage {
+                        Text(statusMessage)
+                            .foregroundColor(store.palette.accent)
+                            .font(scaledFont(25))
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                            .padding(.horizontal, 22)
+                            .padding(.top, 18)
+                    }
                 }
+                .padding(.horizontal, SettingsMetrics.sidebarInset)
+                .padding(.bottom, SettingsMetrics.verticalMargin)
             }
-            .padding(.horizontal, 28)
-            .padding(.vertical, 44)
         }
-        .frame(width: 460)
-        .background(.ultraThinMaterial.opacity(0.45))
+        .frame(width: SettingsMetrics.sidebarWidth)
+        .frame(maxHeight: .infinity)
+        .background(
+            .ultraThinMaterial.opacity(0.45),
+            in: RoundedRectangle(cornerRadius: 24,
+                                 style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke(Color.white.opacity(0.08), lineWidth: 1))
         .focusSection()
+        // Arrow back from the content lands on the selected
+        // section row, never on whichever row is geometrically
+        // nearest (which would also switch the previewed
+        // section and lose the user's place).
+        .defaultFocus($sideFocus, selectedSection)
+        .onChange(of: sideFocus) { _, focused in
+            // Browsing the list previews the section,
+            // like Apple TV Settings.
+            if let focused { selectedSection = focused }
+        }
     }
 
     @MainActor
     private var sectionContent: some View {
         ScrollViewReader { proxy in
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                // Scroll anchor: every section starts at its top,
-                // even when focus enters mid-list on first visit.
-                Color.clear.frame(height: 1)
-                    .id("settingsContentTop")
-                switch selectedSection {
-                case .profiles: profilesSection
-                case .appearance: appearanceSection
-                case .layout: layoutSection
-                case .home: homeSection
-                case .detail: detailAndSubtitlesSection
-                case .playback: playbackSection
-                case .extras: extrasSection
-                case .sync: syncSection
-                case .accounts: accountsSection
-                case .addons: addonsSection
-                case .importExport: importExportSection
-                case .about: aboutSection
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading,
+                       spacing: SettingsMetrics.rowSpacing) {
+                    // Scroll anchor: a section visited for the
+                    // first time starts at its top.
+                    Color.clear.frame(height: 1)
+                        .id("settingsContentTop")
+                    switch selectedSection {
+                    case .profiles: profilesSection
+                    case .appearance: appearanceSection
+                    case .layout: layoutSection
+                    case .home: homeSection
+                    case .detail: detailAndSubtitlesSection
+                    case .playback: playbackSection
+                    case .extras: extrasSection
+                    case .sync: syncSection
+                    case .accounts: accountsSection
+                    case .addons: addonsSection
+                    case .importExport: importExportSection
+                    case .about: aboutSection
+                    }
+                }
+                .padding(.leading, SettingsMetrics.paneGap)
+                .padding(.top, SettingsMetrics.verticalMargin)
+                .padding(.bottom, SettingsMetrics.verticalMargin)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .focusSection()
+            // Arrow into the content (left in Arabic, right in
+            // English) lands predictably on the remembered row,
+            // else the first control -- never on whichever row
+            // happens to be nearest the sidebar cursor. About
+            // has no controls: the empty ID matches nothing and
+            // focus simply stays in the section list.
+            .defaultFocus($contentFocus,
+                          entryFocusID(selectedSection) ?? "",
+                          priority: .userInitiated)
+            .onChange(of: selectedSection) { _, section in
+                // Restore the remembered row's scroll position,
+                // or start a first visit at the top. Async so
+                // the new section's rows exist before scrolling;
+                // the guard drops stale scrolls while browsing.
+                // (No .id(selectedSection) here: recreating the
+                // scroll view on every switch destroyed both
+                // the scroll position and section state.)
+                let target = lastContentFocus[section]
+                DispatchQueue.main.async {
+                    guard selectedSection == section else { return }
+                    if let target {
+                        proxy.scrollTo(target, anchor: .center)
+                    } else {
+                        proxy.scrollTo("settingsContentTop",
+                                       anchor: .top)
+                    }
                 }
             }
-            .padding(.horizontal, 56)
-            .padding(.vertical, 40)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .id(selectedSection)
-        .focusSection()
-        .onChange(of: selectedSection) { _, _ in
-            proxy.scrollTo("settingsContentTop", anchor: .top)
-        }
         }
     }
 
-    /// First focusable control of a section, for Select-to-enter.
-    /// Sections whose first control carries no tag return nil and
-    /// focus simply stays in the section list.
+    /// Where focus lands when entering a section's content:
+    /// the row the user last focused there, else its first
+    /// control. Nil only for About, which has no controls.
+    @MainActor
+    private func entryFocusID(_ section: SettingsSection) -> String? {
+        lastContentFocus[section] ?? firstContentFocusID(section)
+    }
+
+    @MainActor
+    private func enterContent(_ section: SettingsSection) {
+        if let target = entryFocusID(section) {
+            contentFocus = target
+        }
+    }
+
+    /// First focusable control of each section. IDs match the
+    /// generated row/popup IDs (section-prefixed) and the few
+    /// hand-tagged standalone controls.
     @MainActor
     private func firstContentFocusID(
         _ section: SettingsSection) -> String? {
         switch section {
-        case .appearance: return "first.appearance"
-        case .layout: return "first.layout"
-        case .detail: return "first.detail"
-        case .playback: return "first.playback"
-        case .extras: return "first.extras"
-        case .accounts: return "first.accounts"
-        case .home: return "first.home"
-        case .sync: return "first.sync"
-        case .addons: return "first.addons"
-        case .importExport: return "first.importExport"
-        case .profiles, .about:
-            // Profiles' first controls are the profile buttons
-            // themselves (right-arrow entry); About has none.
-            return nil
+        case .profiles: return "profiles.firstProfile"
+        case .appearance: return "appearance.popup.language"
+        case .layout: return "layout.popup.navigation"
+        case .home: return "home.row.Hero Banner"
+        case .detail: return "detail.popup.detailLayout"
+        case .playback: return "playback.popup.player"
+        case .extras: return "extras.popup.streamSort"
+        case .sync: return "sync.row.Trakt Sync"
+        case .accounts: return "accounts.popup.activeProvider"
+        case .addons: return "addons.manifestField"
+        case .importExport: return "importExport.export"
+        case .about: return nil
         }
     }
 
@@ -334,45 +450,65 @@ struct SettingsView: View {
         HStack(spacing: 16) {
             RoundedRectangle(cornerRadius: 4)
                 .fill(store.palette.accent)
-                .frame(width: 8, height: 44)
+                .frame(width: 8,
+                       height: SettingsMetrics.headerSize)
             Text(store.tr(arabic, english))
-                .font(scaledFont(40, weight: .bold))
+                .font(scaledFont(SettingsMetrics.headerSize,
+                                 weight: .bold))
                 .foregroundColor(store.palette.primaryText)
                 .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(.bottom, 4)
     }
 
+    /// One setting row card: label (+ optional description) on
+    /// the leading side, its control on the trailing side.
+    /// Every row is at least 72 high with the same padding and
+    /// card radius, and carries a stable focus/scroll ID
+    /// (section-prefixed) so focus and scroll position can be
+    /// restored when the user returns to the section. The ID
+    /// is applied to the control container: focus state tracks
+    /// whichever focusable descendant holds focus, and setting
+    /// it programmatically focuses the first one.
     @MainActor
     private func row<Content: View>(_ arabic: String, _ english: String,
                                     description: (String, String)? = nil,
+                                    focusID: String? = nil,
                                     @ViewBuilder content: @MainActor () -> Content) -> some View {
-        HStack(alignment: .top, spacing: 32) {
+        let resolvedFocusID = focusID
+            ?? "\(selectedSection.rawValue).row.\(english)"
+        return HStack(alignment: .center, spacing: 28) {
             VStack(alignment: .leading, spacing: 6) {
                 Text(store.tr(arabic, english))
-                    .font(scaledFont(28, weight: .medium))
+                    .font(scaledFont(SettingsMetrics.labelSize,
+                                     weight: .medium))
                     .foregroundColor(store.palette.primaryText)
                     .fixedSize(horizontal: false, vertical: true)
                 if let description {
                     Text(store.tr(description.0, description.1))
-                        .font(scaledFont(23))
+                        .font(scaledFont(SettingsMetrics.captionSize))
                         .foregroundColor(store.palette.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .frame(minWidth: 400, maxWidth: 600, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
             content()
-            Spacer(minLength: 0)
+                .focused($contentFocus, equals: resolvedFocusID)
         }
         .padding(.horizontal, 26)
-        .padding(.vertical, 16)
+        .padding(.vertical, 18)
+        .frame(minHeight: SettingsMetrics.rowMinHeight)
         .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
+            RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius,
+                             style: .continuous)
                 .fill(store.palette.surface)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 20,
-                                     style: .continuous)
+                    RoundedRectangle(
+                        cornerRadius: SettingsMetrics.cardRadius,
+                        style: .continuous)
                         .stroke(Color.white.opacity(0.07),
                                 lineWidth: 1)))
+        .id(resolvedFocusID)
     }
 
     /// Description paragraph that always wraps fully (no clipping).
@@ -380,7 +516,8 @@ struct SettingsView: View {
     private func note(_ arabic: String, _ english: String) -> some View {
         Text(store.tr(arabic, english))
             .foregroundColor(store.palette.secondaryText)
-            .font(scaledFont(25))
+            .font(scaledFont(SettingsMetrics.bodySize))
+            .lineSpacing(4)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -391,75 +528,75 @@ struct SettingsView: View {
             .font(scaledFont(31, weight: .bold))
             .foregroundColor(store.palette.primaryText)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.top, 10)
+            .padding(.top, 14)
     }
 
     /// Row whose value button opens a small popup with the choices
-    /// (instead of an inline expanding picker).
+    /// (instead of an inline expanding picker). Popup-only
+    /// choices are preserved exactly: the row shows the current
+    /// value, the choices exist only inside the popup.
     @MainActor
     private func popupRow(_ arabic: String, _ english: String,
                           value: String,
                           description: (String, String)? = nil,
                           popup: SettingsPopup,
-                          focusID: String? = nil,
                           isDisabled: Bool = false) -> some View {
-        row(arabic, english, description: description) {
-            popupRowButton(value: value, popup: popup,
-                           focusID: focusID)
+        let focusID = "\(selectedSection.rawValue).popup.\(popup.rawValue)"
+        return row(arabic, english, description: description,
+                   focusID: focusID) {
+            popupRowButton(value: value, popup: popup)
                 .disabled(isDisabled)
                 .opacity(isDisabled ? 0.45 : 1)
         }
     }
 
-    /// The value button on a popup row. Same size on every row so
-    /// Appearance & Language (and every other section) reads as one
-    /// consistent list — no oversized options. Focus is scale +
-    /// accent ring (WamdaFocusButtonStyle); the resting border is
-    /// neutral so the accent stays on the cursor only.
+    /// The value chip on a popup row: identical width, height
+    /// and radius on every row, value at 27. Focus is scale +
+    /// accent ring (WamdaFocusButtonStyle); the resting border
+    /// is neutral so the accent stays on the cursor only.
     @MainActor
-    @ViewBuilder
     private func popupRowButton(value: String,
-                                popup: SettingsPopup,
-                                focusID: String?) -> some View {
-        let button = Button {
+                                popup: SettingsPopup) -> some View {
+        Button {
             activePopup = popup
         } label: {
             HStack(spacing: 14) {
                 Text(value)
-                    .font(scaledFont(26, weight: .semibold))
+                    .font(scaledFont(SettingsMetrics.valueSize,
+                                     weight: .semibold))
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 19, weight: .bold))
+                    .font(.system(size: 20, weight: .bold))
                     .foregroundColor(store.palette.secondaryText)
             }
             .foregroundColor(store.palette.primaryText)
             .padding(.horizontal, 24)
             .padding(.vertical, 14)
-            .frame(minWidth: 360, alignment: .leading)
+            .frame(width: SettingsMetrics.valueChipWidth,
+                   alignment: .leading)
+            .frame(minHeight: SettingsMetrics.chipMinHeight)
             .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(
+                    cornerRadius: SettingsMetrics.chipRadius,
+                    style: .continuous)
                     .fill(Color.white.opacity(0.08))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 16,
-                                         style: .continuous)
+                        RoundedRectangle(
+                            cornerRadius: SettingsMetrics.chipRadius,
+                            style: .continuous)
                             .stroke(Color.white.opacity(0.14),
                                     lineWidth: 1)))
         }
         .buttonStyle(WamdaFocusButtonStyle(
-            cornerRadius: 16, scale: 1.03))
-        if let focusID {
-            button.focused($contentFocus, equals: focusID)
-        } else {
-            button
-        }
+            cornerRadius: SettingsMetrics.chipRadius, scale: 1.03))
     }
 
     // MARK: Profiles
 
     @MainActor
     private var profilesSection: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             sectionTitle("الملفات الشخصية", "Profiles")
             if store.isGuestMode {
                 // Guest-mode end button (item 1): also in the
@@ -470,19 +607,30 @@ struct SettingsView: View {
                         "وضع الضيف مفعّل — ما ينحفظ تاريخ ولا قائمة ولا تقييم",
                         "Guest mode is on — no history, list, or ratings saved"),
                           systemImage: "person.crop.circle.badge.questionmark")
-                        .font(scaledFont(27, weight: .semibold))
+                        .font(scaledFont(SettingsMetrics.labelSize,
+                                         weight: .semibold))
                         .foregroundColor(store.palette.primaryText)
                         .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
                     Button(store.tr("إنهاء وضع الضيف",
                                     "Exit Guest Mode")) {
                         store.exitGuestMode()
                         statusMessage = store.tr(
                             "انتهى وضع الضيف", "Guest mode ended")
                     }
+                    .focused($contentFocus,
+                             equals: "profiles.guestExit")
+                    .id("profiles.guestExit")
                 }
-                .padding(24)
-                .background(store.palette.surface)
-                .cornerRadius(18)
+                .padding(.horizontal, 26)
+                .padding(.vertical, 18)
+                .frame(minHeight: SettingsMetrics.rowMinHeight)
+                .background(
+                    RoundedRectangle(
+                        cornerRadius: SettingsMetrics.cardRadius,
+                        style: .continuous)
+                        .fill(store.palette.surface))
             }
             HStack(spacing: 24) {
                 ForEach(store.profiles) { profile in
@@ -493,7 +641,7 @@ struct SettingsView: View {
                             ProfileAvatarView(avatar: profile.avatar, size: 88)
                             Text(profile.name)
                                 .font(scaledFont(
-                                    26,
+                                    SettingsMetrics.valueSize,
                                     weight: profile.id
                                         == store.activeProfileID
                                         ? .bold : .regular))
@@ -502,18 +650,36 @@ struct SettingsView: View {
                         // never on the name text.
                         .foregroundColor(store.palette.primaryText)
                         .padding(24)
-                        .background(store.palette.surface)
-                        .cornerRadius(18)
+                        .frame(minWidth: 168)
+                        .background(
+                            RoundedRectangle(
+                                cornerRadius: SettingsMetrics.cardRadius,
+                                style: .continuous)
+                                .fill(store.palette.surface))
                     }
+                    // Explicit style: profile cards are not chips.
+                    .buttonStyle(WamdaFocusButtonStyle(
+                        cornerRadius: SettingsMetrics.cardRadius,
+                        scale: 1.03))
+                    .settingsFocus(
+                        $contentFocus,
+                        equals: "profiles.firstProfile",
+                        when: profile.id == store.profiles.first?.id)
                 }
             }
             HStack(spacing: 24) {
                 TextField(store.tr("اسم ملف جديد", "New profile name"),
                           text: $newProfileName)
-                    .frame(width: 520)
+                    .frame(maxWidth: .infinity)
+                    .focused($contentFocus,
+                             equals: "profiles.newProfileName")
+                    .id("profiles.newProfileName")
                 Button(store.tr("OK — إضافة ملف", "OK — Add Profile")) {
                     store.addProfile(name: newProfileName)
                     newProfileName = ""
+                    // OK disables itself once the field clears;
+                    // keep focus in the section, on the field.
+                    contentFocus = "profiles.newProfileName"
                 }
                 .disabled(newProfileName
                     .trimmingCharacters(in: .whitespaces).isEmpty)
@@ -521,6 +687,7 @@ struct SettingsView: View {
                     Button(store.tr("حذف الملف الحالي", "Delete Current Profile"),
                            role: .destructive) {
                         store.deleteProfile(id: store.activeProfileID)
+                        contentFocus = "profiles.firstProfile"
                     }
                 }
             }
@@ -529,15 +696,18 @@ struct SettingsView: View {
                 "Each profile keeps its own theme, settings, list and collections."))
                 .foregroundColor(store.palette.secondaryText)
 
-            Text(store.tr(
-                "صورة الملف الحالي — ٢٠ صورة جاهزة، والملفات الجديدة تاخذ صورة تلقائيًا:",
-                "Current profile picture — 20 built-in avatars; new profiles get one automatically:"))
-                .font(.system(size: 28, weight: .semibold))
-                .foregroundColor(store.palette.primaryText)
+            subheader(
+                "صورة الملف الحالي — ٢٠ صورة جاهزة، والملفات الجديدة تاخذ صورة تلقائيًا",
+                "Current profile picture — 20 built-in avatars; new profiles get one automatically")
 
+            // Adaptive columns: 5 across in the narrowest
+            // (sidebar-navigation) content width, more when
+            // the top bar gives Settings the full width.
             LazyVGrid(
-                columns: Array(repeating: GridItem(.fixed(190), spacing: 24), count: 5),
-                alignment: .leading, spacing: 24
+                columns: [GridItem(.adaptive(minimum: 180,
+                                             maximum: 220),
+                                   spacing: 20)],
+                alignment: .leading, spacing: 20
             ) {
                 ForEach(ProfileAvatars.all) { avatar in
                     let isSelected = store.activeProfile.avatarID == avatar.id
@@ -554,17 +724,22 @@ struct SettingsView: View {
                                             isSelected ? store.palette.accent : Color.clear,
                                             lineWidth: 5))
                             Text(store.tr(avatar.nameArabic, avatar.nameEnglish))
-                                .font(.system(size: 22))
+                                .font(scaledFont(SettingsMetrics.captionSize))
                                 .foregroundColor(isSelected
                                                  ? store.palette.primaryText
                                                  : store.palette.secondaryText)
                         }
                         .padding(14)
-                        .background(store.palette.surface)
-                        .cornerRadius(18)
+                        .frame(maxWidth: .infinity)
+                        .background(
+                            RoundedRectangle(
+                                cornerRadius: SettingsMetrics.cardRadius,
+                                style: .continuous)
+                                .fill(store.palette.surface))
                     }
                     .buttonStyle(WamdaFocusButtonStyle(
-                        cornerRadius: 18, scale: 1.05))
+                        cornerRadius: SettingsMetrics.cardRadius,
+                        scale: 1.04))
                 }
             }
         }
@@ -579,7 +754,7 @@ struct SettingsView: View {
     /// live inside the theme popup.
     @MainActor
     private var appearanceSection: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             Group {
             sectionTitle("المظهر واللغة", "Appearance & Language")
             note("اضغط أي إعداد وتفتح نافذة صغيرة بالاختيارات — القيمة الحالية مكتوبة على الصف نفسه.",
@@ -587,8 +762,7 @@ struct SettingsView: View {
 
             popupRow("لغة الواجهة", "UI Language",
                      value: store.settings.language.label,
-                     popup: .language,
-                     focusID: "first.appearance")
+                     popup: .language)
             popupRow("الثيم", "Theme",
                      value: store.settings.autoThemeEnabled
                          ? store.tr("تلقائي حسب الوقت",
@@ -629,15 +803,15 @@ struct SettingsView: View {
                      value: store.settings.fontChoice.label,
                      description: ("خطوط حقيقية من نظام tvOS، العربية أولًا. تظهر معاينة قبل التأكيد.",
                                    "Real tvOS fonts, Arabic-capable first. A preview shows before you confirm."),
-                     popup: .uiFont,
-                     focusID: "aboveTextSize")
+                     popup: .uiFont)
             }
             Group {
             // Numeric text size 30-200% (item 11): focus the pill
             // and step with the remote's left/right arrows.
             row("حجم النص", "Text Size",
                 description: ("من ٣٠٪ إلى ٢٠٠٪. وقّف المؤشر على الرقم وحرّك يمين/يسار بالريموت (±٥٪)، والضغط يعيد ١٠٠٪. المعاينة تحت تتغير مباشرة.",
-                              "30% to 200%. Focus the number and press left/right on the remote (±5%); select resets to 100%. The preview below updates live.")) {
+                              "30% to 200%. Focus the number and press left/right on the remote (±5%); select resets to 100%. The preview below updates live."),
+                focusID: "appearance.textSize") {
                 Button {
                     setTextSizePercent(100)
                 } label: {
@@ -654,13 +828,16 @@ struct SettingsView: View {
                     .foregroundColor(store.palette.primaryText)
                     .padding(.horizontal, 28)
                     .padding(.vertical, 14)
+                    .frame(minHeight: SettingsMetrics.chipMinHeight)
                     .background(
-                        RoundedRectangle(cornerRadius: 16,
-                                         style: .continuous)
+                        RoundedRectangle(
+                            cornerRadius: SettingsMetrics.chipRadius,
+                            style: .continuous)
                             .fill(Color.white.opacity(0.08))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 16,
-                                                 style: .continuous)
+                                RoundedRectangle(
+                                    cornerRadius: SettingsMetrics.chipRadius,
+                                    style: .continuous)
                                     .stroke(Color.white.opacity(0.14),
                                             lineWidth: 1)))
                     // Physical left = smaller, right = bigger,
@@ -668,8 +845,8 @@ struct SettingsView: View {
                     .environment(\.layoutDirection, .leftToRight)
                 }
                 .buttonStyle(WamdaFocusButtonStyle(
-                    cornerRadius: 16, scale: 1.03))
-                .focused($contentFocus, equals: "textSize")
+                    cornerRadius: SettingsMetrics.chipRadius,
+                    scale: 1.03))
                 .onMoveCommand { direction in
                     switch direction {
                     case .left:
@@ -679,9 +856,9 @@ struct SettingsView: View {
                         setTextSizePercent(
                             store.settings.textSizePercent + 5)
                     case .up:
-                        contentFocus = "aboveTextSize"
+                        contentFocus = "appearance.popup.uiFont"
                     case .down:
-                        contentFocus = "belowTextSize"
+                        contentFocus = "appearance.row.OLED Extra Black"
                     @unknown default:
                         break
                     }
@@ -699,7 +876,6 @@ struct SettingsView: View {
                 description: ("خلفية سوداء حقيقية تطفئ بكسلات OLED فوق أي ثيم. الكثافة الكاملة = أسود تام.",
                               "True-black background that turns OLED pixels off, on top of any theme. Full intensity = pure black.")) {
                 Toggle("", isOn: bind(\.oledExtraBlack)).labelsHidden()
-                    .focused($contentFocus, equals: "belowTextSize")
             }
             if store.settings.oledExtraBlack {
                 popupRow("كثافة الأسود", "Black Intensity",
@@ -761,7 +937,7 @@ struct SettingsView: View {
 
     @MainActor
     private var layoutSection: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             // Group chunks: ViewBuilder buildBlock caps at 10
             // children; grouping also bounds type-check time.
             Group {
@@ -773,8 +949,7 @@ struct SettingsView: View {
                      value: navigationLabel(store.settings.navigationStyle),
                      description: ("جانبي، أو أفقي أعلى الشاشة، أو بدون شريط.",
                                    "Sidebar, horizontal top bar, or none."),
-                     popup: .navigation,
-                     focusID: "first.layout")
+                     popup: .navigation)
             popupRow("شكل الملصق", "Poster Shape",
                      value: store.settings.posterShape == .portrait
                          ? store.tr("عمودي", "Portrait")
@@ -821,12 +996,11 @@ struct SettingsView: View {
 
     @MainActor
     private var homeSection: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             sectionTitle("الصفحة الرئيسية", "Home Screen")
 
             row("البانر الرئيسي", "Hero Banner") {
                 Toggle("", isOn: bind(\.showHeroBanner)).labelsHidden()
-                    .focused($contentFocus, equals: "first.home")
             }
             trailerPreviewDelayRow(
                 description: ("إذا وقف المؤشر على بوستر أو البانر الرئيسي هذي المدة، يشتغل إعلان العمل صامتًا في البانر (روابط مباشرة فقط؛ إعلانات يوتيوب ما تشتغل داخل Wamda). يوقف أول ما يتحرك المؤشر.",
@@ -858,19 +1032,34 @@ struct SettingsView: View {
                 let index = store.settings.homeRows.firstIndex(where: { $0.id == rowConfig.id }) ?? 0
                 HStack(spacing: 24) {
                     Text(rowConfig.title)
-                        .font(.system(size: 28))
+                        .font(scaledFont(SettingsMetrics.labelSize))
                         .foregroundColor(rowConfig.isHidden
                                          ? store.palette.secondaryText
                                          : store.palette.primaryText)
-                        .frame(width: 620, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
                     Button {
                         moveRow(from: index, by: -1)
+                        if index - 1 == 0 {
+                            contentFocus =
+                                "home.homeRow.\(rowConfig.id).down"
+                        }
                     } label: { Image(systemName: "chevron.up") }
                         .disabled(index == 0)
+                        .focused($contentFocus,
+                                 equals: "home.homeRow.\(rowConfig.id).up")
                     Button {
                         moveRow(from: index, by: 1)
+                        if index + 1
+                            == store.settings.homeRows.count - 1 {
+                            contentFocus =
+                                "home.homeRow.\(rowConfig.id).up"
+                        }
                     } label: { Image(systemName: "chevron.down") }
                         .disabled(index == store.settings.homeRows.count - 1)
+                        .focused($contentFocus,
+                                 equals: "home.homeRow.\(rowConfig.id).down")
                     Toggle(store.tr("إخفاء", "Hide"), isOn: Binding(
                         get: {
                             MainActor.assumeIsolated {
@@ -889,7 +1078,24 @@ struct SettingsView: View {
                         }
                     ))
                     .frame(width: 260)
+                    .focused($contentFocus,
+                             equals: "home.homeRow.\(rowConfig.id)")
                 }
+                .padding(.horizontal, 26)
+                .padding(.vertical, 18)
+                .frame(minHeight: SettingsMetrics.rowMinHeight)
+                .background(
+                    RoundedRectangle(
+                        cornerRadius: SettingsMetrics.cardRadius,
+                        style: .continuous)
+                        .fill(store.palette.surface)
+                        .overlay(
+                            RoundedRectangle(
+                                cornerRadius: SettingsMetrics.cardRadius,
+                                style: .continuous)
+                                .stroke(Color.white.opacity(0.07),
+                                        lineWidth: 1)))
+                .id("home.homeRow.\(rowConfig.id)")
             }
         }
     }
@@ -906,13 +1112,12 @@ struct SettingsView: View {
 
     @MainActor
     private var detailAndSubtitlesSection: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             sectionTitle("صفحة التفاصيل والترجمة", "Detail Page & Subtitles")
 
             popupRow("تخطيط التفاصيل", "Detail Layout",
                      value: detailLayoutLabel(store.settings.detailLayout),
-                     popup: .detailLayout,
-                     focusID: "first.detail")
+                     popup: .detailLayout)
 
             row("إخفاء الحرق", "Hide Spoilers") {
                 Toggle("", isOn: bind(\.hideSpoilers)).labelsHidden()
@@ -947,7 +1152,7 @@ struct SettingsView: View {
 
     @MainActor
     private var playbackSection: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             // Group chunks: ViewBuilder buildBlock caps at 10
             // children; grouping also bounds type-check time.
             Group {
@@ -960,8 +1165,15 @@ struct SettingsView: View {
                      value: playerLabel(store.settings.playerPreference),
                      description: ("اضغط لعرض شرح كل مشغّل: تلقائي، السريع (Apple)، مشغّل الريمكس، أو Infuse الخارجي.",
                                    "Select for an explanation of each player: Auto, Fast (Apple), the remux player, or external Infuse."),
-                     popup: .player,
-                     focusID: "first.playback")
+                     popup: .player)
+
+            row("فتح ملفات Dolby Vision Profile 7 في Infuse تلقائيًا",
+                "Open Dolby Vision Profile 7 Files in Infuse Automatically",
+                description: ("عند التفعيل، أي رابط Dolby Vision Profile 7 (طبقة مزدوجة FEL) يُفتح في Infuse مباشرة بدل المشغّل الداخلي. مغلق افتراضيًا — التشغيل الداخلي يبقى هو الأساس لين تفعّله بنفسك.",
+                              "When on, any Dolby Vision Profile 7 (dual-layer FEL) stream opens in Infuse instead of the internal player. Off by default — internal playback stays the norm until you enable it.")) {
+                Toggle("", isOn: bind(\.routeProfile7ToInfuse))
+                    .labelsHidden()
+            }
 
             Text(ExternalPlayerService.isInfuseAvailable
                  ? store.tr(
@@ -1072,7 +1284,7 @@ struct SettingsView: View {
 
     @MainActor
     private var accountsSection: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             let _ = accountRefreshTick
             sectionTitle("تسجيل الدخول والحسابات", "Sign-In & Accounts")
 
@@ -1080,8 +1292,7 @@ struct SettingsView: View {
                      value: store.settings.activeProvider.label,
                      description: ("الحساب اللي تُزامَن إضافاته مع Wamda.",
                                    "The account whose add-ons sync with Wamda."),
-                     popup: .activeProvider,
-                     focusID: "first.accounts")
+                     popup: .activeProvider)
 
             // MARK: Stremio — real login (official api.strem.io)
             subheader("حساب Stremio", "Stremio Account")
@@ -1094,20 +1305,21 @@ struct SettingsView: View {
                     Button(isStremioBusy
                            ? store.tr("جارٍ الاستيراد…", "Importing…")
                            : store.tr("استيراد إضافات حسابي", "Import My Add-ons")) {
+                        guard !isStremioBusy else { return }
                         Task { await importStremioAddons() }
                     }
-                    .disabled(isStremioBusy)
                     Button(store.tr("فصل الحساب", "Disconnect"),
                            role: .destructive) {
                         Task {
                             await StremioAccountService().logout()
                             accountRefreshTick += 1
+                            contentFocus =
+                                "accounts.popup.activeProvider"
                             statusMessage = store.tr(
                                 "تم فصل حساب Stremio",
                                 "Stremio account disconnected")
                         }
                     }
-                    .disabled(isStremioBusy)
                 }
             default:
                 note("سجّل دخولك بحساب Stremio الرسمي عشان تستورد مجموعة إضافاتك مباشرة. كلمة المرور تُستخدم لتسجيل الدخول فقط ولا تُحفظ أبدًا — رمز الجلسة ينحفظ في Keychain فقط.",
@@ -1115,20 +1327,19 @@ struct SettingsView: View {
                 HStack(spacing: 24) {
                     TextField(store.tr("البريد الإلكتروني", "Email"),
                               text: $stremioEmailInput)
-                        .frame(width: 620)
+                        .frame(maxWidth: .infinity)
                         .textContentType(.emailAddress)
                         .autocorrectionDisabled()
                     SecureField(store.tr("كلمة المرور", "Password"),
                                 text: $stremioPasswordInput)
-                        .frame(width: 520)
+                        .frame(maxWidth: .infinity)
                 }
                 Button(isStremioBusy
                        ? store.tr("جارٍ تسجيل الدخول…", "Signing in…")
                        : store.tr("ربط حساب Stremio", "Connect Stremio")) {
                     Task { await connectStremio() }
                 }
-                .disabled(isStremioBusy
-                          || stremioEmailInput.trimmingCharacters(
+                .disabled(stremioEmailInput.trimmingCharacters(
                               in: .whitespaces).isEmpty
                           || stremioPasswordInput.isEmpty)
             }
@@ -1141,6 +1352,9 @@ struct SettingsView: View {
                             "Why can't Nuvio connect? Alternatives")) {
                 activePopup = .nuvioExplanation
             }
+            .focused($contentFocus,
+                     equals: "accounts.nuvioExplanation")
+            .id("accounts.nuvioExplanation")
 
             // MARK: Debrid
             debridSection
@@ -1149,6 +1363,7 @@ struct SettingsView: View {
 
     @MainActor
     private func connectStremio() async {
+        guard !isStremioBusy else { return }
         isStremioBusy = true
         defer { isStremioBusy = false }
         do {
@@ -1156,6 +1371,7 @@ struct SettingsView: View {
                 email: stremioEmailInput, password: stremioPasswordInput)
             stremioPasswordInput = ""
             accountRefreshTick += 1
+            contentFocus = "accounts.popup.activeProvider"
             statusMessage = store.tr(
                 "تم ربط Stremio: \(label) — جارٍ استيراد إضافاتك…",
                 "Stremio connected: \(label) — importing your add-ons…")
@@ -1197,7 +1413,7 @@ struct SettingsView: View {
 
     @MainActor
     private var debridSection: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             subheader("خدمات Debrid", "Debrid Services")
             note("Debrid يحوّل روابط التورنت (infoHash) من إضافاتك إلى روابط مباشرة سريعة بمفتاح API الخاص فيك. المفاتيح تنحفظ في Keychain فقط، وما في أي مفتاح مدمج بالتطبيق.",
                  "Debrid turns torrent (infoHash) streams from your add-ons into fast direct links using your own API key. Keys live in the Keychain only; no key is bundled with the app.")
@@ -1221,21 +1437,26 @@ struct SettingsView: View {
         _ provider: DebridProvider,
         keyInput: Binding<String>
     ) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 20) {
                 Text(provider.label)
-                    .font(.system(size: 30, weight: .bold))
+                    .font(scaledFont(SettingsMetrics.labelSize,
+                                     weight: .bold))
                     .foregroundColor(store.palette.primaryText)
                 Text(DebridService.hasKey(for: provider)
                      ? store.tr("مفتاح محفوظ في Keychain", "Key saved in Keychain")
                      : store.tr("لا يوجد مفتاح بعد", "No key yet"))
+                    .font(scaledFont(25))
                     .foregroundColor(store.palette.secondaryText)
                 Spacer()
             }
             HStack(spacing: 24) {
                 SecureField(store.tr("مفتاح API الخاص فيك", "Your API key"),
                             text: keyInput)
-                    .frame(width: 640)
+                    .frame(maxWidth: .infinity)
+                    .focused($contentFocus,
+                             equals: "accounts.debrid.\(provider.rawValue).field")
+                    .id("accounts.debrid.\(provider.rawValue).field")
                 // Explicit OK/confirm (item 3): saves to Keychain,
                 // makes this the active Debrid service, then tests
                 // the connection and reports the result inline.
@@ -1255,6 +1476,10 @@ struct SettingsView: View {
                     debridStatus[provider.rawValue] = store.tr(
                         "تم حفظ المفتاح في Keychain وصارت \(provider.label) هي الخدمة المستخدمة — جارٍ اختبار الاتصال…",
                         "Key saved to Keychain and \(provider.label) is now the active service — testing connection…")
+                    // OK disables itself once the field clears;
+                    // hand focus to Test (now enabled) first.
+                    contentFocus =
+                        "accounts.debrid.\(provider.rawValue).test"
                     Task { await testDebrid(provider) }
                 }
                 .disabled(keyInput.wrappedValue.trimmingCharacters(
@@ -1263,8 +1488,12 @@ struct SettingsView: View {
                 Button(store.tr("اختبار الاتصال", "Test Connection")) {
                     Task { await testDebrid(provider) }
                 }
-                .disabled(debridBusyProvider != nil
-                          || !DebridService.hasKey(for: provider))
+                // Not disabled while busy: disabling the focused
+                // button would drop focus mid-test.
+                .disabled(!DebridService.hasKey(for: provider))
+                .focused($contentFocus,
+                         equals: "accounts.debrid.\(provider.rawValue).test")
+                .id("accounts.debrid.\(provider.rawValue).test")
                 if DebridService.hasKey(for: provider) {
                     Button(store.tr("حذف المفتاح", "Delete Key"),
                            role: .destructive) {
@@ -1272,11 +1501,14 @@ struct SettingsView: View {
                         debridStatus[provider.rawValue] = store.tr(
                             "تم حذف المفتاح", "Key deleted")
                         accountRefreshTick += 1
+                        contentFocus =
+                            "accounts.debrid.\(provider.rawValue).field"
                     }
                 }
             }
             if let status = debridStatus[provider.rawValue] {
                 Text(status)
+                    .font(scaledFont(25))
                     .foregroundColor(store.palette.accent)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1286,12 +1518,23 @@ struct SettingsView: View {
                  : store.tr("المفتاح من حسابك في torbox.app ← Settings ← API Key.",
                             "Get the key from torbox.app > Settings > API Key."))
                 .foregroundColor(store.palette.secondaryText)
-                .font(.system(size: 23))
+                .font(scaledFont(SettingsMetrics.captionSize))
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(28)
-        .background(store.palette.surface)
-        .cornerRadius(store.palette.cardCornerRadius)
+        .padding(.horizontal, 26)
+        .padding(.vertical, 22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius,
+                             style: .continuous)
+                .fill(store.palette.surface)
+                .overlay(
+                    RoundedRectangle(
+                        cornerRadius: SettingsMetrics.cardRadius,
+                        style: .continuous)
+                        .stroke(Color.white.opacity(0.07),
+                                lineWidth: 1)))
+        .id("accounts.debrid.\(provider.rawValue)")
     }
 
     @MainActor
@@ -1322,7 +1565,7 @@ struct SettingsView: View {
 
     @MainActor
     private var addonsSection: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             sectionTitle("الإضافات", "Add-ons")
 
             Text(store.tr(
@@ -1332,12 +1575,16 @@ struct SettingsView: View {
 
             HStack(spacing: 24) {
                 TextField("https://…/manifest.json", text: $manifestURLInput)
-                    .frame(width: 900)
-                    .focused($contentFocus, equals: "first.addons")
+                    .frame(maxWidth: .infinity)
+                    .focused($contentFocus, equals: "addons.manifestField")
+                    .id("addons.manifestField")
                 Button(isImportingAddon
                        ? store.tr("جارٍ الاستيراد…", "Importing…")
                        : store.tr("OK — استيراد الإضافة",
                                   "OK — Import Add-on")) {
+                    // Import disables OK while busy; park focus
+                    // on the field so it never drops.
+                    contentFocus = "addons.manifestField"
                     Task { await importAddon() }
                 }
                 .disabled(isImportingAddon
@@ -1352,14 +1599,18 @@ struct SettingsView: View {
                     HStack(spacing: 24) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(addon.manifest.name)
-                                .font(.system(size: 28, weight: .semibold))
+                                .font(scaledFont(SettingsMetrics.labelSize,
+                                                 weight: .semibold))
                                 .foregroundColor(store.palette.primaryText)
+                                .fixedSize(horizontal: false,
+                                           vertical: true)
                             Text(addon.manifestURL)
-                                .font(.system(size: 20))
+                                .font(scaledFont(SettingsMetrics.captionSize))
                                 .foregroundColor(store.palette.secondaryText)
                                 .lineLimit(1)
                         }
-                        Spacer()
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
                         Toggle(store.tr("مفعّلة", "Enabled"), isOn: Binding(
                             get: { addon.isEnabled },
                             set: { newValue in
@@ -1370,14 +1621,25 @@ struct SettingsView: View {
                                 }
                             }
                         ))
-                        .frame(width: 280)
+                        .frame(width: 260)
                         Button(store.tr("حذف", "Remove"), role: .destructive) {
                             store.removeAddon(manifestURL: addon.manifestURL)
                         }
                     }
-                    .padding(20)
-                    .background(store.palette.surface)
-                    .cornerRadius(16)
+                    .padding(.horizontal, 26)
+                    .padding(.vertical, 18)
+                    .frame(minHeight: SettingsMetrics.rowMinHeight)
+                    .background(
+                        RoundedRectangle(
+                            cornerRadius: SettingsMetrics.cardRadius,
+                            style: .continuous)
+                            .fill(store.palette.surface)
+                            .overlay(
+                                RoundedRectangle(
+                                    cornerRadius: SettingsMetrics.cardRadius,
+                                    style: .continuous)
+                                    .stroke(Color.white.opacity(0.07),
+                                            lineWidth: 1)))
                 }
             }
         }
@@ -1407,7 +1669,7 @@ struct SettingsView: View {
     /// TMDB sync is still pending — status text says so honestly.
     @MainActor
     private var syncSection: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             // Group chunks: ViewBuilder buildBlock caps at 10
             // children; grouping also bounds type-check time.
             Group {
@@ -1438,9 +1700,10 @@ struct SettingsView: View {
 
             HStack(spacing: 24) {
                 Button(store.tr("زامن الآن (احتياطي)", "Sync Now (fallback)")) {
+                    guard !trakt.isSyncing else { return }
                     Task { await trakt.pullSync(force: true) }
                 }
-                .disabled(!trakt.isConnected || trakt.isSyncing)
+                .disabled(!trakt.isConnected)
                 if trakt.isSyncing {
                     ProgressView()
                 }
@@ -1452,7 +1715,6 @@ struct SettingsView: View {
 
             row("مزامنة Trakt", "Trakt Sync") {
                 Toggle("", isOn: bind(\.traktSyncEnabled)).labelsHidden()
-                    .focused($contentFocus, equals: "first.sync")
             }
             }
             Group {
@@ -1474,11 +1736,14 @@ struct SettingsView: View {
                 HStack(spacing: 24) {
                     TextField(store.tr("Trakt Client ID", "Trakt Client ID"),
                               text: $traktClientIDInput)
-                        .frame(width: 620)
+                        .frame(maxWidth: .infinity)
+                        .focused($contentFocus,
+                                 equals: "sync.traktClientID")
+                        .id("sync.traktClientID")
                     SecureField(store.tr("Trakt Client Secret",
                                          "Trakt Client Secret"),
                                 text: $traktClientSecretInput)
-                        .frame(width: 620)
+                        .frame(maxWidth: .infinity)
                 }
                 HStack(spacing: 24) {
                     Button(store.tr("OK — تأكيد وحفظ بيانات Trakt",
@@ -1488,6 +1753,7 @@ struct SettingsView: View {
                             clientSecret: traktClientSecretInput)
                         traktClientIDInput = ""
                         traktClientSecretInput = ""
+                        contentFocus = "sync.traktClientID"
                         statusMessage = store.tr(
                             "تم حفظ بيانات Trakt بأمان في Keychain — اضغط «ربط Trakt» للاختبار والربط",
                             "Trakt credentials saved securely in the Keychain — tap Connect Trakt to test and link")
@@ -1513,7 +1779,7 @@ struct SettingsView: View {
                             "Open \(trakt.verificationURL ?? "trakt.tv/activate") on your phone and enter the code:"))
                             .foregroundColor(store.palette.primaryText)
                         Text(userCode)
-                            .font(.system(size: 64, weight: .bold,
+                            .font(.system(size: 52, weight: .bold,
                                           design: .monospaced))
                             .foregroundColor(store.palette.accent)
                         Button(store.tr("إلغاء الربط", "Cancel")) {
@@ -1548,7 +1814,9 @@ struct SettingsView: View {
             }
             HStack(spacing: 24) {
                 SecureField(store.tr("رمز TMDB", "TMDB token"), text: $tmdbTokenInput)
-                    .frame(width: 560)
+                    .frame(maxWidth: .infinity)
+                    .focused($contentFocus, equals: "sync.tmdbField")
+                    .id("sync.tmdbField")
                 Button(store.tr("OK — تأكيد وحفظ الرمز",
                                 "OK — Confirm & Save Token")) {
                     let token = tmdbTokenInput
@@ -1557,6 +1825,7 @@ struct SettingsView: View {
                     guard !token.isEmpty else { return }
                     KeychainStore.save(token, for: KeychainStore.Keys.tmdbToken)
                     tmdbTokenInput = ""
+                    contentFocus = "sync.tmdbField"
                     RatingsService.clearCache()
                     ratingStatusTick += 1
                     statusMessage = store.tr(
@@ -1595,12 +1864,6 @@ struct SettingsView: View {
                 .foregroundColor(store.palette.secondaryText)
             }
         }
-        .padding(36)
-        .background(store.palette.surface)
-        .cornerRadius(24)
-        .overlay(
-            RoundedRectangle(cornerRadius: 24)
-                .stroke(store.palette.accent.opacity(0.45), lineWidth: 2))
     }
 
     @MainActor
@@ -1610,13 +1873,30 @@ struct SettingsView: View {
                 .foregroundColor(store.palette.accent)
                 .font(.system(size: 28))
             Text(title)
-                .font(.system(size: 28, weight: .semibold))
+                .font(scaledFont(SettingsMetrics.labelSize,
+                                 weight: .semibold))
                 .foregroundColor(store.palette.primaryText)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(width: 300, alignment: .leading)
             Text(detail)
+                .font(scaledFont(SettingsMetrics.bodySize))
                 .foregroundColor(store.palette.secondaryText)
-            Spacer()
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .padding(.horizontal, 26)
+        .padding(.vertical, 18)
+        .frame(minHeight: SettingsMetrics.rowMinHeight)
+        .background(
+            RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius,
+                             style: .continuous)
+                .fill(store.palette.surface)
+                .overlay(
+                    RoundedRectangle(
+                        cornerRadius: SettingsMetrics.cardRadius,
+                        style: .continuous)
+                        .stroke(Color.white.opacity(0.07),
+                                lineWidth: 1)))
     }
 
     // MARK: About & open-source licenses
@@ -1626,7 +1906,7 @@ struct SettingsView: View {
 
     @MainActor
     private var extrasSection: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             // Group chunks: ViewBuilder buildBlock caps at 10
             // children; grouping also bounds type-check time.
             Group {
@@ -1637,8 +1917,7 @@ struct SettingsView: View {
 
             popupRow("ترتيب الروابط الافتراضي", "Default Stream Sort",
                      value: streamSortLabel(store.settings.streamSortOrder),
-                     popup: .streamSort,
-                     focusID: "first.extras")
+                     popup: .streamSort)
             row("تفضيل الريمكس", "Prefer Remux") {
                 Toggle("", isOn: bind(\.preferRemuxStreams))
                     .labelsHidden()
@@ -1772,7 +2051,9 @@ struct SettingsView: View {
                 SecureField(store.tr("مفتاح OMDb API",
                                      "OMDb API key"),
                             text: $omdbKeyInput)
-                    .frame(width: 460)
+                    .frame(maxWidth: .infinity)
+                    .focused($contentFocus, equals: "extras.omdbField")
+                    .id("extras.omdbField")
                 Button(store.tr("OK — تأكيد وربط المفتاح",
                                 "OK — Confirm & Link Key")) {
                     let key = omdbKeyInput.trimmingCharacters(
@@ -1781,6 +2062,7 @@ struct SettingsView: View {
                     KeychainStore.save(
                         key, for: KeychainStore.Keys.omdbAPIKey)
                     omdbKeyInput = ""
+                    contentFocus = "extras.omdbField"
                     RatingsService.clearCache()
                     ratingStatusTick += 1
                     statusMessage = store.tr(
@@ -1814,6 +2096,7 @@ struct SettingsView: View {
                             KeychainStore.Keys.omdbAPIKey)
                         RatingsService.clearCache()
                         ratingStatusTick += 1
+                        contentFocus = "extras.omdbField"
                     }
                 }
               }
@@ -1829,7 +2112,9 @@ struct SettingsView: View {
               HStack(spacing: 24) {
                 SecureField(store.tr("رمز TMDB", "TMDB token"),
                             text: $ratingTMDBInput)
-                    .frame(width: 460)
+                    .frame(maxWidth: .infinity)
+                    .focused($contentFocus, equals: "extras.tmdbField")
+                    .id("extras.tmdbField")
                 Button(store.tr("OK — تأكيد وربط الرمز",
                                 "OK — Confirm & Link Token")) {
                     let token = ratingTMDBInput
@@ -1839,6 +2124,7 @@ struct SettingsView: View {
                     KeychainStore.save(
                         token, for: KeychainStore.Keys.tmdbToken)
                     ratingTMDBInput = ""
+                    contentFocus = "extras.tmdbField"
                     RatingsService.clearCache()
                     ratingStatusTick += 1
                     statusMessage = store.tr(
@@ -1872,6 +2158,7 @@ struct SettingsView: View {
                             KeychainStore.Keys.tmdbToken)
                         RatingsService.clearCache()
                         ratingStatusTick += 1
+                        contentFocus = "extras.tmdbField"
                     }
                 }
               }
@@ -1895,6 +2182,7 @@ struct SettingsView: View {
                     Button(store.tr("فتح قسم المزامنة",
                                     "Open Sync Section")) {
                         selectedSection = .sync
+                        enterContent(.sync)
                     }
                 }
                 HStack(spacing: 24) {
@@ -1952,7 +2240,9 @@ struct SettingsView: View {
                 SecureField(store.tr("رقم سري من ٤ أرقام للملف الحالي",
                                      "4-digit PIN for current profile"),
                             text: $pinInput)
-                    .frame(width: 620)
+                    .frame(maxWidth: .infinity)
+                    .focused($contentFocus, equals: "extras.pinField")
+                    .id("extras.pinField")
                 Button(store.tr("OK — تأكيد الرقم السري",
                                 "OK — Confirm PIN")) {
                     if ProfileSecurity.setPIN(
@@ -1975,6 +2265,7 @@ struct SettingsView: View {
                            role: .destructive) {
                         ProfileSecurity.removePIN(
                             profileID: store.activeProfileID)
+                        contentFocus = "extras.pinField"
                         statusMessage = store.tr(
                             "تمت إزالة الرقم السري",
                             "PIN removed")
@@ -2034,7 +2325,7 @@ struct SettingsView: View {
     @MainActor
     private var ratingServiceRows: some View {
         let _ = ratingStatusTick
-        return VStack(alignment: .leading, spacing: 24) {
+        return VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             ratingRow("IMDb", source: .imdb,
                       binding: ratingBinding(\.showIMDbRating),
                       linkedText: ("مربوط عبر OMDb (وإلا من بيانات الإضافة)",
@@ -2094,6 +2385,7 @@ struct SettingsView: View {
         -> some View {
         HStack(spacing: 20) {
             Button(store.tr("اختبار الربط", "Test Connection")) {
+                guard ratingTesting != id else { return }
                 ratingTesting = id
                 Task { @MainActor in
                     let result = await test()
@@ -2114,12 +2406,11 @@ struct SettingsView: View {
                     }
                 }
             }
-            .disabled(ratingTesting == id)
             if ratingTesting == id {
                 ProgressView()
             } else if let text = ratingTestText[id] {
                 Text(text)
-                    .font(.system(size: 24))
+                    .font(scaledFont(25))
                     .foregroundColor(store.palette.accent)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -2128,13 +2419,14 @@ struct SettingsView: View {
 
     @MainActor
     private var aboutSection: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             sectionTitle("حول Wamda", "About Wamda")
             Text("Wamda")
-                .font(.system(size: 64, weight: .bold))
+                .font(scaledFont(52, weight: .bold))
                 .foregroundColor(store.palette.primaryText)
             Text(store.tr("الإصدار \(appVersion)", "Version \(appVersion)"))
-                .font(.system(size: 28, weight: .semibold))
+                .font(scaledFont(SettingsMetrics.valueSize,
+                                 weight: .semibold))
                 .foregroundColor(store.palette.accent)
             note("Wamda مشغّل وسائط شخصي لجهاز Apple TV بواجهة عربية. التطبيق يأتي فارغًا بدون أي محتوى أو مصادر: المحتوى يجي من إضافاتك أنت، وتقدر تخصص الواجهة والثيمات والخطوط والمشغّل، وتربط حساباتك ومفاتيحك الخاصة (Stremio وTrakt وDebrid) — كلها تنحفظ في Keychain على جهازك فقط.",
                  "Wamda is a personal media player for Apple TV with an Arabic-first interface. It ships empty with no content or sources: content comes from your own add-ons. You can customise the interface, themes, fonts and player, and connect your own accounts and keys (Stremio, Trakt, Debrid) — all stored only in the Keychain on your device.")
@@ -2145,7 +2437,8 @@ struct SettingsView: View {
                 "مشغّل الريمكس مبني على AetherEngine 7.84.0 (LGPL-3.0 مع استثناء متاجر التطبيقات): https://github.com/superuser404notfound/AetherEngine/releases/tag/7.84.0 — وFFmpeg (LGPL-2.1+) كأطر ديناميكية من FFmpegBuild، وlibdovi (MIT) © quietvoid، وAnime4K (MIT) © bloc97. التفاصيل الكاملة في ملف LICENSES.md مع المشروع.",
                 "The remux player is built on AetherEngine 7.84.0 (LGPL-3.0 with App Store exception): https://github.com/superuser404notfound/AetherEngine/releases/tag/7.84.0 — FFmpeg (LGPL-2.1+) as dynamic frameworks from FFmpegBuild, libdovi (MIT) © quietvoid, Anime4K (MIT) © bloc97. Full details in LICENSES.md with the project."))
                 .foregroundColor(store.palette.secondaryText)
-                .font(.system(size: 24))
+                .font(scaledFont(SettingsMetrics.captionSize))
+                .lineSpacing(4)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -2162,7 +2455,7 @@ struct SettingsView: View {
 
     @MainActor
     private var importExportSection: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             sectionTitle("استيراد وتصدير الإعدادات", "Settings Import / Export")
             note("التصدير يحفظ إعدادات الملف الحالي في ملف JSON واحد (بدون أي كلمات مرور أو مفاتيح — الأسرار ما تطلع من Keychain أبدًا). الاستيراد يقرأ نفس الملف ويطبّق الإعدادات، والإعدادات القديمة تتوافق وتتحول تلقائيًا.",
                  "Export saves the current profile's settings to one JSON file (no passwords or keys — secrets never leave the Keychain). Import reads that file back and applies it; older settings migrate automatically.")
@@ -2176,7 +2469,8 @@ struct SettingsView: View {
                     importArmed = false
                     exportSettings()
                 }
-                .focused($contentFocus, equals: "first.importExport")
+                .focused($contentFocus, equals: "importExport.export")
+                .id("importExport.export")
                 Button(importArmed
                        ? store.tr("OK — تأكيد الاستيراد واستبدال إعداداتي",
                                   "OK — Confirm Import & Replace My Settings")
@@ -2208,7 +2502,7 @@ struct SettingsView: View {
             if let exportStatus {
                 Text(exportStatus)
                     .foregroundColor(store.palette.primaryText)
-                    .font(scaledFont(26))
+                    .font(scaledFont(SettingsMetrics.bodySize))
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -2666,7 +2960,8 @@ extension SettingsView {
                     style: .continuous))
                 HStack(spacing: 14) {
                     Text(store.tr(theme.labelArabic, theme.labelEnglish))
-                        .font(scaledFont(28, weight: .bold))
+                        .font(scaledFont(SettingsMetrics.labelSize,
+                                         weight: .bold))
                         .foregroundColor(store.palette.primaryText)
                         .fixedSize(horizontal: false, vertical: true)
                     if isSelected {
@@ -2677,25 +2972,29 @@ extension SettingsView {
                     }
                 }
                 Text(theme.characterArabic)
-                    .font(scaledFont(21))
+                    .font(scaledFont(SettingsMetrics.captionSize))
                     .foregroundColor(store.palette.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(20)
+            .padding(22)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                RoundedRectangle(
+                    cornerRadius: SettingsMetrics.cardRadius,
+                    style: .continuous)
                     .fill(store.palette.surface)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 22,
-                                         style: .continuous)
+                        RoundedRectangle(
+                            cornerRadius: SettingsMetrics.cardRadius,
+                            style: .continuous)
                             .stroke(isSelected
                                     ? store.palette.accent
                                     : Color.white.opacity(0.08),
                                     lineWidth: isSelected ? 4 : 1)))
         }
         .buttonStyle(WamdaFocusButtonStyle(
-            cornerRadius: 22, scale: 1.02))
+            cornerRadius: SettingsMetrics.cardRadius, scale: 1.02))
+        .prefersDefaultFocus(isSelected, in: popupFocusScope)
     }
 
     // MARK: Popup content
@@ -2706,8 +3005,8 @@ extension SettingsView {
     /// up-press away, however long the list is.
     @ViewBuilder
     func popupView(_ popup: SettingsPopup) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 16) {
                 HStack(spacing: 20) {
                     Spacer(minLength: 0)
                     Button {
@@ -2715,27 +3014,34 @@ extension SettingsView {
                     } label: {
                         Label(store.tr("إغلاق", "Close"),
                               systemImage: "xmark.circle.fill")
-                            .font(scaledFont(25, weight: .semibold))
+                            .font(scaledFont(SettingsMetrics.valueSize,
+                                             weight: .semibold))
                             .foregroundColor(store.palette.primaryText)
-                            .padding(.horizontal, 22)
-                            .padding(.vertical, 12)
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 14)
+                            .frame(minHeight: SettingsMetrics.chipMinHeight)
                             .background(
-                                RoundedRectangle(cornerRadius: 14,
-                                                 style: .continuous)
+                                RoundedRectangle(
+                                    cornerRadius: SettingsMetrics.chipRadius,
+                                    style: .continuous)
                                     .fill(Color.white.opacity(0.08)))
                     }
                     .buttonStyle(WamdaFocusButtonStyle(
-                        cornerRadius: 14, scale: 1.04))
+                        cornerRadius: SettingsMetrics.chipRadius,
+                        scale: 1.03))
                 }
                 popupContent(popup)
             }
-            .padding(44)
+            .padding(.horizontal, 48)
+            .padding(.vertical, 44)
             .frame(minWidth: 780, maxWidth: 980, alignment: .leading)
         }
         .frame(maxHeight: 880)
         .focusSection()
-        .buttonStyle(WamdaFocusButtonStyle(
-            cornerRadius: 16, scale: 1.02))
+        // The selected choice (prefersDefaultFocus) takes focus
+        // on open; Close stays one up-press away in the header.
+        .focusScope(popupFocusScope)
+        .buttonStyle(SettingsChipButtonStyle())
         .background(store.palette.background)
         .foregroundColor(store.palette.primaryText)
     }
@@ -2763,7 +3069,7 @@ extension SettingsView {
                 Text(store.tr(
                     "الثيمات تختلف في الخلفية وحواف البطاقات وحركة المؤشر، مو بس اللون. اضغط أي معاينة لتطبيقها فورًا.",
                     "Themes differ in background, card corners and cursor motion — not just colour. Select a preview to apply it instantly."))
-                    .font(scaledFont(24))
+                    .font(scaledFont(SettingsMetrics.bodySize))
                     .foregroundColor(store.palette.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
                 ForEach(AppTheme.allCases) { theme in
@@ -2776,7 +3082,7 @@ extension SettingsView {
                 Text(store.tr(
                     "يغيّر لون المؤشر وحلقته فقط — لون النص تحت المؤشر يبقى مثل ما هو.",
                     "Changes only the cursor and its ring — text under the cursor keeps its colour."))
-                    .font(scaledFont(24))
+                    .font(scaledFont(SettingsMetrics.bodySize))
                     .foregroundColor(store.palette.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
                 ForEach(ColorPresets.accents) { preset in
@@ -3257,12 +3563,12 @@ extension SettingsView {
                 Text(store.tr(
                     "Nuvio ما يوفر واجهة حسابات عامة موثقة نقدر نربطها بأمان، فما اخترعنا طريقة دخول غير رسمية ولا نطلب كلمة مرور Nuvio.",
                     "Nuvio provides no verifiable public account API we can connect safely, so we did not invent an unofficial sign-in and never ask for your Nuvio password."))
-                    .font(scaledFont(26))
+                    .font(scaledFont(SettingsMetrics.bodySize))
                     .fixedSize(horizontal: false, vertical: true)
                 Text(store.tr(
                     "البدائل اللي تشتغل الآن:\n١) أضف إضافاتك برابط manifest من قسم «الإضافات» — نفس الإضافات اللي تستخدمها في Nuvio.\n٢) اربط حساب Stremio من قسم الحسابات وبتستورد مجموعة إضافاتك منه مباشرة.\n٣) تقدّم المشاهدة وقائمتك يتزامنون عبر Trakt مع Infuse وغيره.",
                     "Alternatives that work now:\n1) Add your add-ons by manifest URL in the Add-ons section — the same add-ons you use in Nuvio.\n2) Connect your Stremio account in Accounts to import your collection directly.\n3) Progress and your list sync through Trakt with Infuse and others."))
-                    .font(scaledFont(26))
+                    .font(scaledFont(SettingsMetrics.bodySize))
                     .fixedSize(horizontal: false, vertical: true)
                 Button(store.tr("تمام، فهمت", "Got it")) {
                     activePopup = nil
@@ -3370,7 +3676,8 @@ extension SettingsView {
 
     func popupTitle(_ arabic: String, _ english: String) -> some View {
         Text(store.tr(arabic, english))
-            .font(scaledFont(36, weight: .bold))
+            .font(scaledFont(SettingsMetrics.popupTitleSize,
+                             weight: .bold))
             .foregroundColor(store.palette.primaryText)
             .fixedSize(horizontal: false, vertical: true)
     }
@@ -3394,14 +3701,14 @@ extension SettingsView {
                                      : store.palette.secondaryText)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(title)
-                        .font(scaledFont(28,
+                        .font(scaledFont(SettingsMetrics.labelSize,
                                          weight: selected
                                              ? .bold : .medium))
                         .foregroundColor(store.palette.primaryText)
                         .fixedSize(horizontal: false, vertical: true)
                     if let detail {
                         Text(detail)
-                            .font(scaledFont(23))
+                            .font(scaledFont(SettingsMetrics.captionSize))
                             .foregroundColor(
                                 store.palette.secondaryText)
                             .fixedSize(horizontal: false,
@@ -3410,24 +3717,29 @@ extension SettingsView {
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 16)
+            .padding(.horizontal, 26)
+            .padding(.vertical, 18)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minHeight: SettingsMetrics.rowMinHeight)
             .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(
+                    cornerRadius: SettingsMetrics.chipRadius,
+                    style: .continuous)
                     .fill(selected
                           ? store.palette.accent.opacity(0.14)
                           : store.palette.surface)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 16,
-                                         style: .continuous)
+                        RoundedRectangle(
+                            cornerRadius: SettingsMetrics.chipRadius,
+                            style: .continuous)
                             .stroke(selected
                                     ? store.palette.accent
                                     : Color.clear,
                                     lineWidth: 3)))
         }
         .buttonStyle(WamdaFocusButtonStyle(
-            cornerRadius: 16, scale: 1.02))
+            cornerRadius: SettingsMetrics.chipRadius, scale: 1.02))
+        .prefersDefaultFocus(selected, in: popupFocusScope)
     }
 
     /// Colour swatch choice (accent / subtitle colour popups).
@@ -3446,7 +3758,7 @@ extension SettingsView {
                         Circle().stroke(Color.white.opacity(0.35),
                                         lineWidth: 2))
                 Text(title)
-                    .font(scaledFont(28,
+                    .font(scaledFont(SettingsMetrics.labelSize,
                                      weight: selected
                                          ? .bold : .medium))
                     .foregroundColor(store.palette.primaryText)
@@ -3457,24 +3769,29 @@ extension SettingsView {
                         .foregroundColor(store.palette.accent)
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 16)
+            .padding(.horizontal, 26)
+            .padding(.vertical, 18)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minHeight: SettingsMetrics.rowMinHeight)
             .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(
+                    cornerRadius: SettingsMetrics.chipRadius,
+                    style: .continuous)
                     .fill(selected
                           ? store.palette.accent.opacity(0.14)
                           : store.palette.surface)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 16,
-                                         style: .continuous)
+                        RoundedRectangle(
+                            cornerRadius: SettingsMetrics.chipRadius,
+                            style: .continuous)
                             .stroke(selected
                                     ? store.palette.accent
                                     : Color.clear,
                                     lineWidth: 3)))
         }
         .buttonStyle(WamdaFocusButtonStyle(
-            cornerRadius: 16, scale: 1.02))
+            cornerRadius: SettingsMetrics.chipRadius, scale: 1.02))
+        .prefersDefaultFocus(selected, in: popupFocusScope)
     }
 
     /// Font choices with a live sample subtitle line in each font,
@@ -3488,7 +3805,7 @@ extension SettingsView {
         Text(store.tr(
             "الخطوط العربية أولًا. المعاينة تحت كل خط بسطر ترجمة عربي وإنجليزي — اضغط الخط للتأكيد، وحرّك الأسهم للأسفل لباقي الخطوط.",
             "Arabic-capable fonts first. Each shows an Arabic + English subtitle sample — select to confirm, and keep pressing down for the rest."))
-            .font(scaledFont(24))
+            .font(scaledFont(SettingsMetrics.bodySize))
             .foregroundColor(store.palette.secondaryText)
             .fixedSize(horizontal: false, vertical: true)
         ForEach(FontChoice.allCases) { font in
@@ -3511,13 +3828,13 @@ extension SettingsView {
                                              ? store.palette.accent
                                              : store.palette.secondaryText)
                         Text(font.label)
-                            .font(scaledFont(28, weight: .bold))
+                            .font(scaledFont(SettingsMetrics.labelSize, weight: .bold))
                             .foregroundColor(store.palette.primaryText)
                         Text(font.supportsArabic
                              ? store.tr("يدعم العربية", "Arabic")
                              : store.tr("إنجليزي — العربية بخط النظام",
                                         "Latin — Arabic falls back"))
-                            .font(scaledFont(22))
+                            .font(scaledFont(SettingsMetrics.captionSize))
                             .foregroundColor(store.palette.secondaryText)
                         Spacer(minLength: 0)
                     }
@@ -3531,24 +3848,29 @@ extension SettingsView {
                         .foregroundColor(store.palette.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 16)
+                .padding(.horizontal, 26)
+                .padding(.vertical, 18)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(minHeight: SettingsMetrics.rowMinHeight)
                 .background(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    RoundedRectangle(
+                        cornerRadius: SettingsMetrics.chipRadius,
+                        style: .continuous)
                         .fill(selected
                               ? store.palette.accent.opacity(0.14)
                               : store.palette.surface)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 16,
-                                             style: .continuous)
+                            RoundedRectangle(
+                                cornerRadius: SettingsMetrics.chipRadius,
+                                style: .continuous)
                                 .stroke(selected
                                         ? store.palette.accent
                                         : Color.clear,
                                         lineWidth: 3)))
             }
             .buttonStyle(WamdaFocusButtonStyle(
-                cornerRadius: 16, scale: 1.02))
+                cornerRadius: SettingsMetrics.chipRadius, scale: 1.02))
+            .prefersDefaultFocus(selected, in: popupFocusScope)
         }
     }
 }
@@ -3597,7 +3919,9 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     }
 }
 
-/// Side-list row with tvOS focus scale + accent glow.
+/// Side-list row: at least 72 high, label 30, tvOS focus
+/// scale + accent glow. Accent is cursor-only (ring + glow +
+/// soft fill); the text colour never flips.
 struct SettingsSectionLabel: View {
     @Environment(\.isFocused) private var isFocused
     let symbol: String
@@ -3605,16 +3929,16 @@ struct SettingsSectionLabel: View {
     let isSelected: Bool
     let accent: Color
     let textColor: Color
+    let regularFont: Font
+    let boldFont: Font
 
     var body: some View {
         HStack(spacing: 16) {
             Image(systemName: symbol)
-                .font(.system(size: 26))
+                .font(.system(size: 27))
                 .frame(width: 42)
             Text(title)
-                .font(.system(size: 29,
-                              weight: isSelected || isFocused
-                                  ? .bold : .medium))
+                .font(isSelected || isFocused ? boldFont : regularFont)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             if isSelected {
@@ -3623,24 +3947,105 @@ struct SettingsSectionLabel: View {
                     .opacity(0.8)
             }
         }
-        // Accent is cursor-only (ring + glow + soft fill); the
-        // text colour never flips — selected or focused.
         .foregroundColor(textColor)
         .padding(.horizontal, 22)
         .padding(.vertical, 16)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity,
+               minHeight: SettingsMetrics.sectionRowMinHeight,
+               alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius,
+                             style: .continuous)
                 .fill(isFocused ? accent.opacity(0.20)
                       : (isSelected ? accent.opacity(0.12)
                          : Color.clear))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    RoundedRectangle(
+                        cornerRadius: SettingsMetrics.cardRadius,
+                        style: .continuous)
                         .stroke(isFocused ? accent : Color.clear,
                                 lineWidth: 4)))
         .shadow(color: isFocused ? accent.opacity(0.75) : .clear,
                 radius: 18, y: 4)
         .scaleEffect(isFocused ? 1.03 : 1.0)
         .animation(.easeOut(duration: 0.18), value: isFocused)
+    }
+}
+
+/// The one chip style for plain Settings buttons (OK / confirm
+/// / test / delete / import...): value-size semibold label,
+/// 64 minimum height, chip radius, focus = 1.03 scale + accent
+/// ring, never the tvOS white highlight. Buttons with their
+/// own label geometry (value chips, cards, popup choices)
+/// keep their explicit WamdaFocusButtonStyle.
+private struct SettingsChipButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        ChipBody(configuration: configuration)
+    }
+
+    private struct ChipBody: View {
+        @EnvironmentObject private var store: AppStore
+        @Environment(\.isFocused) private var isFocused
+        @Environment(\.isEnabled) private var isEnabled
+        let configuration: ButtonStyleConfiguration
+
+        var body: some View {
+            configuration.label
+                .font(store.settings.fontChoice.font(
+                    size: SettingsMetrics.valueSize
+                        * min(max(store.settings.textScale, 0.65), 1.5),
+                    weight: .semibold))
+                .foregroundColor(configuration.role == .destructive
+                                 ? Color.red
+                                 : store.palette.primaryText)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 14)
+                .frame(minHeight: SettingsMetrics.chipMinHeight)
+                .background(
+                    RoundedRectangle(
+                        cornerRadius: SettingsMetrics.chipRadius,
+                        style: .continuous)
+                        .fill(Color.white.opacity(0.08))
+                        .overlay(
+                            RoundedRectangle(
+                                cornerRadius: SettingsMetrics.chipRadius,
+                                style: .continuous)
+                                .stroke(Color.white.opacity(0.14),
+                                        lineWidth: 1)))
+                .overlay(
+                    RoundedRectangle(
+                        cornerRadius: SettingsMetrics.chipRadius,
+                        style: .continuous)
+                        .stroke(store.palette.focusRingColor,
+                                lineWidth: isFocused
+                                    ? store.palette.focusBorderWidth
+                                    : 0))
+                .shadow(color: isFocused
+                        ? store.palette.focusGlowColor.opacity(0.35)
+                        : .clear,
+                        radius: 18, y: 6)
+                .scaleEffect(configuration.isPressed
+                             ? 0.98 : (isFocused ? 1.03 : 1))
+                .opacity(isEnabled ? 1 : 0.45)
+                .animation(.easeOut(duration: 0.18), value: isFocused)
+                .animation(.easeOut(duration: 0.12),
+                           value: configuration.isPressed)
+        }
+    }
+}
+
+private extension View {
+    /// Tags exactly one view in a group (e.g. the first profile
+    /// card) with a focus/scroll ID, leaving the rest untagged
+    /// so focus IDs stay unique.
+    @ViewBuilder
+    func settingsFocus(_ binding: FocusState<String?>.Binding,
+                       equals id: String,
+                       when condition: Bool) -> some View {
+        if condition {
+            focused(binding, equals: id).id(id)
+        } else {
+            self
+        }
     }
 }

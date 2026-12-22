@@ -66,6 +66,8 @@ struct PlaybackStats: Equatable {
     var resolutionLabel: String = ""
     var codecLabel: String = ""
     var hdrLabel: String = ""
+    /// DV profile + FEL handling, for screenshot verification.
+    var dvDetailLabel: String = ""
     var bufferSeconds: Double? = nil
     var droppedFrames: Int? = nil
 }
@@ -430,7 +432,7 @@ struct PlayerView: View {
             if let failureMessage {
                 VStack {
                     Text(failureMessage)
-                        .font(.system(size: 26, weight: .semibold))
+                        .font(.system(size: 27, weight: .semibold))
                         .foregroundColor(.white)
                         .padding(.horizontal, 32)
                         .padding(.vertical, 16)
@@ -438,7 +440,8 @@ struct PlayerView: View {
                         .cornerRadius(16)
                     Spacer()
                 }
-                .padding(.top, 48)
+                .padding(.horizontal, 90)
+                .padding(.top, 60)
             }
         }
         .background(Color.black)
@@ -601,26 +604,22 @@ struct PlayerView: View {
             VStack {
                 HStack {
                     Spacer()
-                    HStack(spacing: 8) {
-                        Image(systemName: label == "Dolby Vision"
-                              ? "visionpro" : "sun.max.fill")
-                            .font(.system(size: 17, weight: .semibold))
-                        Text(label)
-                            .font(.system(size: 19, weight: .semibold))
-                            .tracking(0.4)
-                    }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .background(Color.black.opacity(0.55))
-                    .overlay(Capsule().stroke(
-                        Color.white.opacity(0.35), lineWidth: 1))
+                    // 30-1: small black capsule, text only.
+                    Text(label)
+                        .font(.system(size: 23, weight: .semibold))
+                        .tracking(0.4)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 9)
+                        .background(Color.black.opacity(0.82))
+                        .overlay(Capsule().stroke(
+                            Color.white.opacity(0.22), lineWidth: 1))
                     .clipShape(Capsule())
                 }
                 Spacer()
             }
-            .padding(.horizontal, 60)
-            .padding(.top, 44)
+            .padding(.horizontal, 90)
+            .padding(.top, 60)
             .environment(\.layoutDirection, .leftToRight)
             .allowsHitTesting(false)
             .transition(.opacity)
@@ -753,7 +752,7 @@ struct PlayerView: View {
                             showControls()
                         } label: {
                             Text(store.tr("إخفاء", "Dismiss"))
-                                .font(.system(size: 20, weight: .medium))
+                                .font(.system(size: 23, weight: .medium))
                                 .foregroundColor(.white.opacity(0.75))
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 8)
@@ -773,7 +772,7 @@ struct PlayerView: View {
                                 Label(store.tr("الحلقة التالية",
                                                "Next Episode"),
                                       systemImage: "forward.end.fill")
-                                    .font(.system(size: 20,
+                                    .font(.system(size: 23,
                                                   weight: .semibold))
                                     .padding(.horizontal, 18)
                                     .padding(.vertical, 10)
@@ -809,8 +808,8 @@ struct PlayerView: View {
                         .focused($skipButtonFocused)
                     }
                 }
-                .padding(.horizontal, 70)
-                .padding(.bottom, controlsVisible ? 215 : 70)
+                .padding(.horizontal, 90)
+                .padding(.bottom, controlsVisible ? 250 : 60)
                 .animation(.easeOut(duration: 0.25),
                            value: controlsVisible)
             }
@@ -1053,7 +1052,7 @@ struct PlayerView: View {
                     .cornerRadius(16)
                 Spacer()
             }
-            .padding(.top, 36)
+            .padding(.top, 60)
             .allowsHitTesting(false)
             .transition(.opacity)
         }
@@ -1127,7 +1126,7 @@ struct PlayerView: View {
             Text(store.tr(
                 "المزامنة تختار ترجمة اللغة المفضلة وتطبق الإزاحة المحفوظة وتتحقق من تحميل الملف — مو محاذاة صوتية تلقائية.",
                 "Sync selects the preferred-language subtitle, applies your saved offset, and verifies the file loads — not audio-based auto-alignment."))
-                .font(.system(size: 21))
+                .font(.system(size: 23))
                 .foregroundColor(.white.opacity(0.7))
         }
     }
@@ -1229,9 +1228,8 @@ struct PlayerView: View {
         }
     }
 
-    /// Item 25 (minimal until Rakan picks a design): no black box,
-    /// no card — just title + remaining + ends-at, bottom-leading,
-    /// legible over the frozen frame via text shadow only.
+    /// 25-2 (Rakan's pick): glass capsule at the bottom —
+    /// title + remaining + ends-at, no black box.
     private var pauseCard: some View {
         let remaining = max(durationSeconds - currentSeconds, 0)
         let finish = Date().addingTimeInterval(
@@ -1255,12 +1253,19 @@ struct PlayerView: View {
                         .font(.system(size: 23, weight: .medium))
                         .foregroundColor(.white.opacity(0.8))
                 }
-                .shadow(color: .black.opacity(0.85), radius: 10, y: 2)
+                .frame(maxWidth: 950, alignment: .leading)
+                .padding(.horizontal, 30)
+                .padding(.vertical, 18)
+                .background(.ultraThinMaterial,
+                            in: Capsule(style: .continuous))
+                .overlay(Capsule(style: .continuous).stroke(
+                    Color.white.opacity(0.25), lineWidth: 1))
+                .shadow(color: .black.opacity(0.45), radius: 16, y: 4)
                 Spacer()
             }
         }
-        .padding(.horizontal, 70)
-        .padding(.bottom, controlsVisible ? 215 : 80)
+        .padding(.horizontal, 90)
+        .padding(.bottom, controlsVisible ? 250 : 60)
         .animation(.easeOut(duration: 0.25), value: controlsVisible)
         .allowsHitTesting(false)
         .transition(.opacity)
@@ -1287,8 +1292,8 @@ struct PlayerView: View {
                     .cornerRadius(12)
             }
         }
-        .padding(.horizontal, 60)
-        .padding(.bottom, 170)
+        .padding(.horizontal, 90)
+        .padding(.bottom, 250)
         .allowsHitTesting(false)
         .opacity(store.cinemaModeActive ? 0.35 : 1)
     }
@@ -1327,7 +1332,7 @@ struct PlayerView: View {
                 } label: {
                     Label(store.tr("أدوات المشغّل", "Player Tools"),
                           systemImage: "slider.horizontal.3")
-                        .font(.system(size: 24, weight: .semibold))
+                        .font(.system(size: 27, weight: .semibold))
                         .padding(.horizontal, 22)
                         .padding(.vertical, 12)
                         .background(Color.black.opacity(0.65))
@@ -1344,8 +1349,8 @@ struct PlayerView: View {
             }
             Spacer()
         }
-        .padding(.horizontal, 60)
-        .padding(.top, 110)
+        .padding(.horizontal, 90)
+        .padding(.top, 130)
     }
 
     private var toolsPanel: some View {
@@ -1411,7 +1416,7 @@ struct PlayerView: View {
                 Text(store.tr(
                     "بافر عميق، بدون ساعة/إحصائيات، واجهة خافتة — ويرجع كل شي بعد الخروج",
                     "Deep buffer, no clock/stats, dimmed chrome — restored after"))
-                    .font(.system(size: 21))
+                    .font(.system(size: 23))
                     .foregroundColor(.white.opacity(0.7))
             }
             HStack(spacing: 18) {
@@ -1428,12 +1433,12 @@ struct PlayerView: View {
                 Text(store.tr(
                     "ملاحظة: إزاحة الصوت والترجمة المدمجة غير متاحة في مشغّل Apple السريع — تشتغل في مشغّل الريمكس. السرعة ومؤقت النوم يشتغلان في الاثنين.",
                     "Note: audio offset and embedded-subtitle offset are unavailable in the fast Apple player — they work in the remux player. Speed and sleep timer work in both."))
-                    .font(.system(size: 22))
+                    .font(.system(size: 23))
                     .foregroundColor(.white.opacity(0.75))
                     .frame(maxWidth: 1050, alignment: .leading)
             }
         }
-        .font(.system(size: 26))
+        .font(.system(size: 27))
         .foregroundColor(.white)
         .padding(30)
         .background(Color.black.opacity(0.82))
@@ -1461,7 +1466,7 @@ struct PlayerView: View {
             Button("-500") { adjust(-500) }
             Button("-50") { adjust(-50) }
             Text(String(format: "%+d ms", valueMs))
-                .font(.system(size: 26, design: .monospaced))
+                .font(.system(size: 27, design: .monospaced))
                 .foregroundColor(store.palette.accent)
                 .frame(width: 170)
             Button("+50") { adjust(50) }
@@ -1479,7 +1484,7 @@ struct PlayerView: View {
     private var statsOverlay: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(store.tr("إحصائيات التشغيل", "Playback Stats"))
-                .font(.system(size: 24, weight: .bold))
+                .font(.system(size: 27, weight: .bold))
                 .foregroundColor(store.palette.accent)
             if let bitrate = stats.bitrateMbps {
                 statLine(store.tr("معدل البت", "Bitrate"),
@@ -1498,6 +1503,9 @@ struct PlayerView: View {
             if !stats.hdrLabel.isEmpty {
                 statLine("HDR", stats.hdrLabel)
             }
+            if !stats.dvDetailLabel.isEmpty {
+                statLine("Dolby Vision", stats.dvDetailLabel)
+            }
             if let buffer = stats.bufferSeconds {
                 statLine(store.tr("البافر", "Buffer"),
                          String(format: "%.0f s", buffer))
@@ -1514,8 +1522,8 @@ struct PlayerView: View {
         .background(Color.black.opacity(0.72))
         .cornerRadius(18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 60)
-        .padding(.top, 110)
+        .padding(.horizontal, 90)
+        .padding(.top, 130)
         .allowsHitTesting(false)
     }
 
@@ -1536,8 +1544,12 @@ struct PlayerView: View {
                 .font(.system(size: 64))
             Text(store.tr("هذا الرابط غير قابل للتشغيل مباشرة",
                           "This stream has no direct playable URL"))
-                .font(.title3)
+                .font(.system(size: 34, weight: .semibold))
+                .multilineTextAlignment(.center)
             Button(store.tr("رجوع", "Back")) { dismiss() }
+                .font(.system(size: 28, weight: .semibold))
+                .buttonStyle(WamdaFocusButtonStyle(
+                    cornerRadius: 16, scale: 1.06))
         }
         .foregroundColor(.white)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1941,8 +1953,8 @@ struct RemuxPlayerView: View {
                 Spacer()
                 transportBar
             }
-            .padding(.horizontal, 60)
-            .padding(.vertical, 40)
+            .padding(.horizontal, 90)
+            .padding(.vertical, 60)
             // Item 28: chrome + time indicator auto-hide together;
             // hidden controls are unfocusable so Select cannot hit
             // an invisible button.
@@ -1955,6 +1967,11 @@ struct RemuxPlayerView: View {
             .onChange(of: controlsVisible) { visible in
                 // Land on play/pause when chrome reappears.
                 if visible { focusedControl = 3 }
+            }
+            .onAppear {
+                // Default focus on entry is play/pause too
+                // (controls start visible, so onChange never fires).
+                if controlsVisible { focusedControl = 3 }
             }
         }
     }
@@ -2168,7 +2185,7 @@ struct RemuxPlayerView: View {
                 .scaleEffect(1.6)
             Text(store.tr("جارٍ تحميل الملف… ملفات الريمكس الثقيلة تحتاج لحظات واتصالًا سريعًا",
                           "Loading… heavy remux files need a moment and a fast connection"))
-                .font(.system(size: 26))
+                .font(.system(size: 27))
                 .foregroundColor(.white.opacity(0.85))
         }
         .padding(40)
@@ -2193,14 +2210,14 @@ struct RemuxPlayerView: View {
                     cueView(cue)
                 }
                 if store.settings.subtitlePosition == .lowerThird {
-                    Spacer().frame(height: 120)
+                    Spacer().frame(height: controlsVisible ? 260 : 120)
                 } else if store.settings.subtitlePosition == .center {
                     Spacer()
                 } else {
-                    Spacer().frame(height: 150)
+                    Spacer().frame(height: controlsVisible ? 270 : 150)
                 }
             }
-            .padding(.horizontal, 80)
+            .padding(.horizontal, 90)
             .allowsHitTesting(false)
         }
     }
@@ -2366,16 +2383,23 @@ struct RemuxPlayerView: View {
                 .disabled(subtitleTracks.isEmpty)
                 .focused($focusedControl, equals: 7)
             }
-            .font(.system(size: 30))
+            .font(.system(size: 27))
             .foregroundColor(.white)
             // Item 21: scale + accent ring on focus, no white box.
             .buttonStyle(WamdaFocusButtonStyle(
                 cornerRadius: 14, scale: 1.1))
         }
-        .padding(28)
-        .background(Color.black.opacity(
-            store.cinemaModeActive ? 0.35 : 0.55))
-        .cornerRadius(24)
+        // 24-1 (Rakan's pick): bottom glass bar, small icons.
+        .padding(.horizontal, 34)
+        .padding(.vertical, 22)
+        .background(.ultraThinMaterial,
+                    in: RoundedRectangle(cornerRadius: 28,
+                                         style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 28,
+                                  style: .continuous)
+            .stroke(Color.white.opacity(0.22), lineWidth: 1))
+        .shadow(color: .black.opacity(0.4), radius: 18, y: 6)
+        .opacity(store.cinemaModeActive ? 0.85 : 1)
     }
 
     // MARK: Transport helpers
@@ -2461,6 +2485,16 @@ struct RemuxPlayerView: View {
         stats.codecLabel = [info.codecLabel, audioCodec]
             .filter { !$0.isEmpty }.joined(separator: " + ")
         stats.hdrLabel = videoFormatLabel
+        // FEL handling actually in effect: curve fold into the
+        // 8.1 RPU on the native route (DolbyVisionFelCurves),
+        // which recovers the FEL brightness effect per scene
+        // while Apple's licensed DV decoder does per-pixel work.
+        if videoFormatLabel == "Dolby Vision" {
+            stats.dvDetailLabel = info.dvProfileLabel.isEmpty
+                ? store.tr("طي منحنى FEL مفعّل", "FEL curve fold on")
+                : "\(info.dvProfileLabel) — "
+                    + store.tr("طي منحنى FEL", "FEL curve fold")
+        }
         stats.bufferSeconds = max(0, bufferedPosition - sourceTime)
         // AetherEngine does not publish dropped-frame counts to the
         // host; the overlay shows — rather than inventing a number.

@@ -14,6 +14,10 @@ import SwiftUI
 /// when the list changes, and a failed catalog fetch keeps the
 /// previously loaded items instead of blanking the row.
 struct HomeView: View {
+    /// Launch-only initial-focus claim, owned by RootView so
+    /// returning to Home from another section does not yank
+    /// focus out of the chrome.
+    @Binding var initialFocusClaimed: Bool
     @EnvironmentObject private var store: AppStore
     @Environment(\.wamdaLeadingChromeInset)
     private var leadingChromeInset
@@ -27,6 +31,8 @@ struct HomeView: View {
     @State private var previewItem: MetaPreview?
     /// Origin-style hero follows the focused poster.
     @State private var focusedItem: MetaPreview?
+    /// Last focused poster (survives detail navigation).
+    @State private var lastPosterID: String?
     @State private var previewTrailer: AddonStream?
     @State private var previewTask: Task<Void, Never>?
     @State private var showTonight = false
@@ -180,9 +186,10 @@ struct HomeView: View {
                 onboardingCard
                     .padding(.leading, leadingChromeInset)
                     .padding(.top, 60)
+                    .padding(.bottom, 60)
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 44) {
+                    LazyVStack(alignment: .leading, spacing: 48) {
                         if store.settings.showHeroBanner,
                            let hero = displayedHero {
                             heroBanner(hero)
@@ -191,12 +198,12 @@ struct HomeView: View {
                         if let loadError {
                             Text(loadError)
                                 .font(WamdaTypography.font(
-                                    store.settings, size: 25))
+                                    store.settings, size: 27))
                                 .foregroundColor(.red)
                                 .lineLimit(3)
                                 .padding(.leading,
-                                         60 + leadingChromeInset)
-                                .padding(.trailing, 60)
+                                         90 + leadingChromeInset)
+                                .padding(.trailing, 90)
                         }
                         ForEach(visibleRows) { row in
                             let items = store.kidsFiltered(
@@ -208,7 +215,8 @@ struct HomeView: View {
                                 PosterRow(
                                     title: rowTitle(row),
                                     items: items,
-                                    onFocusItem: handlePosterFocus)
+                                    onFocusItem: handlePosterFocus,
+                                    restoreFocusID: lastPosterID)
                             }
                         }
                         if !recommendations.isEmpty {
@@ -218,7 +226,8 @@ struct HomeView: View {
                                     "Recommended by Trakt"),
                                 items: store.kidsFiltered(
                                     recommendations),
-                                onFocusItem: handlePosterFocus)
+                                onFocusItem: handlePosterFocus,
+                                restoreFocusID: lastPosterID)
                         }
                         if isLoadingCatalogs && rowItems.isEmpty {
                             ProgressView()
@@ -296,15 +305,16 @@ struct HomeView: View {
                                     Spacer(minLength: 0)
                                 }
                             }
-                            .padding(.leading, 60 + leadingChromeInset)
-                            .padding(.trailing, 60)
+                            .padding(.leading, 90 + leadingChromeInset)
+                            .padding(.trailing, 90)
                             .focusSection()
                         }
                     }
                     // No hero (still loading / banner off): keep
-                    // the Tonight pill clear of the top chrome.
-                    .padding(.top, store.settings.showHeroBanner
-                             && displayedHero != nil ? 0 : 170)
+                    // the Tonight pill clear of the top chrome
+                    // (60 margin + 76 bar + 32 gap; beside the
+                    // sidebar only the 60 top margin applies).
+                    .padding(.top, noHeroTopPadding)
                     .padding(.bottom, 60)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -344,6 +354,21 @@ struct HomeView: View {
                 withAnimation(.easeInOut(duration: 0.8)) {
                     heroIndex += 1
                 }
+            }
+        }
+        .onChange(of: displayedHero?.id) { _, heroID in
+            claimInitialFocusIfNeeded(heroID: heroID)
+        }
+        .onAppear {
+            // Banner off at launch: the Tonight pill is the
+            // sensible landing spot (first row is one move
+            // down); claim it so a later banner enable does
+            // not yank focus out of the chrome.
+            if !initialFocusClaimed,
+               !store.settings.showHeroBanner,
+               !store.enabledAddons.isEmpty {
+                initialFocusClaimed = true
+                tonightFocused = true
             }
         }
         .sheet(isPresented: $showTonight) {
@@ -401,7 +426,7 @@ struct HomeView: View {
             Spacer(minLength: 0)
         }
         .padding(.leading, leadingChromeInset)
-        .padding(.horizontal, 60)
+        .padding(.horizontal, 90)
     }
 
     /// Full-screen hero: backdrop edge-to-edge under the chrome
@@ -448,7 +473,7 @@ struct HomeView: View {
                         .lineLimit(2)
                         .minimumScaleFactor(0.7)
                         .multilineTextAlignment(.leading)
-                        .frame(maxWidth: 1300, alignment: .leading)
+                        .frame(maxWidth: 1240, alignment: .leading)
                     HStack(spacing: 14) {
                         Text(meta.type == "series"
                              ? store.tr("مسلسل", "Series")
@@ -483,7 +508,7 @@ struct HomeView: View {
                             .lineLimit(3)
                             .foregroundColor(
                                 Color.white.opacity(0.88))
-                            .frame(maxWidth: 1150,
+                            .frame(maxWidth: 1080,
                                    alignment: .leading)
                     }
                     HStack(spacing: 24) {
@@ -521,7 +546,7 @@ struct HomeView: View {
                             HStack(spacing: 10) {
                                 Image(systemName:
                                     "chevron.left.chevron.right")
-                                    .font(.system(size: 22,
+                                    .font(.system(size: 23,
                                                   weight: .semibold))
                                 ForEach(heroCandidates.indices,
                                         id: \.self) { index in
@@ -540,9 +565,9 @@ struct HomeView: View {
                     }
                     .padding(.top, 8)
                 }
-                .padding(.leading, 60 + leadingChromeInset)
-                .padding(.trailing, 60)
-                .padding(.bottom, 44)
+                .padding(.leading, 90 + leadingChromeInset)
+                .padding(.trailing, 90)
+                .padding(.bottom, 60)
                 .id(meta.id)
                 .transition(.opacity)
             }
@@ -588,6 +613,30 @@ struct HomeView: View {
         return heroIndex % candidates.count
     }
 
+    /// Top inset when no hero is on screen: clear of the
+    /// 76-tall top/minimal bar at the 60 top margin (+32 gap),
+    /// or just the 60 margin beside the sidebar.
+    private var noHeroTopPadding: CGFloat {
+        if store.settings.showHeroBanner, displayedHero != nil {
+            return 0
+        }
+        return store.settings.navigationStyle == .sidebar
+            ? 60 : 168
+    }
+
+    /// Launch landing: the first hero to load takes focus
+    /// (instead of focus stranding on the Tonight pill that
+    /// renders before catalogs arrive). Claimed once per
+    /// launch via RootView's flag, and never over a restored
+    /// poster position.
+    private func claimInitialFocusIfNeeded(heroID: String?) {
+        guard !initialFocusClaimed, heroID != nil,
+              store.settings.showHeroBanner,
+              lastPosterID == nil else { return }
+        initialFocusClaimed = true
+        heroFocused = true
+    }
+
     /// Remote control of the banner while it holds focus:
     /// left/right = previous/next title (mirrored in RTL, where
     /// "next" is leftwards), up = chrome, down = Tonight pill.
@@ -626,20 +675,20 @@ struct HomeView: View {
     /// numbered steps, and a button that jumps straight to
     /// Settings -> Add-ons with the manifest field ready.
     private var onboardingCard: some View {
-        VStack(spacing: 36) {
+        VStack(spacing: 32) {
             ZStack {
                 Circle()
                     .fill(store.palette.surface)
-                    .frame(width: 170, height: 170)
+                    .frame(width: 150, height: 150)
                 Image(systemName: "film")
-                    .font(.system(size: 84, weight: .semibold))
+                    .font(.system(size: 72, weight: .semibold))
                     .foregroundColor(store.palette.secondaryText)
             }
             VStack(spacing: 14) {
                 Text(store.tr("أهلًا بك في Wamda",
                               "Welcome to Wamda"))
                     .font(WamdaTypography.displayFont(
-                        store.settings, size: 60, weight: .bold))
+                        store.settings, size: 56, weight: .bold))
                     .foregroundColor(store.palette.primaryText)
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
@@ -650,7 +699,7 @@ struct HomeView: View {
                                                size: 30))
                     .foregroundColor(store.palette.secondaryText)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 1250)
+                    .frame(maxWidth: 1200)
             }
             VStack(alignment: .leading, spacing: 18) {
                 onboardingStep(1, store.tr(
@@ -685,7 +734,7 @@ struct HomeView: View {
                 .foregroundColor(store.palette.secondaryText)
                 .lineLimit(1)
         }
-        .padding(64)
+        .padding(60)
         .background(
             RoundedRectangle(cornerRadius: 36, style: .continuous)
                 .fill(.ultraThinMaterial.opacity(0.65))
@@ -696,7 +745,7 @@ struct HomeView: View {
                                 lineWidth: 2)))
         .shadow(color: Color.black.opacity(0.4),
                 radius: 40, y: 16)
-        .padding(.horizontal, 120)
+        .padding(.horizontal, 90)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .focusSection()
     }
@@ -741,6 +790,7 @@ struct HomeView: View {
     /// rotation; focus leaving the rows stops the preview and
     /// resumes rotation.
     private func handlePosterFocus(_ item: MetaPreview?) {
+        if let item { lastPosterID = item.id }
         previewTask?.cancel()
         withAnimation(.easeInOut(duration: 0.35)) {
             focusedItem = item

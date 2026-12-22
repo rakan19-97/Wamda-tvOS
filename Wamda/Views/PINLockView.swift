@@ -9,6 +9,9 @@ struct PINEntryView: View {
 
     @State private var pin = ""
     @State private var showError = false
+    /// Default focus: the centre of the pad ("5"), so the first
+    /// remote press starts from the middle, not a corner.
+    @FocusState private var focusedDigit: String?
 
     var body: some View {
         VStack(spacing: 36) {
@@ -16,7 +19,7 @@ struct PINEntryView: View {
                 .font(.system(size: 64))
                 .foregroundColor(store.palette.accent)
             Text(store.tr(challenge.titleArabic, challenge.titleEnglish))
-                .font(.system(size: 40, weight: .bold))
+                .font(.system(size: 52, weight: .bold))
                 .foregroundColor(store.palette.primaryText)
                 .multilineTextAlignment(.center)
 
@@ -47,28 +50,41 @@ struct PINEntryView: View {
                     }
                 }
                 HStack(spacing: 18) {
-                    Button(store.tr("مسح", "Clear")) {
+                    Button {
                         pin = ""
                         showError = false
+                    } label: {
+                        Text(store.tr("مسح", "Clear"))
+                            .frame(width: 150, height: 96)
+                            .background(store.palette.surface)
+                            .cornerRadius(18)
                     }
-                    .frame(width: 150)
                     digitButton("0")
-                    Button(store.tr("إلغاء", "Cancel")) {
+                    Button {
                         store.pinChallenge = nil
                         dismiss()
+                    } label: {
+                        Text(store.tr("إلغاء", "Cancel"))
+                            .frame(width: 150, height: 96)
+                            .background(store.palette.surface)
+                            .cornerRadius(18)
                     }
-                    .frame(width: 150)
                 }
             }
             .font(.system(size: 34, weight: .semibold))
+            .foregroundColor(store.palette.primaryText)
+            .buttonStyle(WamdaFocusButtonStyle(cornerRadius: 18,
+                                               scale: 1.06))
         }
-        .padding(60)
+        .padding(.horizontal, 90)
+        .padding(.vertical, 60)
+        .defaultFocus($focusedDigit, "5")
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(store.palette.background.ignoresSafeArea())
     }
 
     private func digitButton(_ digit: String) -> some View {
-        Button(digit) {
+        Button {
             guard pin.count < 4 else { return }
             pin += digit
             showError = false
@@ -80,11 +96,13 @@ struct PINEntryView: View {
                     pin = ""
                 }
             }
+        } label: {
+            Text(digit)
+                .frame(width: 150, height: 96)
+                .background(store.palette.surface)
+                .cornerRadius(18)
         }
-        .frame(width: 150, height: 96)
-        .background(store.palette.surface)
-        .cornerRadius(18)
-        .foregroundColor(store.palette.primaryText)
+        .focused($focusedDigit, equals: digit)
     }
 }
 
@@ -96,7 +114,7 @@ struct ProfileSwitcherView: View {
     var body: some View {
         VStack(spacing: 36) {
             Text(store.tr("بدّل الملف الشخصي", "Switch Profile"))
-                .font(.system(size: 44, weight: .bold))
+                .font(.system(size: 52, weight: .bold))
                 .foregroundColor(store.palette.primaryText)
             HStack(spacing: 32) {
                 ForEach(store.profiles) { profile in
@@ -128,9 +146,10 @@ struct ProfileSwitcherView: View {
                                 : store.palette.primaryText)
                         .padding(28)
                         .background(store.palette.surface)
-                        .cornerRadius(22)
+                        .cornerRadius(24)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WamdaFocusButtonStyle(
+                        cornerRadius: 24, scale: 1.05))
                 }
             }
             Button {
@@ -147,7 +166,10 @@ struct ProfileSwitcherView: View {
             Button(store.tr("إلغاء", "Cancel")) { dismiss() }
                 .font(.system(size: 28))
         }
-        .padding(60)
+        .buttonStyle(WamdaFocusButtonStyle(cornerRadius: 16,
+                                           scale: 1.06))
+        .padding(.horizontal, 90)
+        .padding(.vertical, 60)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(store.palette.background.ignoresSafeArea())
     }

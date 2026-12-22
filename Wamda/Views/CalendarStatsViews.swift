@@ -73,8 +73,8 @@ struct CalendarView: View {
                     }
                 }
             }
-            .padding(.horizontal, 60)
-            .padding(.vertical, 48)
+            .padding(.horizontal, 90)
+            .padding(.vertical, 60)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .focusSection()
@@ -106,7 +106,7 @@ struct CalendarView: View {
         }
         .padding(28)
         .background(store.palette.surface)
-        .cornerRadius(20)
+        .cornerRadius(24)
     }
 
     @MainActor
@@ -140,12 +140,12 @@ struct CalendarView: View {
                 }
                 Spacer()
             }
-            .padding(20)
+            .padding(28)
             .background(store.palette.surface)
-            .cornerRadius(18)
+            .cornerRadius(24)
         }
-        .buttonStyle(WamdaFocusButtonStyle(cornerRadius: 18,
-                                           scale: 1.01))
+        .buttonStyle(WamdaFocusButtonStyle(cornerRadius: 24,
+                                           scale: 1.03))
     }
 
     @MainActor
@@ -248,11 +248,10 @@ struct StatsView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 40) {
                 Text(store.tr("إحصائيات المشاهدة", "Viewing Statistics"))
-                    .font(.system(size: 56, weight: .bold,
+                    .font(.system(size: 52, weight: .bold,
                                   design: store.settings.fontChoice.design))
                     .foregroundColor(store.palette.primaryText)
                     .lineLimit(2)
-                    .focusable()
 
                 sectionTitle(store.tr("في Wamda (هذا الملف)",
                                       "In Wamda (this profile)"))
@@ -300,8 +299,13 @@ struct StatsView: View {
                                 .fixedSize()
                         }
                         .foregroundColor(store.palette.primaryText)
-                        .padding(.vertical, 10)
-                        .focusable()
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 20)
+                        .background(store.palette.surface)
+                        .cornerRadius(24)
+                        .cardFocusScale(
+                            cornerRadius: 24,
+                            ringColor: store.palette.accent)
                     }
                 }
 
@@ -363,8 +367,8 @@ struct StatsView: View {
                         .foregroundColor(store.palette.secondaryText)
                 }
             }
-            .padding(.horizontal, 70)
-            .padding(.vertical, 52)
+            .padding(.horizontal, 90)
+            .padding(.vertical, 60)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .focusSection()
@@ -398,11 +402,43 @@ struct StatsView: View {
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 20)
-        .padding(.vertical, 40)
+        .frame(maxWidth: .infinity, minHeight: 220)
+        .padding(28)
         .background(store.palette.surface)
         .cornerRadius(24)
-        .focusable()
+        .cardFocusScale(cornerRadius: 24,
+                        ringColor: store.palette.accent)
+    }
+}
+
+// MARK: - Card focus (scale + ring, never an invisible focus stop)
+
+/// Non-button cards (stats / genre rows) stay focusable so the
+/// remote can scroll the page, with the same scale-and-ring
+/// language as WamdaFocusButtonStyle instead of a bare
+/// `.focusable()` that shows nothing when focused.
+private struct CardFocusScaleModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    let ringColor: Color
+    @FocusState private var isFocused: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(isFocused ? 1.03 : 1)
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius,
+                                 style: .continuous)
+                    .stroke(ringColor,
+                            lineWidth: isFocused ? 4 : 0))
+            .focused($isFocused)
+            .animation(.easeOut(duration: 0.18), value: isFocused)
+    }
+}
+
+private extension View {
+    func cardFocusScale(cornerRadius: CGFloat,
+                        ringColor: Color) -> some View {
+        modifier(CardFocusScaleModifier(
+            cornerRadius: cornerRadius, ringColor: ringColor))
     }
 }
