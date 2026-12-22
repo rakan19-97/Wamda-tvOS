@@ -69,6 +69,9 @@ struct RootView: View {
     /// launch; returning to Home from another section keeps
     /// focus in the chrome the user is navigating.
     @State private var homeInitialFocusClaimed = false
+    /// Launch splash, shown once per launch when enabled in
+    /// Appearance settings; any remote press skips it.
+    @State private var splashDone = false
 
     private var isBannerSection: Bool {
         section == .home || section == .discover
@@ -205,6 +208,18 @@ struct RootView: View {
         // plays over pushed detail pages too; non-blocking.
         .overlay {
             MyListFlightOverlay()
+        }
+        .overlay {
+            if store.settings.splashEnabled, !splashDone {
+                SplashView(
+                    soundEnabled: store.settings.splashSoundEnabled
+                ) {
+                    splashDone = true
+                    lastInteraction = Date()
+                    chromeFocus = section.rawValue
+                }
+                .ignoresSafeArea()
+            }
         }
         .onChange(of: store.myListPulseCount) { _, _ in
             withAnimation(.easeOut(duration: 0.18)) {

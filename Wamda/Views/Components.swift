@@ -100,10 +100,11 @@ extension Notification.Name {
         Notification.Name("wamda.focusChrome")
 }
 
-/// Built-in profile avatar: one of the 20 embedded cinematic scene
-/// images (`ProfileAvatarImages`), fill-cropped in a rounded square
-/// with a subtle border and glow. Falls back to a gradient + SF
-/// Symbol if the embedded image ever fails to decode.
+/// Built-in profile avatar: one of Rakan's embedded images
+/// (`ProfileAvatarImages`), fill-cropped CIRCULAR everywhere it
+/// shows (picker, profile header, top bar) with a subtle border
+/// and glow. Falls back to a gradient + SF Symbol if the embedded
+/// image ever fails to decode.
 struct ProfileAvatarView: View {
     let avatar: ProfileAvatar
     var size: CGFloat = 84
@@ -127,10 +128,9 @@ struct ProfileAvatarView: View {
             }
         }
         .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size * 0.22,
-                                    style: .continuous))
+        .clipShape(Circle())
         .overlay(
-            RoundedRectangle(cornerRadius: size * 0.22, style: .continuous)
+            Circle()
                 .stroke(Color.white.opacity(0.28),
                         lineWidth: max(1.5, size * 0.022)))
         .shadow(color: (Color(hex: avatar.gradientEndHex) ?? .black)

@@ -697,8 +697,8 @@ struct SettingsView: View {
                 .foregroundColor(store.palette.secondaryText)
 
             subheader(
-                "صورة الملف الحالي — ٢٠ صورة جاهزة، والملفات الجديدة تاخذ صورة تلقائيًا",
-                "Current profile picture — 20 built-in avatars; new profiles get one automatically")
+                "صورة الملف الحالي — صورك الخاصة، والملفات الجديدة تاخذ صورة تلقائيًا",
+                "Current profile picture — your own avatars; new profiles get one automatically")
 
             // Adaptive columns: 5 across in the narrowest
             // (sidebar-navigation) content width, more when
@@ -718,8 +718,7 @@ struct SettingsView: View {
                         VStack(spacing: 8) {
                             ProfileAvatarView(avatar: avatar, size: 96)
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 96 * 0.22,
-                                                     style: .continuous)
+                                    Circle()
                                         .stroke(
                                             isSelected ? store.palette.accent : Color.clear,
                                             lineWidth: 5))
@@ -891,6 +890,16 @@ struct SettingsView: View {
             Group {
             row("إظهار الساعة", "Show Clock") {
                 Toggle("", isOn: bind(\.showClock)).labelsHidden()
+            }
+            row("شاشة الافتتاحية", "Launch Splash",
+                description: ("حروف Wamda تظهر متتالية مع لمعة زجاجية عند تشغيل التطبيق، وأي ضغطة ريموت تتخطاها.",
+                              "Wamda letters appear sequentially with a glass shimmer on launch; any remote press skips it.")) {
+                Toggle("", isOn: bind(\.splashEnabled)).labelsHidden()
+            }
+            if store.settings.splashEnabled {
+                row("صوت الافتتاحية", "Splash Sound") {
+                    Toggle("", isOn: bind(\.splashSoundEnabled)).labelsHidden()
+                }
             }
             if store.settings.showClock {
                 popupRow("مكان الساعة", "Clock Position",

@@ -718,6 +718,11 @@ struct CustomizationSettings: Codable, Hashable {
     /// Optional on-screen clock (top corner overlay).
     var showClock: Bool = true
     var clockPosition: ClockPosition = .right
+    /// Launch splash: Wamda letters appear sequentially with a
+    /// glass shimmer (skippable with any remote press).
+    var splashEnabled: Bool = true
+    /// Play the approved splash sound (door creak + cinematic hit).
+    var splashSoundEnabled: Bool = true
 
     // Discovery extras (cast/similar/ratings/subtitle indicator are
     // always available on the detail page; these gate the ambient ones)
@@ -856,6 +861,8 @@ struct CustomizationSettings: Codable, Hashable {
         showMetacriticRating = c.tolerant(Bool.self, forKey: .showMetacriticRating, default: d.showMetacriticRating)
         trailerAutoplayOnFocus = c.tolerant(Bool.self, forKey: .trailerAutoplayOnFocus, default: d.trailerAutoplayOnFocus)
         showClock = c.tolerant(Bool.self, forKey: .showClock, default: d.showClock)
+        splashEnabled = c.tolerant(Bool.self, forKey: .splashEnabled, default: d.splashEnabled)
+        splashSoundEnabled = c.tolerant(Bool.self, forKey: .splashSoundEnabled, default: d.splashSoundEnabled)
         clockPosition = c.tolerant(ClockPosition.self, forKey: .clockPosition, default: d.clockPosition)
         posterFocusPreviewEnabled = c.tolerant(Bool.self, forKey: .posterFocusPreviewEnabled, default: d.posterFocusPreviewEnabled)
         // Trailer preview delay migration: older saves only had the
@@ -922,7 +929,7 @@ struct CustomizationSettings: Codable, Hashable {
     }
 }
 
-// MARK: - Profile avatars (20 built-in cinematic scenes)
+// MARK: - Profile avatars (Rakan's own uploaded images)
 
 /// One ready-made profile avatar: a miniature cinematic poster scene
 /// (no characters) embedded as a base64 JPEG in
@@ -939,74 +946,53 @@ struct ProfileAvatar: Identifiable, Hashable {
 }
 
 enum ProfileAvatars {
-    /// Exactly 20 striking cinematic scene avatars, in Rakan's
-    /// requested order: sky castle, desert sun, storm wave, volcano,
-    /// aurora, moon castle, canyon train, speed race, cinema palace,
-    /// storm ship, space station, jungle temple, bamboo gate, dawn
-    /// balloons, lighthouse, golden field, ocean depths, neon
-    /// motorcycle, western town, mythic library. The actual scene
-    /// images live in `ProfileAvatarImages.base64ByID`, keyed by id.
+    /// Rakan's own avatar images (uploaded 2026-12-22):
+    /// Batman x4, Patrick Jane x4, silhouette scenes and the
+    /// gaming cat. Images live in
+    /// `ProfileAvatarImages.base64ByID`, keyed by id.
     static let all: [ProfileAvatar] = [
-        ProfileAvatar(id: "neonCity", nameArabic: "قلعة السحاب", nameEnglish: "Sky Castle",
-                      symbol: "cloud.sun.fill",
-                      gradientStartHex: "#431407", gradientEndHex: "#FB923C"),
-        ProfileAvatar(id: "desertSun", nameArabic: "شمس الصحراء", nameEnglish: "Desert Sun",
-                      symbol: "sun.max.fill",
-                      gradientStartHex: "#7C2D12", gradientEndHex: "#F59E0B"),
-        ProfileAvatar(id: "stormWave", nameArabic: "موجة العاصفة", nameEnglish: "Storm Wave",
-                      symbol: "water.waves",
-                      gradientStartHex: "#082F49", gradientEndHex: "#22D3EE"),
-        ProfileAvatar(id: "volcano", nameArabic: "البركان", nameEnglish: "Volcano",
-                      symbol: "flame.fill",
-                      gradientStartHex: "#1C0A00", gradientEndHex: "#F97316"),
-        ProfileAvatar(id: "aurora", nameArabic: "الشفق القطبي", nameEnglish: "Aurora",
-                      symbol: "moon.stars.fill",
-                      gradientStartHex: "#022C22", gradientEndHex: "#34D399"),
-        ProfileAvatar(id: "moonCastle", nameArabic: "قلعة القمر", nameEnglish: "Moon Castle",
+        ProfileAvatar(id: "batmanBats", nameArabic: "باتمان والخفافيش", nameEnglish: "Batman Bats",
                       symbol: "moon.fill",
-                      gradientStartHex: "#111827", gradientEndHex: "#93C5FD"),
-        ProfileAvatar(id: "canyonTrain", nameArabic: "قطار الوادي", nameEnglish: "Canyon Train",
-                      symbol: "tram.fill",
-                      gradientStartHex: "#451A03", gradientEndHex: "#FB923C"),
-        ProfileAvatar(id: "speedRace", nameArabic: "سباق السرعة", nameEnglish: "Speed Race",
-                      symbol: "flag.fill",
-                      gradientStartHex: "#450A0A", gradientEndHex: "#EF4444"),
-        ProfileAvatar(id: "boxingRing", nameArabic: "قصر السينما", nameEnglish: "Cinema Palace",
-                      symbol: "ticket.fill",
-                      gradientStartHex: "#450A0A", gradientEndHex: "#F59E0B"),
-        ProfileAvatar(id: "stormShip", nameArabic: "سفينة العاصفة", nameEnglish: "Storm Ship",
-                      symbol: "sailboat.fill",
-                      gradientStartHex: "#111827", gradientEndHex: "#38BDF8"),
-        ProfileAvatar(id: "spaceStation", nameArabic: "محطة الفضاء", nameEnglish: "Space Station",
-                      symbol: "globe.americas.fill",
-                      gradientStartHex: "#020617", gradientEndHex: "#F59E0B"),
-        ProfileAvatar(id: "jungleTemple", nameArabic: "معبد الغابة", nameEnglish: "Jungle Temple",
-                      symbol: "leaf.fill",
-                      gradientStartHex: "#052E16", gradientEndHex: "#4ADE80"),
-        ProfileAvatar(id: "tokyoAlley", nameArabic: "بوابة الخيزران", nameEnglish: "Bamboo Gate",
+                      gradientStartHex: "#111827", gradientEndHex: "#6B7280"),
+        ProfileAvatar(id: "batmanCoffee", nameArabic: "باتمان القهوة", nameEnglish: "Batman Coffee",
+                      symbol: "cup.and.saucer.fill",
+                      gradientStartHex: "#1C1917", gradientEndHex: "#78716C"),
+        ProfileAvatar(id: "batmanRuins", nameArabic: "باتمان الأنقاض", nameEnglish: "Batman Ruins",
+                      symbol: "building.2.fill",
+                      gradientStartHex: "#111827", gradientEndHex: "#9CA3AF"),
+        ProfileAvatar(id: "batmanCity", nameArabic: "باتمان المدينة", nameEnglish: "Batman City",
+                      symbol: "building.2.crop.circle.fill",
+                      gradientStartHex: "#1E293B", gradientEndHex: "#F59E0B"),
+        ProfileAvatar(id: "patrickJane1", nameArabic: "المحقق", nameEnglish: "The Mentalist",
+                      symbol: "magnifyingglass",
+                      gradientStartHex: "#1C1917", gradientEndHex: "#A8A29E"),
+        ProfileAvatar(id: "patrickJane2", nameArabic: "ابتسامة المحقق", nameEnglish: "Mentalist Smile",
+                      symbol: "face.smiling.fill",
+                      gradientStartHex: "#111827", gradientEndHex: "#D6D3D1"),
+        ProfileAvatar(id: "patrickJane3", nameArabic: "استرخاء المحقق", nameEnglish: "Mentalist Relaxed",
+                      symbol: "sofa.fill",
+                      gradientStartHex: "#365314", gradientEndHex: "#A3B18A"),
+        ProfileAvatar(id: "patrickJane4", nameArabic: "ضحكة المحقق", nameEnglish: "Mentalist Grin",
+                      symbol: "theatermasks.fill",
+                      gradientStartHex: "#1C1917", gradientEndHex: "#E7E5E4"),
+        ProfileAvatar(id: "forestSilhouette", nameArabic: "غابة الضباب", nameEnglish: "Foggy Forest",
                       symbol: "tree.fill",
-                      gradientStartHex: "#052E16", gradientEndHex: "#EF4444"),
-        ProfileAvatar(id: "dawnBalloons", nameArabic: "منطاد الفجر", nameEnglish: "Dawn Balloons",
-                      symbol: "cloud.fill",
-                      gradientStartHex: "#7C2D12", gradientEndHex: "#FDBA74"),
-        ProfileAvatar(id: "lighthouse", nameArabic: "المنارة", nameEnglish: "Lighthouse",
-                      symbol: "flashlight.on.fill",
-                      gradientStartHex: "#0F172A", gradientEndHex: "#E2E8F0"),
-        ProfileAvatar(id: "goldenField", nameArabic: "حقل الذهب", nameEnglish: "Golden Field",
-                      symbol: "sun.horizon.fill",
-                      gradientStartHex: "#713F12", gradientEndHex: "#FACC15"),
-        ProfileAvatar(id: "oceanDepths", nameArabic: "أعماق المحيط", nameEnglish: "Ocean Depths",
-                      symbol: "fish.fill",
-                      gradientStartHex: "#082F49", gradientEndHex: "#2DD4BF"),
-        ProfileAvatar(id: "neonMotorcycle", nameArabic: "دراجة النيون", nameEnglish: "Neon Motorcycle",
-                      symbol: "motorcycle.fill",
-                      gradientStartHex: "#1E1B4B", gradientEndHex: "#22D3EE"),
-        ProfileAvatar(id: "westernTown", nameArabic: "بلدة الغرب", nameEnglish: "Western Town",
-                      symbol: "house.fill",
-                      gradientStartHex: "#431407", gradientEndHex: "#FB7185"),
-        ProfileAvatar(id: "crystalCave", nameArabic: "مكتبة الأساطير", nameEnglish: "Mythic Library",
-                      symbol: "books.vertical.fill",
-                      gradientStartHex: "#2A1203", gradientEndHex: "#FBBF24")
+                      gradientStartHex: "#042F2E", gradientEndHex: "#5EEAD4"),
+        ProfileAvatar(id: "duskSilhouette", nameArabic: "غسق الطريق", nameEnglish: "Dusk Road",
+                      symbol: "sunset.fill",
+                      gradientStartHex: "#1E3A8A", gradientEndHex: "#93C5FD"),
+        ProfileAvatar(id: "meadowSilhouette", nameArabic: "مرج الجبال", nameEnglish: "Mountain Meadow",
+                      symbol: "mountain.2.fill",
+                      gradientStartHex: "#365314", gradientEndHex: "#FDE68A"),
+        ProfileAvatar(id: "gamingCat", nameArabic: "قط القيمر", nameEnglish: "Gaming Cat",
+                      symbol: "cat.fill",
+                      gradientStartHex: "#7C2D12", gradientEndHex: "#FB923C"),
+        ProfileAvatar(id: "fjordSilhouette", nameArabic: "مضيق الجبال", nameEnglish: "Mountain Fjord",
+                      symbol: "water.waves",
+                      gradientStartHex: "#0C4A6E", gradientEndHex: "#BAE6FD"),
+        ProfileAvatar(id: "citySilhouette", nameArabic: "مدينة الليل", nameEnglish: "Night City",
+                      symbol: "building.2.fill",
+                      gradientStartHex: "#111827", gradientEndHex: "#FACC15"),
     ]
 
     /// Earlier avatar sets, kept only so saved profiles migrate by
@@ -1014,6 +1000,11 @@ enum ProfileAvatars {
     /// the default avatar. First list: the cancelled character set;
     /// second: the original icon set.
     static let legacyIDListsInOrder: [[String]] = [
+        ["neonCity", "desertSun", "stormWave", "volcano", "aurora",
+         "moonCastle", "canyonTrain", "speedRace", "boxingRing",
+         "stormShip", "spaceStation", "jungleTemple", "tokyoAlley",
+         "dawnBalloons", "lighthouse", "goldenField", "oceanDepths",
+         "neonMotorcycle", "westernTown", "crystalCave"],
         ["spaceKnight", "wizard", "detective", "maskedHero", "pirate",
          "samurai", "count", "astronaut", "sheriff", "knight",
          "ninja", "warriorPrincess", "monsterHunter", "scientist",
@@ -1049,9 +1040,8 @@ enum ProfileAvatars {
             return current
         }
         for legacyIDs in legacyIDListsInOrder {
-            if let index = legacyIDs.firstIndex(of: stored),
-               index < all.count {
-                return all[index]
+            if let index = legacyIDs.firstIndex(of: stored) {
+                return all[index % all.count]
             }
         }
         return all[0]
@@ -1062,7 +1052,7 @@ enum ProfileAvatars {
     }
 
     /// First avatar not already used by another profile (auto-assign for
-    /// new profiles); wraps to the start when all 20 are taken.
+    /// new profiles); wraps to the start when all are taken.
     static func nextUnused(usedIDs: Set<String>) -> ProfileAvatar {
         all.first { !usedIDs.contains($0.id) } ?? all[usedIDs.count % all.count]
     }

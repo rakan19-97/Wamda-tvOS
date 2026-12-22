@@ -20,6 +20,7 @@
 		AA0000000000000000000032 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountServices.swift; sourceTree = "<group>"; };
 		AA0000000000000000000063 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TraktService.swift; sourceTree = "<group>"; };
 		AA0000000000000000000035 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
+		DD0000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SplashView.swift; sourceTree = "<group>"; };
 		AA0000000000000000000037 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
 		AA0000000000000000000039 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowseViews.swift; sourceTree = "<group>"; };
 		AA0000000000000000000041 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetailView.swift; sourceTree = "<group>"; };
@@ -55,6 +56,7 @@
 		AA0000000000000000000033 = {isa = PBXBuildFile; fileRef = AA0000000000000000000032 /* AccountServices.swift */; };
 		AA0000000000000000000064 = {isa = PBXBuildFile; fileRef = AA0000000000000000000063 /* TraktService.swift */; };
 		AA0000000000000000000036 = {isa = PBXBuildFile; fileRef = AA0000000000000000000035 /* RootView.swift */; };
+		DD0000000000000000000002 = {isa = PBXBuildFile; fileRef = DD0000000000000000000001 /* SplashView.swift */; };
 		AA0000000000000000000038 = {isa = PBXBuildFile; fileRef = AA0000000000000000000037 /* HomeView.swift */; };
 		AA0000000000000000000040 = {isa = PBXBuildFile; fileRef = AA0000000000000000000039 /* BrowseViews.swift */; };
 		AA0000000000000000000042 = {isa = PBXBuildFile; fileRef = AA0000000000000000000041 /* DetailView.swift */; };
@@ -80,7 +82,7 @@
 		AA0000000000000000000051 = {isa = PBXGroup; children = (AA0000000000000000000015 /* WamdaApp.swift */, AA0000000000000000000017 /* Localization.swift */, AA0000000000000000000019 /* Info.plist */, AA0000000000000000000020 /* Wamda.entitlements */, AA0000000000000000000021 /* Assets.xcassets */, AA0000000000000000000027 /* Models */, AA0000000000000000000034 /* Services */, AA0000000000000000000047 /* Views */, AA0000000000000000000050 /* Player */); path = Wamda; sourceTree = "<group>"; };
 		AA0000000000000000000027 = {isa = PBXGroup; children = (AA0000000000000000000023 /* Settings.swift */, AA0000000000000000000025 /* AddonModels.swift */, AA0000000000000000000065 /* ProfileAvatarImages.swift */, BB0000000000000000000001 /* StreamRanking.swift */); path = Models; sourceTree = "<group>"; };
 		AA0000000000000000000034 = {isa = PBXGroup; children = (AA0000000000000000000028 /* AppStore.swift */, AA0000000000000000000030 /* AddonClient.swift */, AA0000000000000000000032 /* AccountServices.swift */, AA0000000000000000000063 /* TraktService.swift */, BB0000000000000000000003 /* ProfileSecurity.swift */, BB0000000000000000000005 /* TopShelfShared.swift */, BB0000000000000000000007 /* Artwork.swift */, BB0000000000000000000009 /* CalendarService.swift */, BB0000000000000000000011 /* RatingsService.swift */, CC0000000000000000000001 /* DiscoveryService.swift */, CC0000000000000000000003 /* DebridService.swift */); path = Services; sourceTree = "<group>"; };
-		AA0000000000000000000047 = {isa = PBXGroup; children = (AA0000000000000000000035 /* RootView.swift */, AA0000000000000000000037 /* HomeView.swift */, AA0000000000000000000039 /* BrowseViews.swift */, AA0000000000000000000041 /* DetailView.swift */, AA0000000000000000000043 /* SettingsView.swift */, AA0000000000000000000045 /* Components.swift */, BB0000000000000000000013 /* CalendarStatsViews.swift */, BB0000000000000000000015 /* PINLockView.swift */); path = Views; sourceTree = "<group>"; };
+		AA0000000000000000000047 = {isa = PBXGroup; children = (AA0000000000000000000035 /* RootView.swift */, AA0000000000000000000037 /* HomeView.swift */, AA0000000000000000000039 /* BrowseViews.swift */, AA0000000000000000000041 /* DetailView.swift */, AA0000000000000000000043 /* SettingsView.swift */, AA0000000000000000000045 /* Components.swift */, BB0000000000000000000013 /* CalendarStatsViews.swift */, BB0000000000000000000015 /* PINLockView.swift */, DD0000000000000000000001 /* SplashView.swift */); path = Views; sourceTree = "<group>"; };
 		AA0000000000000000000050 = {isa = PBXGroup; children = (AA0000000000000000000048 /* PlayerEngine.swift */); path = Player; sourceTree = "<group>"; };
 		AA0000000000000000000012 = {isa = PBXGroup; children = (AA0000000000000000000051 /* Wamda */, AA0000000000000000000013 /* Products */, BB0000000000000000000017 /* WamdaTopShelf */); sourceTree = "<group>"; };
 		AA0000000000000000000013 = {isa = PBXGroup; children = (AA0000000000000000000014 /* Wamda.app */, BB0000000000000000000021 /* WamdaTopShelf.appex */); name = Products; sourceTree = "<group>"; };
@@ -88,7 +90,7 @@
 /* End PBXGroup section */
 
 /* Begin PBXSourcesBuildPhase section */
-		AA0000000000000000000003 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (AA0000000000000000000016 /* WamdaApp.swift in Sources */, AA0000000000000000000018 /* Localization.swift in Sources */, AA0000000000000000000024 /* Settings.swift in Sources */, AA0000000000000000000026 /* AddonModels.swift in Sources */, AA0000000000000000000066 /* ProfileAvatarImages.swift in Sources */, AA0000000000000000000029 /* AppStore.swift in Sources */, AA0000000000000000000031 /* AddonClient.swift in Sources */, AA0000000000000000000033 /* AccountServices.swift in Sources */, AA0000000000000000000064 /* TraktService.swift in Sources */, AA0000000000000000000036 /* RootView.swift in Sources */, AA0000000000000000000038 /* HomeView.swift in Sources */, AA0000000000000000000040 /* BrowseViews.swift in Sources */, AA0000000000000000000042 /* DetailView.swift in Sources */, AA0000000000000000000044 /* SettingsView.swift in Sources */, AA0000000000000000000046 /* Components.swift in Sources */, AA0000000000000000000049 /* PlayerEngine.swift in Sources */, BB0000000000000000000002 /* StreamRanking.swift in Sources */, BB0000000000000000000004 /* ProfileSecurity.swift in Sources */, BB0000000000000000000006 /* TopShelfShared.swift in Sources */, BB0000000000000000000008 /* Artwork.swift in Sources */, BB0000000000000000000010 /* CalendarService.swift in Sources */, BB0000000000000000000012 /* RatingsService.swift in Sources */, BB0000000000000000000014 /* CalendarStatsViews.swift in Sources */, BB0000000000000000000016 /* PINLockView.swift in Sources */, CC0000000000000000000002 /* DiscoveryService.swift in Sources */, CC0000000000000000000004 /* DebridService.swift in Sources */); runOnlyForDeploymentPostprocessing = 0; };
+		AA0000000000000000000003 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (AA0000000000000000000016 /* WamdaApp.swift in Sources */, AA0000000000000000000018 /* Localization.swift in Sources */, AA0000000000000000000024 /* Settings.swift in Sources */, AA0000000000000000000026 /* AddonModels.swift in Sources */, AA0000000000000000000066 /* ProfileAvatarImages.swift in Sources */, AA0000000000000000000029 /* AppStore.swift in Sources */, AA0000000000000000000031 /* AddonClient.swift in Sources */, AA0000000000000000000033 /* AccountServices.swift in Sources */, AA0000000000000000000064 /* TraktService.swift in Sources */, AA0000000000000000000036 /* RootView.swift in Sources */, AA0000000000000000000038 /* HomeView.swift in Sources */, AA0000000000000000000040 /* BrowseViews.swift in Sources */, AA0000000000000000000042 /* DetailView.swift in Sources */, AA0000000000000000000044 /* SettingsView.swift in Sources */, AA0000000000000000000046 /* Components.swift in Sources */, AA0000000000000000000049 /* PlayerEngine.swift in Sources */, BB0000000000000000000002 /* StreamRanking.swift in Sources */, BB0000000000000000000004 /* ProfileSecurity.swift in Sources */, BB0000000000000000000006 /* TopShelfShared.swift in Sources */, BB0000000000000000000008 /* Artwork.swift in Sources */, BB0000000000000000000010 /* CalendarService.swift in Sources */, BB0000000000000000000012 /* RatingsService.swift in Sources */, BB0000000000000000000014 /* CalendarStatsViews.swift in Sources */, BB0000000000000000000016 /* PINLockView.swift in Sources */, CC0000000000000000000002 /* DiscoveryService.swift in Sources */, CC0000000000000000000004 /* DebridService.swift in Sources */, DD0000000000000000000002 /* SplashView.swift in Sources */); runOnlyForDeploymentPostprocessing = 0; };
 		BB0000000000000000000025 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (BB0000000000000000000022 /* TopShelfProvider.swift in Sources */, BB0000000000000000000023 /* TopShelfShared.swift in Sources */); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 
@@ -294,14 +296,14 @@
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = NO;
 				CODE_SIGN_ENTITLEMENTS = Wamda/Wamda.entitlements;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Wamda/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.2.0;
+				MARKETING_VERSION = 0.2.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.rakan.wamda;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -314,14 +316,14 @@
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = NO;
 				CODE_SIGN_ENTITLEMENTS = Wamda/Wamda.entitlements;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Wamda/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.2.0;
+				MARKETING_VERSION = 0.2.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.rakan.wamda;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -332,7 +334,7 @@
 		BB0000000000000000000033 = {isa = XCBuildConfiguration; buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = WamdaTopShelf/WamdaTopShelf.entitlements;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WamdaTopShelf/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -340,7 +342,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.2.0;
+				MARKETING_VERSION = 0.2.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.rakan.wamda.TopShelf;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -351,7 +353,7 @@
 		BB0000000000000000000034 = {isa = XCBuildConfiguration; buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = WamdaTopShelf/WamdaTopShelf.entitlements;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WamdaTopShelf/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -359,7 +361,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.2.0;
+				MARKETING_VERSION = 0.2.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.rakan.wamda.TopShelf;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
