@@ -150,7 +150,7 @@ struct SettingsView: View {
         VStack(spacing: 32) {
             Image(systemName: "figure.child")
                 .font(.system(size: 80))
-                .foregroundColor(store.palette.accent)
+                .foregroundColor(Color.white)
             Text(store.tr("الإعدادات مقفلة في ملف الأطفال",
                           "Settings are locked in the kids profile"))
                 .font(scaledFont(SettingsMetrics.headerSize, weight: .bold))
@@ -170,7 +170,7 @@ struct SettingsView: View {
             .padding(.horizontal, 32)
             .padding(.vertical, 18)
             .frame(minHeight: SettingsMetrics.sectionRowMinHeight)
-            .buttonStyle(WamdaFocusButtonStyle(
+            .buttonStyle(SettingsGlassFocusButtonStyle(
                 cornerRadius: SettingsMetrics.chipRadius,
                 scale: 1.04))
         }
@@ -267,7 +267,9 @@ struct SettingsView: View {
         .onReceive(store.trakt.objectWillChange) { _ in
             DispatchQueue.main.async {
                 if selectedSection == .sync
-                    || selectedSection == .accounts {
+                    || selectedSection == .accounts
+                    || selectedSection == .extras
+                    || selectedSection == .detail {
                     traktTick += 1
                 }
             }
@@ -313,6 +315,15 @@ struct SettingsView: View {
                             // (remembered row, else first control;
                             // arrows scroll from the first press).
                             DispatchQueue.main.async {
+                                // Clear the old section's content
+                                // focus BEFORE the pane rebuilds:
+                                // a FocusState still pointing at a
+                                // row that is being torn down while
+                                // the new section's rows mount is
+                                // the Appearance/Extras entry-crash
+                                // pattern (items 14/16). Then switch,
+                                // then the single deferred transfer.
+                                contentFocus = nil
                                 selectedSection = section
                                 enterContent(section)
                             }
@@ -321,7 +332,7 @@ struct SettingsView: View {
                                 symbol: section.symbol,
                                 title: section.title(store),
                                 isSelected: selectedSection == section,
-                                accent: store.palette.accent,
+                                accent: Color.white,
                                 textColor: store.palette.primaryText,
                                 regularFont: scaledFont(
                                     SettingsMetrics.labelSize,
@@ -330,12 +341,14 @@ struct SettingsView: View {
                                     SettingsMetrics.labelSize,
                                     weight: .bold))
                         }
-                        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+                        .buttonStyle(SettingsGlassFocusButtonStyle(
+                            cornerRadius: SettingsMetrics.cardRadius,
+                            scale: 1.0, ring: false))
                         .focused($sideFocus, equals: section)
                     }
                     if let statusMessage {
                         Text(statusMessage)
-                            .foregroundColor(store.palette.accent)
+                            .foregroundColor(Color.white)
                             .font(scaledFont(25))
                             .fixedSize(horizontal: false,
                                        vertical: true)
@@ -517,7 +530,7 @@ struct SettingsView: View {
     private func sectionTitle(_ arabic: String, _ english: String) -> some View {
         HStack(spacing: 16) {
             RoundedRectangle(cornerRadius: 4)
-                .fill(store.palette.accent)
+                .fill(Color.white)
                 .frame(width: 8,
                        height: SettingsMetrics.headerSize)
             Text(store.tr(arabic, english))
@@ -613,13 +626,17 @@ struct SettingsView: View {
 
     /// The value chip on a popup row: identical width, height
     /// and radius on every row, value at 27. Focus is scale +
-    /// accent ring (WamdaFocusButtonStyle); the resting border
-    /// is neutral so the accent stays on the cursor only.
+    /// neutral frosted-glass ring (item 8), no chevron (13).
     @MainActor
     private func popupRowButton(value: String,
                                 popup: SettingsPopup) -> some View {
         Button {
-            activePopup = popup
+            // Deferred: presenting the sheet synchronously in
+            // the press that still owns focus (sheet + focus
+            // scope + prefersDefaultFocus all claiming in one
+            // update) is the Appearance/Language crash pattern
+            // (item 14). One runloop later it is a plain update.
+            DispatchQueue.main.async { activePopup = popup }
         } label: {
             HStack(spacing: 14) {
                 Text(value)
@@ -627,9 +644,6 @@ struct SettingsView: View {
                                      weight: .semibold))
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundColor(store.palette.secondaryText)
             }
             .foregroundColor(store.palette.primaryText)
             .padding(.horizontal, 24)
@@ -641,7 +655,7 @@ struct SettingsView: View {
                 cornerRadius: SettingsMetrics.chipRadius,
                 opacity: 0.55)
         }
-        .buttonStyle(WamdaFocusButtonStyle(
+        .buttonStyle(SettingsGlassFocusButtonStyle(
             cornerRadius: SettingsMetrics.chipRadius, scale: 1.03))
     }
 
@@ -675,7 +689,7 @@ struct SettingsView: View {
                             opacity: 0.55)
                     }
                     // Explicit style: profile cards are not chips.
-                    .buttonStyle(WamdaFocusButtonStyle(
+                    .buttonStyle(SettingsGlassFocusButtonStyle(
                         cornerRadius: SettingsMetrics.cardRadius,
                         scale: 1.03))
                     .settingsFocus(
@@ -737,7 +751,7 @@ struct SettingsView: View {
                                 .overlay(
                                     Circle()
                                         .stroke(
-                                            isSelected ? store.palette.accent : Color.clear,
+                                            isSelected ? Color.white.opacity(0.85) : Color.clear,
                                             lineWidth: 5))
                             Text(store.tr(avatar.nameArabic, avatar.nameEnglish))
                                 .font(scaledFont(SettingsMetrics.captionSize))
@@ -751,7 +765,7 @@ struct SettingsView: View {
                             cornerRadius: SettingsMetrics.cardRadius,
                             opacity: 0.55)
                     }
-                    .buttonStyle(WamdaFocusButtonStyle(
+                    .buttonStyle(SettingsGlassFocusButtonStyle(
                         cornerRadius: SettingsMetrics.cardRadius,
                         scale: 1.04))
                 }
@@ -830,13 +844,11 @@ struct SettingsView: View {
                     setTextSizePercent(100)
                 } label: {
                     HStack(spacing: 22) {
-                        Image(systemName: "chevron.left")
                         Image(systemName: "minus")
                         Text("\(store.settings.textSizePercent)٪")
                             .font(scaledFont(34, weight: .bold))
                             .frame(width: 130)
                         Image(systemName: "plus")
-                        Image(systemName: "chevron.right")
                     }
                     .font(.system(size: 26, weight: .bold))
                     .foregroundColor(store.palette.primaryText)
@@ -858,7 +870,7 @@ struct SettingsView: View {
                     // regardless of RTL layout.
                     .environment(\.layoutDirection, .leftToRight)
                 }
-                .buttonStyle(WamdaFocusButtonStyle(
+                .buttonStyle(SettingsGlassFocusButtonStyle(
                     cornerRadius: SettingsMetrics.chipRadius,
                     scale: 1.03))
                 .onMoveCommand { direction in
@@ -974,6 +986,15 @@ struct SettingsView: View {
                      description: ("جانبي، أو أفقي أعلى الشاشة، أو بدون شريط.",
                                    "Sidebar, horizontal top bar, or none."),
                      popup: .navigation)
+            // Screensaver duplicated here (item 19): it used to
+            // live only in Appearance, so that section's crash
+            // made it unreachable. Same setting, same popup.
+            popupRow("شاشة التوقف", "Screensaver",
+                     value: screensaverLabel(
+                        store.settings.screensaverMinutes),
+                     description: ("بعد الخمول تعرض بوسترات إضافاتك ببطء مع الساعة؛ أي ضغطة بالريموت تطلع منها، وما تظهر أثناء التشغيل أبدًا.",
+                                   "After idle time it slowly crossfades your add-on posters with a clock; any remote press exits, and it never appears during playback."),
+                     popup: .screensaver)
             popupRow("شكل الملصق", "Poster Shape",
                      value: store.settings.posterShape == .portrait
                          ? store.tr("عمودي", "Portrait")
@@ -1139,9 +1160,63 @@ struct SettingsView: View {
                 Toggle("", isOn: bind(\.hideSpoilers)).labelsHidden()
             }
 
-            popupRow("حجم الترجمة", "Subtitle Size",
-                     value: subtitleSizeLabel(store.settings.subtitleSize),
-                     popup: .subtitleSize)
+            // Numeric subtitle size 30-200% (item 15): focus
+            // the pill and step with left/right, like text size.
+            // Replaces the old 3-option popup; the legacy step
+            // stays synced in setSubtitleSizePercent.
+            row("حجم الترجمة", "Subtitle Size",
+                description: ("من ٣٠٪ إلى ٢٠٠٪. وقّف المؤشر على الرقم وحرّك يمين/يسار بالريموت (±٥٪)، والضغط يعيد ١٠٠٪.",
+                              "30% to 200%. Focus the number and press left/right on the remote (±5%); select resets to 100%."),
+                focusID: "detail.subtitleSize") {
+                Button {
+                    setSubtitleSizePercent(100)
+                } label: {
+                    HStack(spacing: 22) {
+                        Image(systemName: "minus")
+                        Text("\(store.settings.subtitleSizePercent)٪")
+                            .font(scaledFont(34, weight: .bold))
+                            .frame(width: 130)
+                        Image(systemName: "plus")
+                    }
+                    .font(.system(size: 26, weight: .bold))
+                    .foregroundColor(store.palette.primaryText)
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 14)
+                    .frame(minHeight: SettingsMetrics.chipMinHeight)
+                    .frostedGlass(
+                        cornerRadius: SettingsMetrics.chipRadius,
+                        opacity: 0.55)
+                    .environment(\.layoutDirection, .leftToRight)
+                }
+                .buttonStyle(SettingsGlassFocusButtonStyle(
+                    cornerRadius: SettingsMetrics.chipRadius,
+                    scale: 1.03))
+                .onMoveCommand { direction in
+                    switch direction {
+                    case .left:
+                        setSubtitleSizePercent(
+                            store.settings.subtitleSizePercent - 5)
+                    case .right:
+                        setSubtitleSizePercent(
+                            store.settings.subtitleSizePercent + 5)
+                    case .up:
+                        contentFocus = "detail.row.Hide Spoilers"
+                    case .down:
+                        contentFocus = "detail.popup.subtitleFont"
+                    @unknown default:
+                        break
+                    }
+                }
+            }
+            Text(store.tr("معاينة الترجمة: الليلة نشاهد فيلمًا عظيمًا",
+                          "Subtitle preview: tonight we watch a great film"))
+                .font(store.settings.subtitleFontChoice.font(
+                    size: 34 * store.settings.subtitleScale,
+                    weight: .semibold))
+                .foregroundColor(
+                    Color(hex: store.settings.subtitleColorHex)
+                        ?? .white)
+                .fixedSize(horizontal: false, vertical: true)
 
             popupRow("خط الترجمة", "Subtitle Font",
                      value: store.settings.subtitleFontChoice.label,
@@ -1161,6 +1236,10 @@ struct SettingsView: View {
                      value: subtitlePositionLabel(
                         store.settings.subtitlePosition),
                      popup: .subtitlePosition)
+
+            // Ratings sources duplicated here (item 16) so
+            // they stay reachable even if Extras crashes.
+            ratingSourcesSection(prefix: "detail")
         }
     }
 
@@ -1525,7 +1604,7 @@ struct SettingsView: View {
             if let status = debridStatus[provider.rawValue] {
                 Text(status)
                     .font(scaledFont(25))
-                    .foregroundColor(store.palette.accent)
+                    .foregroundColor(Color.white)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Text(provider == .realDebrid
@@ -1720,8 +1799,8 @@ struct SettingsView: View {
             }
             Group {
             Text(store.tr(
-                "عشان يرتبط سجل التقدّم والمشاهدة بين Wamda وInfuse: ١) فعّل نفس حساب Trakt داخل Infuse (الإعدادات ← Trakt) — المزامنة باتجاهين في Infuse تحتاج Infuse Pro، والمجاني يرسل لـ Trakt. ٢) سوِّ تطبيق API خاص فيك على trakt.tv/oauth/applications وحط رابط إعادة التوجيه urn:ietf:wg:oauth:2.0:oob. ٣) الصق Client ID وClient Secret هنا واضغط ربط، ثم أدخل الرمز اللي يظهر على trakt.tv/activate. المطابقة تعتمد على معرّفات IMDb/TMDB؛ العناوين بدونها تتخطى المزامنة.",
-                "To bridge progress and watched history between Wamda and Infuse: 1) Enable the same Trakt account inside Infuse (Settings > Trakt) — two-way sync in Infuse needs Infuse Pro; free sends to Trakt. 2) Create your own API app at trakt.tv/oauth/applications with redirect urn:ietf:wg:oauth:2.0:oob. 3) Paste its Client ID and Client Secret here, tap Connect, then enter the shown code at trakt.tv/activate. Matching depends on IMDb/TMDB ids; titles without them skip sync."))
+                "عشان يرتبط سجل التقدّم والمشاهدة بين Wamda وInfuse: ١) فعّل نفس حساب Trakt داخل Infuse (الإعدادات ← Trakt) — المزامنة باتجاهين في Infuse تحتاج Infuse Pro، والمجاني يرسل لـ Trakt. ٢) سوِّ تطبيق API خاص فيك على trakt.tv/oauth/applications وحط رابط إعادة التوجيه urn:ietf:wg:oauth:2.0:oob. ٣) الصق Client ID فقط هنا واضغط ربط، ثم أدخل الرمز اللي يظهر على صفحة التفعيل — ما تحتاج Client Secret (Trakt ألغاه لتسجيل الدخول لصالح PKCE، والتطبيقات الجديدة ممكن ما يجيها سر أصلًا). المطابقة تعتمد على معرّفات IMDb/TMDB؛ العناوين بدونها تتخطى المزامنة.",
+                "To bridge progress and watched history between Wamda and Infuse: 1) Enable the same Trakt account inside Infuse (Settings > Trakt) — two-way sync in Infuse needs Infuse Pro; free sends to Trakt. 2) Create your own API app at trakt.tv/oauth/applications with redirect urn:ietf:wg:oauth:2.0:oob. 3) Paste only its Client ID here, tap Connect, then enter the shown code on the activation page — no Client Secret needed (Trakt deprecated it for sign-in in favour of PKCE; new apps may not receive one at all). Matching depends on IMDb/TMDB ids; titles without them skip sync."))
                 .foregroundColor(store.palette.secondaryText)
 
             if trakt.isConnected {
@@ -1741,8 +1820,9 @@ struct SettingsView: View {
                         .focused($contentFocus,
                                  equals: "sync.traktClientID")
                         .id("sync.traktClientID")
-                    SecureField(store.tr("Trakt Client Secret",
-                                         "Trakt Client Secret"),
+                    SecureField(store.tr(
+                        "Trakt Client Secret (اختياري — اتركه فارغًا)",
+                        "Trakt Client Secret (optional — leave empty)"),
                                 text: $traktClientSecretInput)
                         .frame(maxWidth: .infinity)
                 }
@@ -1756,21 +1836,22 @@ struct SettingsView: View {
                         traktClientSecretInput = ""
                         contentFocus = "sync.traktClientID"
                         statusMessage = store.tr(
-                            "تم حفظ بيانات Trakt بأمان في Keychain — اضغط «ربط Trakt» للاختبار والربط",
-                            "Trakt credentials saved securely in the Keychain — tap Connect Trakt to test and link")
+                            "تم حفظ Client ID بأمان في Keychain — اضغط «ربط Trakt» للاختبار والربط",
+                            "Client ID saved securely in the Keychain — tap Connect Trakt to test and link")
                     }
+                    // Client ID only (item 17): the secret is
+                    // optional legacy and never gates saving.
                     .disabled(traktClientIDInput
-                        .trimmingCharacters(in: .whitespaces).isEmpty
-                        || traktClientSecretInput
                         .trimmingCharacters(in: .whitespaces).isEmpty)
                     Button(store.tr("ربط Trakt", "Connect Trakt")) {
                         Task { await trakt.beginConnect() }
                     }
                     .disabled(trakt.isConnecting)
                     Text(trakt.hasCredentials
-                         ? store.tr("بيانات التطبيق محفوظة", "App credentials saved")
-                         : store.tr("لا توجد بيانات تطبيق بعد",
-                                    "No app credentials yet"))
+                         ? store.tr("Client ID محفوظ — جاهز للربط",
+                                    "Client ID saved — ready to connect")
+                         : store.tr("لا يوجد Client ID بعد",
+                                    "No Client ID yet"))
                         .foregroundColor(store.palette.secondaryText)
                 }
                 if let userCode = trakt.userCode {
@@ -1782,7 +1863,7 @@ struct SettingsView: View {
                         Text(userCode)
                             .font(.system(size: 52, weight: .bold,
                                           design: .monospaced))
-                            .foregroundColor(store.palette.accent)
+                            .foregroundColor(Color.white)
                         Button(store.tr("إلغاء الربط", "Cancel")) {
                             trakt.cancelConnect()
                         }
@@ -1871,7 +1952,7 @@ struct SettingsView: View {
     private func syncStatusRow(title: String, detail: String) -> some View {
         HStack(spacing: 24) {
             Image(systemName: "arrow.triangle.2.circlepath")
-                .foregroundColor(store.palette.accent)
+                .foregroundColor(Color.white)
                 .font(.system(size: 28))
             Text(title)
                 .font(scaledFont(SettingsMetrics.labelSize,
@@ -2029,167 +2110,9 @@ struct SettingsView: View {
                 "These filters govern Smart Play only, together with max stream size above. If nothing matches, the app explains and manual choice always remains. The speed test lives on the detail page and samples your own stream, no external service."))
                 .foregroundColor(store.palette.secondaryText)
 
-            subheader("ربط خدمات التقييم", "Link Rating Services")
-            note("صناديق التقييم في صفحة التفاصيل (فوق القصة) تظهر بس للخدمات المربوطة والمفعّلة هنا. IMDb وRotten Tomatoes وMetacritic ما عندهم مفاتيح مجانية مباشرة للتطبيقات، فالطريق العملي مفتاح OMDb واحد مجاني يجيب الثلاثة. Trakt يرتبط بحسابك من قسم المزامنة، وTMDB برمزك. كل المفاتيح في Keychain فقط، ما في أي مفتاح مدمج بالتطبيق.",
-                 "Rating boxes on the detail page (above the synopsis) show only for services linked and enabled here. IMDb, Rotten Tomatoes and Metacritic offer no free direct API keys for apps, so one free OMDb key is the practical route to all three. Trakt links via your account in Sync; TMDB via your token. All keys live in the Keychain only — no embedded key.")
+            ratingSourcesSection(prefix: "extras")
             }
             Group {
-            ratingServiceRows
-            // OMDb key: one key covers IMDb + RT + Metacritic.
-            subheader("مفتاح OMDb (IMDb + Rotten Tomatoes + Metacritic)",
-                      "OMDb Key (IMDb + Rotten Tomatoes + Metacritic)")
-            note("سوِّ مفتاحًا مجانيًا من omdbapi.com (Free API Key) والصقه هنا. بدون المفتاح: IMDb يظهر من بيانات الإضافة إذا وفّرته، وRotten Tomatoes وMetacritic ما يظهرون.",
-                 "Create a free key at omdbapi.com (Free API Key) and paste it here. Without it: IMDb still shows from add-on data when provided; Rotten Tomatoes and Metacritic stay hidden.")
-            VStack(alignment: .leading, spacing: 18) {
-              HStack(spacing: 24) {
-                SecureField(store.tr("مفتاح OMDb API",
-                                     "OMDb API key"),
-                            text: $omdbKeyInput)
-                    .frame(maxWidth: .infinity)
-                    .focused($contentFocus, equals: "extras.omdbField")
-                    .id("extras.omdbField")
-                Button(store.tr("OK — تأكيد وربط المفتاح",
-                                "OK — Confirm & Link Key")) {
-                    let key = omdbKeyInput.trimmingCharacters(
-                        in: .whitespacesAndNewlines)
-                    guard !key.isEmpty else { return }
-                    KeychainStore.save(
-                        key, for: KeychainStore.Keys.omdbAPIKey)
-                    omdbKeyInput = ""
-                    contentFocus = "extras.omdbField"
-                    RatingsService.clearCache()
-                    ratingStatusTick += 1
-                    statusMessage = store.tr(
-                        "تم ربط OMDb — جارٍ اختبار الاتصال…",
-                        "OMDb linked — testing connection…")
-                    Task { @MainActor in
-                        let result = await RatingsService.testOMDb()
-                        switch result {
-                        case .ok(let detail):
-                            ratingTestText["omdb"] = store.tr(
-                                "الربط شغال ✓ (\(detail))",
-                                "Connection works ✓ (\(detail))")
-                        case .notLinked:
-                            ratingTestText["omdb"] = store.tr(
-                                "ما في مفتاح مربوط بعد",
-                                "No key linked yet")
-                        case .failed(let reason):
-                            ratingTestText["omdb"] = store.tr(
-                                "فشل الاختبار: \(reason) — تأكد من المفتاح",
-                                "Test failed: \(reason) — check the key")
-                        }
-                    }
-                }
-                .disabled(omdbKeyInput
-                    .trimmingCharacters(
-                        in: .whitespacesAndNewlines).isEmpty)
-                if RatingsService.isLinked(.imdb, store: store) {
-                    Button(store.tr("إزالة المفتاح", "Remove Key"),
-                           role: .destructive) {
-                        KeychainStore.delete(
-                            KeychainStore.Keys.omdbAPIKey)
-                        RatingsService.clearCache()
-                        ratingStatusTick += 1
-                        contentFocus = "extras.omdbField"
-                    }
-                }
-              }
-              ratingTestButton(id: "omdb") {
-                  await RatingsService.testOMDb()
-              }
-            }
-            // TMDB token (same Keychain entry as Sync section).
-            subheader("رمز TMDB", "TMDB Token")
-            note("من themoviedb.org ← الإعدادات ← API: الصق رمز القراءة (Read Access Token) أو مفتاح API. نفس الرمز المستخدم في قسم المزامنة وطاقم العمل.",
-                 "From themoviedb.org > Settings > API: paste the Read Access Token or API key. Same token used by Sync and cast photos.")
-            VStack(alignment: .leading, spacing: 18) {
-              HStack(spacing: 24) {
-                SecureField(store.tr("رمز TMDB", "TMDB token"),
-                            text: $ratingTMDBInput)
-                    .frame(maxWidth: .infinity)
-                    .focused($contentFocus, equals: "extras.tmdbField")
-                    .id("extras.tmdbField")
-                Button(store.tr("OK — تأكيد وربط الرمز",
-                                "OK — Confirm & Link Token")) {
-                    let token = ratingTMDBInput
-                        .trimmingCharacters(
-                            in: .whitespacesAndNewlines)
-                    guard !token.isEmpty else { return }
-                    KeychainStore.save(
-                        token, for: KeychainStore.Keys.tmdbToken)
-                    ratingTMDBInput = ""
-                    contentFocus = "extras.tmdbField"
-                    RatingsService.clearCache()
-                    ratingStatusTick += 1
-                    statusMessage = store.tr(
-                        "تم ربط TMDB — جارٍ اختبار الاتصال…",
-                        "TMDB linked — testing connection…")
-                    Task { @MainActor in
-                        let result = await RatingsService.testTMDB()
-                        switch result {
-                        case .ok(let detail):
-                            ratingTestText["tmdb"] = store.tr(
-                                "الربط شغال ✓ (\(detail))",
-                                "Connection works ✓ (\(detail))")
-                        case .notLinked:
-                            ratingTestText["tmdb"] = store.tr(
-                                "ما في رمز مربوط بعد",
-                                "No token linked yet")
-                        case .failed(let reason):
-                            ratingTestText["tmdb"] = store.tr(
-                                "فشل الاختبار: \(reason) — تأكد من الرمز",
-                                "Test failed: \(reason) — check the token")
-                        }
-                    }
-                }
-                .disabled(ratingTMDBInput
-                    .trimmingCharacters(
-                        in: .whitespacesAndNewlines).isEmpty)
-                if RatingsService.isLinked(.tmdb, store: store) {
-                    Button(store.tr("إزالة الرمز", "Remove Token"),
-                           role: .destructive) {
-                        KeychainStore.delete(
-                            KeychainStore.Keys.tmdbToken)
-                        RatingsService.clearCache()
-                        ratingStatusTick += 1
-                        contentFocus = "extras.tmdbField"
-                    }
-                }
-              }
-              ratingTestButton(id: "tmdb") {
-                  await RatingsService.testTMDB()
-              }
-            }
-            // Trakt: account link lives in Sync; status + test here.
-            }
-            Group {
-            subheader("Trakt", "Trakt")
-            VStack(alignment: .leading, spacing: 18) {
-                Text(trakt.isConnected
-                     ? store.tr("حساب Trakt مربوط — تقييم المجتمع يظهر في التفاصيل",
-                                "Trakt account linked — community rating shows on detail")
-                     : store.tr("حساب Trakt غير مربوط — اربطه من قسم المزامنة",
-                                "Trakt account not linked — link it in the Sync section"))
-                    .foregroundColor(store.palette.secondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
-                if !trakt.isConnected {
-                    Button(store.tr("فتح قسم المزامنة",
-                                    "Open Sync Section")) {
-                        // Deferred section switch + focus
-                        // transfer, same as the sidebar Select.
-                        DispatchQueue.main.async {
-                            selectedSection = .sync
-                            enterContent(.sync)
-                        }
-                    }
-                }
-                HStack(spacing: 24) {
-                    ratingTestButton(id: "trakt") {
-                        await RatingsService.testTrakt(store: store)
-                    }
-                }
-            }
-
             subheader("قائمتي والتنبيهات", "My List & Notifications")
             row("مزامنة قائمتي مع Trakt",
                 "Sync My List with Trakt") {
@@ -2295,6 +2218,178 @@ struct SettingsView: View {
                 "The PIN is stored hashed in the Keychain. Kids profile: leaving it and opening Settings require a PIN from a non-kids profile, and titles with a known certification above the limit are hidden (unknown certification stays visible — most add-ons omit it). Set a PIN on your own profile before enabling a kids profile."))
                 .foregroundColor(store.palette.secondaryText)
             }
+        }
+    }
+
+
+    /// Rating sources (toggles + OMDb/TMDB key linking + Trakt
+    /// status), shared by Extras and Detail (item 16): it used
+    /// to live only deep inside Extras, so that section's crash
+    /// made ratings settings unreachable. Detail is where the
+    /// rating boxes render, so it is the natural second home.
+    /// `prefix` keeps focus IDs section-prefixed per caller.
+    @MainActor
+    private func ratingSourcesSection(prefix: String) -> some View {
+        VStack(alignment: .leading,
+               spacing: SettingsMetrics.rowSpacing) {
+            subheader("ربط خدمات التقييم", "Link Rating Services")
+            note("صناديق التقييم في صفحة التفاصيل (فوق القصة) تظهر بس للخدمات المربوطة والمفعّلة هنا. IMDb وRotten Tomatoes وMetacritic ما عندهم مفاتيح مجانية مباشرة للتطبيقات، فالطريق العملي مفتاح OMDb واحد مجاني يجيب الثلاثة. Trakt يرتبط بحسابك من قسم المزامنة، وTMDB برمزك. كل المفاتيح في Keychain فقط، ما في أي مفتاح مدمج بالتطبيق.",
+                 "Rating boxes on the detail page (above the synopsis) show only for services linked and enabled here. IMDb, Rotten Tomatoes and Metacritic offer no free direct API keys for apps, so one free OMDb key is the practical route to all three. Trakt links via your account in Sync; TMDB via your token. All keys live in the Keychain only — no embedded key.")
+            ratingServiceRows
+            // OMDb key: one key covers IMDb + RT + Metacritic.
+            subheader("مفتاح OMDb (IMDb + Rotten Tomatoes + Metacritic)",
+                      "OMDb Key (IMDb + Rotten Tomatoes + Metacritic)")
+            note("سوِّ مفتاحًا مجانيًا من omdbapi.com (Free API Key) والصقه هنا. بدون المفتاح: IMDb يظهر من بيانات الإضافة إذا وفّرته، وRotten Tomatoes وMetacritic ما يظهرون.",
+                 "Create a free key at omdbapi.com (Free API Key) and paste it here. Without it: IMDb still shows from add-on data when provided; Rotten Tomatoes and Metacritic stay hidden.")
+            VStack(alignment: .leading, spacing: 18) {
+              HStack(spacing: 24) {
+                SecureField(store.tr("مفتاح OMDb API",
+                                     "OMDb API key"),
+                            text: $omdbKeyInput)
+                    .frame(maxWidth: .infinity)
+                    .focused($contentFocus, equals: "\(prefix).omdbField")
+                    .id("\(prefix).omdbField")
+                Button(store.tr("OK — تأكيد وربط المفتاح",
+                                "OK — Confirm & Link Key")) {
+                    let key = omdbKeyInput.trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                    guard !key.isEmpty else { return }
+                    KeychainStore.save(
+                        key, for: KeychainStore.Keys.omdbAPIKey)
+                    omdbKeyInput = ""
+                    contentFocus = "\(prefix).omdbField"
+                    RatingsService.clearCache()
+                    ratingStatusTick += 1
+                    statusMessage = store.tr(
+                        "تم ربط OMDb — جارٍ اختبار الاتصال…",
+                        "OMDb linked — testing connection…")
+                    Task { @MainActor in
+                        let result = await RatingsService.testOMDb()
+                        switch result {
+                        case .ok(let detail):
+                            ratingTestText["omdb"] = store.tr(
+                                "الربط شغال ✓ (\(detail))",
+                                "Connection works ✓ (\(detail))")
+                        case .notLinked:
+                            ratingTestText["omdb"] = store.tr(
+                                "ما في مفتاح مربوط بعد",
+                                "No key linked yet")
+                        case .failed(let reason):
+                            ratingTestText["omdb"] = store.tr(
+                                "فشل الاختبار: \(reason) — تأكد من المفتاح",
+                                "Test failed: \(reason) — check the key")
+                        }
+                    }
+                }
+                .disabled(omdbKeyInput
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty)
+                if RatingsService.isLinked(.imdb, store: store) {
+                    Button(store.tr("إزالة المفتاح", "Remove Key"),
+                           role: .destructive) {
+                        KeychainStore.delete(
+                            KeychainStore.Keys.omdbAPIKey)
+                        RatingsService.clearCache()
+                        ratingStatusTick += 1
+                        contentFocus = "\(prefix).omdbField"
+                    }
+                }
+              }
+              ratingTestButton(id: "omdb") {
+                  await RatingsService.testOMDb()
+              }
+            }
+            // TMDB token (same Keychain entry as Sync section).
+            subheader("رمز TMDB", "TMDB Token")
+            note("من themoviedb.org ← الإعدادات ← API: الصق رمز القراءة (Read Access Token) أو مفتاح API. نفس الرمز المستخدم في قسم المزامنة وطاقم العمل.",
+                 "From themoviedb.org > Settings > API: paste the Read Access Token or API key. Same token used by Sync and cast photos.")
+            VStack(alignment: .leading, spacing: 18) {
+              HStack(spacing: 24) {
+                SecureField(store.tr("رمز TMDB", "TMDB token"),
+                            text: $ratingTMDBInput)
+                    .frame(maxWidth: .infinity)
+                    .focused($contentFocus, equals: "\(prefix).tmdbField")
+                    .id("\(prefix).tmdbField")
+                Button(store.tr("OK — تأكيد وربط الرمز",
+                                "OK — Confirm & Link Token")) {
+                    let token = ratingTMDBInput
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                    guard !token.isEmpty else { return }
+                    KeychainStore.save(
+                        token, for: KeychainStore.Keys.tmdbToken)
+                    ratingTMDBInput = ""
+                    contentFocus = "\(prefix).tmdbField"
+                    RatingsService.clearCache()
+                    ratingStatusTick += 1
+                    statusMessage = store.tr(
+                        "تم ربط TMDB — جارٍ اختبار الاتصال…",
+                        "TMDB linked — testing connection…")
+                    Task { @MainActor in
+                        let result = await RatingsService.testTMDB()
+                        switch result {
+                        case .ok(let detail):
+                            ratingTestText["tmdb"] = store.tr(
+                                "الربط شغال ✓ (\(detail))",
+                                "Connection works ✓ (\(detail))")
+                        case .notLinked:
+                            ratingTestText["tmdb"] = store.tr(
+                                "ما في رمز مربوط بعد",
+                                "No token linked yet")
+                        case .failed(let reason):
+                            ratingTestText["tmdb"] = store.tr(
+                                "فشل الاختبار: \(reason) — تأكد من الرمز",
+                                "Test failed: \(reason) — check the token")
+                        }
+                    }
+                }
+                .disabled(ratingTMDBInput
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty)
+                if RatingsService.isLinked(.tmdb, store: store) {
+                    Button(store.tr("إزالة الرمز", "Remove Token"),
+                           role: .destructive) {
+                        KeychainStore.delete(
+                            KeychainStore.Keys.tmdbToken)
+                        RatingsService.clearCache()
+                        ratingStatusTick += 1
+                        contentFocus = "\(prefix).tmdbField"
+                    }
+                }
+              }
+              ratingTestButton(id: "tmdb") {
+                  await RatingsService.testTMDB()
+              }
+            }
+            // Trakt: account link lives in Sync; status + test here.
+            subheader("Trakt", "Trakt")
+            VStack(alignment: .leading, spacing: 18) {
+                Text(trakt.isConnected
+                     ? store.tr("حساب Trakt مربوط — تقييم المجتمع يظهر في التفاصيل",
+                                "Trakt account linked — community rating shows on detail")
+                     : store.tr("حساب Trakt غير مربوط — اربطه من قسم المزامنة",
+                                "Trakt account not linked — link it in the Sync section"))
+                    .foregroundColor(store.palette.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !trakt.isConnected {
+                    Button(store.tr("فتح قسم المزامنة",
+                                    "Open Sync Section")) {
+                        // Deferred section switch + focus
+                        // transfer, same as the sidebar Select.
+                        DispatchQueue.main.async {
+                            contentFocus = nil
+                            selectedSection = .sync
+                            enterContent(.sync)
+                        }
+                    }
+                }
+                HStack(spacing: 24) {
+                    ratingTestButton(id: "trakt") {
+                        await RatingsService.testTrakt(store: store)
+                    }
+                }
+            }
+
         }
     }
 
@@ -2409,7 +2504,7 @@ struct SettingsView: View {
             } else if let text = ratingTestText[id] {
                 Text(text)
                     .font(scaledFont(25))
-                    .foregroundColor(store.palette.accent)
+                    .foregroundColor(Color.white)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -2425,7 +2520,7 @@ struct SettingsView: View {
             Text(store.tr("الإصدار \(appVersion)", "Version \(appVersion)"))
                 .font(scaledFont(SettingsMetrics.valueSize,
                                  weight: .semibold))
-                .foregroundColor(store.palette.accent)
+                .foregroundColor(Color.white)
             note("Wamda مشغّل وسائط شخصي لجهاز Apple TV بواجهة عربية. التطبيق يأتي فارغًا بدون أي محتوى أو مصادر: المحتوى يجي من إضافاتك أنت، وتقدر تخصص الواجهة والثيمات والخطوط والمشغّل، وتربط حساباتك ومفاتيحك الخاصة (Stremio وTrakt وDebrid) — كلها تنحفظ في Keychain على جهازك فقط.",
                  "Wamda is a personal media player for Apple TV with an Arabic-first interface. It ships empty with no content or sources: content comes from your own add-ons. You can customise the interface, themes, fonts and player, and connect your own accounts and keys (Stremio, Trakt, Debrid) — all stored only in the Keychain on your device.")
             note("Wamda لا يستضيف ولا يوفر أي محتوى، ولا يرتبط بخدمات Stremio أو Nuvio أو Trakt أو Real-Debrid أو TorBox أو Infuse — هي خدمات مستقلة تستخدمها بحساباتك الخاصة.",
@@ -2615,7 +2710,7 @@ enum SettingsPopup: String, Identifiable {
     case language, theme, accent, background, clockPosition
     case dayTheme, eveningTheme, dayHour, eveningHour, screensaver
     case trailerDelay
-    case detailLayout, subtitleSize, subtitleColor, subtitlePosition
+    case detailLayout, subtitleColor, subtitlePosition
     case player, quality, audioLanguage, subtitleLanguage
     case buffer, audioOutput, audioCodec, subtitleFormat
     case activeProvider
@@ -2636,6 +2731,16 @@ private struct SettingsChoice {
 
 @MainActor
 extension SettingsView {
+
+    func setSubtitleSizePercent(_ percent: Int) {
+        let clamped = min(max(percent, 30), 200)
+        store.settings.subtitleSizePercent = clamped
+        // Keep the legacy 3-step value in sync for the player
+        // build that still reads `subtitleSize.scale`; the
+        // numeric value is authoritative (item 15).
+        store.settings.subtitleSize =
+            CustomizationSettings.nearestTextSize(percent: clamped)
+    }
 
     func setTextSizePercent(_ percent: Int) {
         let clamped = min(max(percent, 30), 200)
@@ -2720,14 +2825,6 @@ extension SettingsView {
         layout == .backdropFirst
             ? store.tr("خلفية كبيرة أولًا", "Backdrop First")
             : store.tr("ملصق أولًا", "Poster First")
-    }
-
-    func subtitleSizeLabel(_ size: TextSizeChoice) -> String {
-        switch size {
-        case .small: return store.tr("صغير", "Small")
-        case .standard: return store.tr("قياسي", "Standard")
-        case .large: return store.tr("كبير", "Large")
-        }
     }
 
     func subtitleColorLabel(_ hex: String) -> String {
@@ -2920,9 +3017,11 @@ extension SettingsView {
         previewSettings.backgroundHex = nil
         let palette = ThemePalette(settings: previewSettings)
         return Button {
-            store.settings.theme = theme
-            store.settings.autoThemeEnabled = false
             activePopup = nil
+            DispatchQueue.main.async {
+                store.settings.theme = theme
+                store.settings.autoThemeEnabled = false
+            }
         } label: {
             VStack(alignment: .leading, spacing: 12) {
                 ZStack(alignment: .bottomLeading) {
@@ -2940,7 +3039,7 @@ extension SettingsView {
                                         cornerRadius: theme.cardCornerRadius * 0.55,
                                         style: .continuous)
                                         .stroke(index == 1
-                                                ? palette.focusRingColor
+                                                ? Color.white.opacity(0.85)
                                                 : Color.white.opacity(0.12),
                                                 lineWidth: index == 1
                                                     ? theme.focusBorderWidth
@@ -2980,10 +3079,10 @@ extension SettingsView {
                 cornerRadius: SettingsMetrics.cardRadius,
                 opacity: 0.55,
                 strokeColor: isSelected
-                    ? store.palette.accent : nil,
+                    ? Color.white.opacity(0.85) : nil,
                 strokeWidth: isSelected ? 4 : 1.5)
         }
-        .buttonStyle(WamdaFocusButtonStyle(
+        .buttonStyle(SettingsGlassFocusButtonStyle(
             cornerRadius: SettingsMetrics.cardRadius, scale: 1.02))
         .prefersDefaultFocus(isSelected, in: popupFocusScope)
     }
@@ -3001,7 +3100,9 @@ extension SettingsView {
                 HStack(spacing: 20) {
                     Spacer(minLength: 0)
                     Button {
-                        activePopup = nil
+                        DispatchQueue.main.async {
+                            activePopup = nil
+                        }
                     } label: {
                         Label(store.tr("إغلاق", "Close"),
                               systemImage: "xmark.circle.fill")
@@ -3015,7 +3116,7 @@ extension SettingsView {
                                 cornerRadius: SettingsMetrics.chipRadius,
                                 opacity: 0.55)
                     }
-                    .buttonStyle(WamdaFocusButtonStyle(
+                    .buttonStyle(SettingsGlassFocusButtonStyle(
                         cornerRadius: SettingsMetrics.chipRadius,
                         scale: 1.03))
                 }
@@ -3257,17 +3358,6 @@ extension SettingsView {
                             selected: store.settings.detailLayout
                                 == layout) {
                             store.settings.detailLayout = layout
-                        }
-                    })
-            })
-        case .subtitleSize:
-            return AnyView(Group {
-                choicePopup("حجم الترجمة", "Subtitle Size",
-                    TextSizeChoice.allCases.map { size in
-                        SettingsChoice(
-                            title: subtitleSizeLabel(size),
-                            selected: store.settings.subtitleSize == size) {
-                            store.settings.subtitleSize = size
                         }
                     })
             })
@@ -3672,22 +3762,22 @@ extension SettingsView {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// Choice row: focus = scale + accent ring, no white highlight;
+    /// Choice row: focus = scale + glass ring, no accent;
     /// the checkmark marks the current value.
     func choiceButton(_ title: String, detail: String? = nil,
                       selected: Bool,
                       action: @escaping @MainActor () -> Void)
         -> some View {
         Button {
-            action()
             activePopup = nil
+            DispatchQueue.main.async { action() }
         } label: {
             HStack(alignment: .top, spacing: 16) {
                 Image(systemName: selected
                       ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 28))
                     .foregroundColor(selected
-                                     ? store.palette.accent
+                                     ? Color.white.opacity(0.85)
                                      : store.palette.secondaryText)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(title)
@@ -3715,12 +3805,12 @@ extension SettingsView {
                 cornerRadius: SettingsMetrics.chipRadius,
                 opacity: 0.55,
                 tint: selected
-                    ? store.palette.accent.opacity(0.14) : nil,
+                    ? Color.white.opacity(0.14) : nil,
                 strokeColor: selected
-                    ? store.palette.accent : nil,
+                    ? Color.white.opacity(0.85) : nil,
                 strokeWidth: selected ? 3 : 1.5)
         }
-        .buttonStyle(WamdaFocusButtonStyle(
+        .buttonStyle(SettingsGlassFocusButtonStyle(
             cornerRadius: SettingsMetrics.chipRadius, scale: 1.02))
         .prefersDefaultFocus(selected, in: popupFocusScope)
     }
@@ -3730,8 +3820,8 @@ extension SettingsView {
                       action: @escaping @MainActor () -> Void)
         -> some View {
         Button {
-            action()
             activePopup = nil
+            DispatchQueue.main.async { action() }
         } label: {
             HStack(spacing: 18) {
                 Circle()
@@ -3749,7 +3839,7 @@ extension SettingsView {
                 if selected {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 30))
-                        .foregroundColor(store.palette.accent)
+                        .foregroundColor(Color.white)
                 }
             }
             .padding(.horizontal, 26)
@@ -3760,12 +3850,12 @@ extension SettingsView {
                 cornerRadius: SettingsMetrics.chipRadius,
                 opacity: 0.55,
                 tint: selected
-                    ? store.palette.accent.opacity(0.14) : nil,
+                    ? Color.white.opacity(0.14) : nil,
                 strokeColor: selected
-                    ? store.palette.accent : nil,
+                    ? Color.white.opacity(0.85) : nil,
                 strokeWidth: selected ? 3 : 1.5)
         }
-        .buttonStyle(WamdaFocusButtonStyle(
+        .buttonStyle(SettingsGlassFocusButtonStyle(
             cornerRadius: SettingsMetrics.chipRadius, scale: 1.02))
         .prefersDefaultFocus(selected, in: popupFocusScope)
     }
@@ -3789,19 +3879,21 @@ extension SettingsView {
                 ? store.settings.subtitleFontChoice == font
                 : store.settings.fontChoice == font
             Button {
-                if isSubtitle {
-                    store.settings.subtitleFontChoice = font
-                } else {
-                    store.settings.fontChoice = font
-                }
                 activePopup = nil
+                DispatchQueue.main.async {
+                    if isSubtitle {
+                        store.settings.subtitleFontChoice = font
+                    } else {
+                        store.settings.fontChoice = font
+                    }
+                }
             } label: {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 14) {
                         Image(systemName: selected
                               ? "checkmark.circle.fill" : "circle")
                             .foregroundColor(selected
-                                             ? store.palette.accent
+                                             ? Color.white.opacity(0.85)
                                              : store.palette.secondaryText)
                         Text(font.label)
                             .font(scaledFont(SettingsMetrics.labelSize, weight: .bold))
@@ -3832,12 +3924,12 @@ extension SettingsView {
                     cornerRadius: SettingsMetrics.chipRadius,
                     opacity: 0.55,
                     tint: selected
-                        ? store.palette.accent.opacity(0.14) : nil,
+                        ? Color.white.opacity(0.14) : nil,
                     strokeColor: selected
-                        ? store.palette.accent : nil,
+                        ? Color.white.opacity(0.85) : nil,
                     strokeWidth: selected ? 3 : 1.5)
             }
-            .buttonStyle(WamdaFocusButtonStyle(
+            .buttonStyle(SettingsGlassFocusButtonStyle(
                 cornerRadius: SettingsMetrics.chipRadius, scale: 1.02))
             .prefersDefaultFocus(selected, in: popupFocusScope)
         }
@@ -3888,9 +3980,9 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     }
 }
 
-/// Side-list row: at least 72 high, label 30, tvOS focus
-/// scale + accent glow. Accent is cursor-only (ring + glow +
-/// soft fill); the text colour never flips.
+/// Side-list row: at least 72 high, label 30, frosted-glass
+/// focus (item 8) and no chevron (item 13); the text colour
+/// never flips.
 struct SettingsSectionLabel: View {
     @Environment(\.isFocused) private var isFocused
     let symbol: String
@@ -3910,11 +4002,6 @@ struct SettingsSectionLabel: View {
                 .font(isSelected || isFocused ? boldFont : regularFont)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
-            if isSelected {
-                Image(systemName: "chevron.backward")
-                    .font(.system(size: 20, weight: .bold))
-                    .opacity(0.8)
-            }
         }
         .foregroundColor(textColor)
         .padding(.horizontal, 22)
@@ -3922,31 +4009,84 @@ struct SettingsSectionLabel: View {
         .frame(maxWidth: .infinity,
                minHeight: SettingsMetrics.sectionRowMinHeight,
                alignment: .leading)
+        // Frosted glass focus (item 8): neutral white wash +
+        // hairline, never the orange accent ring/glow.
         .background(
             RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius,
                              style: .continuous)
-                .fill(isFocused ? accent.opacity(0.20)
-                      : (isSelected ? accent.opacity(0.12)
+                .fill(isFocused ? Color.white.opacity(0.18)
+                      : (isSelected ? Color.white.opacity(0.10)
                          : Color.clear))
                 .overlay(
                     RoundedRectangle(
                         cornerRadius: SettingsMetrics.cardRadius,
                         style: .continuous)
-                        .stroke(isFocused ? accent : Color.clear,
-                                lineWidth: 4)))
-        .shadow(color: isFocused ? accent.opacity(0.75) : .clear,
+                        .stroke(isFocused
+                                ? Color.white.opacity(0.85)
+                                : Color.white.opacity(0.10),
+                                lineWidth: isFocused ? 3 : 1)))
+        .shadow(color: isFocused ? Color.black.opacity(0.45) : .clear,
                 radius: 18, y: 4)
         .scaleEffect(isFocused ? 1.03 : 1.0)
         .animation(.easeOut(duration: 0.18), value: isFocused)
     }
 }
 
+/// Settings-only focus treatment (item 8): frosted glass —
+/// a neutral white hairline ring + soft shadow + the same
+/// subtle scale, with NO orange/accent ring or glow anywhere
+/// in Settings. Replaces the app-wide accent-ring style for
+/// every Settings control; the rest of the app is untouched.
+private struct SettingsGlassFocusButtonStyle: ButtonStyle {
+    var cornerRadius: CGFloat = 20
+    var scale: CGFloat = 1.03
+    /// Sidebar rows draw their own glass background; they opt
+    /// out of the ring so focus never double-draws.
+    var ring: Bool = true
+
+    func makeBody(configuration: Configuration) -> some View {
+        GlassBody(configuration: configuration,
+                  cornerRadius: cornerRadius, scale: scale,
+                  ring: ring)
+    }
+
+    private struct GlassBody: View {
+        @Environment(\.isFocused) private var isFocused
+        @Environment(\.isEnabled) private var isEnabled
+        let configuration: ButtonStyleConfiguration
+        let cornerRadius: CGFloat
+        let scale: CGFloat
+        let ring: Bool
+
+        var body: some View {
+            configuration.label
+                .focusEffectDisabled()
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius,
+                                     style: .continuous)
+                        .stroke(Color.white.opacity(0.85),
+                                lineWidth: ring && isFocused ? 3 : 0))
+                .shadow(color: isFocused
+                        ? Color.black.opacity(0.45) : .clear,
+                        radius: 18, y: 6)
+                .scaleEffect(configuration.isPressed
+                             ? 0.98
+                             : (isFocused ? max(scale, 1.0) : 1))
+                .opacity(isEnabled ? 1 : 0.45)
+                .animation(.easeOut(duration: 0.18), value: isFocused)
+                .animation(.easeOut(duration: 0.12),
+                           value: configuration.isPressed)
+        }
+    }
+}
+
 /// The one chip style for plain Settings buttons (OK / confirm
 /// / test / delete / import...): value-size semibold label,
-/// 64 minimum height, chip radius, focus = 1.03 scale + accent
-/// ring, never the tvOS white highlight. Buttons with their
-/// own label geometry (value chips, cards, popup choices)
-/// keep their explicit WamdaFocusButtonStyle.
+/// 64 minimum height, chip radius, focus = 1.03 scale +
+/// neutral glass ring (item 8), never the tvOS white
+/// highlight or the orange accent. Buttons with their own
+/// label geometry (value chips, cards, popup choices) keep
+/// their explicit SettingsGlassFocusButtonStyle.
 private struct SettingsChipButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         ChipBody(configuration: configuration)
@@ -3978,13 +4118,10 @@ private struct SettingsChipButtonStyle: ButtonStyle {
                     RoundedRectangle(
                         cornerRadius: SettingsMetrics.chipRadius,
                         style: .continuous)
-                        .stroke(store.palette.focusRingColor,
-                                lineWidth: isFocused
-                                    ? store.palette.focusBorderWidth
-                                    : 0))
+                        .stroke(Color.white.opacity(0.85),
+                                lineWidth: isFocused ? 3 : 0))
                 .shadow(color: isFocused
-                        ? store.palette.focusGlowColor.opacity(0.35)
-                        : .clear,
+                        ? Color.black.opacity(0.45) : .clear,
                         radius: 18, y: 6)
                 .scaleEffect(configuration.isPressed
                              ? 0.98 : (isFocused ? 1.03 : 1))

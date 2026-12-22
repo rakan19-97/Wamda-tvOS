@@ -63,7 +63,7 @@ struct CalendarView: View {
                         VStack(alignment: .leading, spacing: 16) {
                             Text(group.title)
                                 .font(.system(size: 36, weight: .bold))
-                                .foregroundColor(store.palette.accent)
+                                .foregroundColor(Color.white)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.75)
                             ForEach(group.entries) { entry in
@@ -98,7 +98,7 @@ struct CalendarView: View {
         HStack(alignment: .top, spacing: 20) {
             Image(systemName: symbol)
                 .font(.system(size: 34, weight: .semibold))
-                .foregroundColor(store.palette.accent)
+                .foregroundColor(Color.white)
             Text(text)
                 .font(.system(size: 27))
                 .foregroundColor(store.palette.primaryText)
@@ -287,7 +287,7 @@ struct StatsView: View {
                                 value: topGenres.first.map {
                                     genre.hours / max($0.hours, 0.01)
                                 } ?? 0)
-                                .tint(store.palette.accent)
+                                .tint(Color.white)
                                 .frame(maxWidth: .infinity)
                             Text(String(format: "%.1f h", genre.hours))
                                 .font(.system(size: 28))
@@ -302,7 +302,7 @@ struct StatsView: View {
                         .frostedGlass(cornerRadius: 24)
                         .cardFocusScale(
                             cornerRadius: 24,
-                            ringColor: store.palette.accent)
+                            ringColor: Color.white)
                     }
                 }
 
@@ -379,7 +379,7 @@ struct StatsView: View {
     private func sectionTitle(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 38, weight: .bold))
-            .foregroundColor(store.palette.accent)
+            .foregroundColor(Color.white)
             .lineLimit(1)
             .minimumScaleFactor(0.75)
     }
@@ -390,7 +390,7 @@ struct StatsView: View {
             Text(value)
                 .font(.system(size: 68, weight: .bold,
                               design: .rounded))
-                .foregroundColor(store.palette.accent)
+                .foregroundColor(Color.white)
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
             Text(title)
@@ -403,7 +403,7 @@ struct StatsView: View {
         .padding(28)
         .frostedGlass(cornerRadius: 24)
         .cardFocusScale(cornerRadius: 24,
-                        ringColor: store.palette.accent)
+                        ringColor: Color.white)
     }
 }
 

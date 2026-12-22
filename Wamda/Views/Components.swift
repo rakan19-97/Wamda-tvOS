@@ -33,8 +33,9 @@ enum WamdaTypography {
 /// of per-view magic numbers drifting apart. Content sits
 /// 90pt from each side (plus any overlay-sidebar clearance the
 /// caller adds) and 60pt top/bottom; the standard portrait
-/// poster is 260x390 and the focused landscape morph widens
-/// at that same height. Body text never goes below 27,
+/// poster is 260x390; a focused poster never morphs or
+/// crops (item 3) — it only scales with a glass border.
+/// Body text never goes below 27,
 /// captions never below 23, chips/buttons are at least 56 tall.
 enum WamdaMetrics {
     static let sideMargin: CGFloat = 90
@@ -60,8 +61,7 @@ enum WamdaMetrics {
 
     /// Card width in rows AND grids (one geometry everywhere).
     /// Landscape shape keeps the old 1.5x width so a landscape
-    /// row still shows several titles; only the focus morph
-    /// widens at full portrait height.
+    /// row still shows several titles.
     static func posterWidth(
         _ settings: CustomizationSettings) -> CGFloat {
         let portrait = portraitWidth(settings)
@@ -199,13 +199,13 @@ struct ProfileAvatarView: View {
     }
 }
 
-// MARK: - Focus (single-colour cursor, no auto-zoom jumps)
+// MARK: - Focus (frosted snowy glass, item 8)
 //
 // tvOS `.buttonStyle(.card)` scales the whole card AND adds its own
 // shadow/highlight; combined with our poster shadow/border that read
-// as a double cursor with a zoom jump. Every focusable card/button in
-// Home/Discover now uses this one style instead: a subtle, consistent
-// 1.05 scale plus ONE accent ring. Nothing else changes colour.
+// as a double cursor with a zoom jump. This style instead: subtle
+// scale + translucent white glass border/glow. NEVER the orange
+// accent (palette.focusRingColor) — that was item 8's complaint.
 
 struct WamdaFocusButtonStyle: ButtonStyle {
     var cornerRadius: CGFloat = 22
@@ -245,14 +245,28 @@ struct WamdaFocusButtonStyle: ButtonStyle {
                     RoundedRectangle(
                         cornerRadius: max(cornerRadius - ringInset, 0),
                         style: .continuous)
-                        .stroke(store.palette.focusRingColor,
-                                lineWidth: isFocused
-                                    ? store.palette.focusBorderWidth
-                                    : 0)
+                        .fill(Color.white.opacity(
+                            isFocused ? 0.08 : 0))
+                        .overlay(
+                            RoundedRectangle(
+                                cornerRadius: max(
+                                    cornerRadius - ringInset, 0),
+                                style: .continuous)
+                                .stroke(
+                                    LinearGradient(
+                                        colors: [
+                                            Color.white.opacity(
+                                                isFocused
+                                                    ? 0.95 : 0),
+                                            Color.white.opacity(
+                                                isFocused
+                                                    ? 0.45 : 0)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing),
+                                    lineWidth: isFocused ? 3 : 0))
                         .padding(ringInset))
                 .shadow(color: isFocused
-                        ? store.palette.focusGlowColor.opacity(0.35)
-                        : .clear,
+                        ? Color.white.opacity(0.35) : .clear,
                         radius: 18, y: 6)
                 .scaleEffect(configuration.isPressed
                              ? 0.98 : (isFocused ? focusedScale : 1))
@@ -265,50 +279,25 @@ struct WamdaFocusButtonStyle: ButtonStyle {
     }
 }
 
-/// Theme-character background (item 10): each theme gets its own
-/// treatment, not just a palette swap — OLED is true black with
-/// no wash, Glass layers translucent light over a diagonal
-/// gradient, Cinematic is a warm evening vignette, Dark is a
-/// quiet navy gradient. The accent never tints the background;
-/// it is reserved for the focus cursor.
+/// Whole-app background (item 18): elegant black by
+/// default on every screen, whatever theme/accent the
+/// profile carries — a whisper of white light at the top
+/// and a soft vignette, nothing coloured. (Theme choice
+/// still drives surfaces/cards elsewhere; the backdrop
+/// itself is always this black.)
 struct ThemedBackgroundView: View {
     @EnvironmentObject private var store: AppStore
 
     var body: some View {
         ZStack {
+            Color.black
+            RadialGradient(
+                colors: [Color.white.opacity(0.055), .clear],
+                center: .top,
+                startRadius: 40, endRadius: 1150)
             LinearGradient(
-                colors: store.palette.backgroundGradient,
-                startPoint: .topLeading, endPoint: .bottomTrailing)
-            switch store.palette.theme {
-            case .oledBlack:
-                Color.black
-            case .glass:
-                RadialGradient(
-                    colors: [Color.white.opacity(0.14), .clear],
-                    center: .topLeading,
-                    startRadius: 40, endRadius: 1100)
-                LinearGradient(
-                    colors: [Color.white.opacity(0.06), .clear,
-                             Color.black.opacity(0.35)],
-                    startPoint: .top, endPoint: .bottom)
-            case .cinematic:
-                RadialGradient(
-                    colors: [Color(red: 0.35, green: 0.18,
-                                   blue: 0.06).opacity(0.55),
-                             .clear],
-                    center: .top, startRadius: 60, endRadius: 1250)
-                LinearGradient(
-                    colors: [.clear, Color.black.opacity(0.55)],
-                    startPoint: .center, endPoint: .bottom)
-            case .dark:
-                RadialGradient(
-                    colors: [Color.white.opacity(0.05), .clear],
-                    center: .topTrailing,
-                    startRadius: 60, endRadius: 1150)
-                LinearGradient(
-                    colors: [.clear, Color.black.opacity(0.45)],
-                    startPoint: .center, endPoint: .bottom)
-            }
+                colors: [.clear, Color.black.opacity(0.55)],
+                startPoint: .center, endPoint: .bottom)
         }
         .ignoresSafeArea()
     }
@@ -352,6 +341,9 @@ struct PosterImage: View {
     /// its card is focused). Flipping back to false keeps any
     /// already-loaded image for the fade-out / next focus.
     var loadsArtwork: Bool = true
+    /// .fit shows the WHOLE image uncropped (poster cards,
+    /// item 3); .fill (default) covers full-bleed backdrops.
+    var contentMode: ContentMode = .fill
 
     @State private var image: UIImage?
     /// Task key the current `image` belongs to, so a recycled cell
@@ -380,13 +372,17 @@ struct PosterImage: View {
 
     var body: some View {
         ZStack {
-            if showsPlaceholder {
+            // Placeholder only until artwork lands: with
+            // .fit posters it must not peek out around the
+            // uncropped image, and dropping it saves overdraw.
+            if showsPlaceholder,
+               image == nil || loadedKey != taskKey {
                 placeholder
             }
             if let image, loadedKey == taskKey {
                 Image(uiImage: image)
                     .resizable()
-                    .scaledToFill()
+                    .aspectRatio(contentMode: contentMode)
                     .transition(.opacity)
             }
         }
@@ -447,8 +443,8 @@ struct PosterImage: View {
     private var placeholder: some View {
         ZStack {
             LinearGradient(
-                colors: [store.palette.surface,
-                         store.palette.background,
+                colors: [Color.white.opacity(0.10),
+                         Color.black,
                          Color.black],
                 startPoint: .topLeading, endPoint: .bottomTrailing)
             VStack(spacing: 12) {
@@ -478,17 +474,12 @@ struct PosterImage: View {
 /// `showDurationBadge` all default false in Settings.swift; existing
 /// installs that saved them on can switch them off in Layout).
 ///
-/// Focused-poster morph (`morphsOnFocus`, set by PosterRow only —
-/// grids keep fixed cells): a focused portrait card widens into a
-/// landscape tile while its HEIGHT stays put, so the row height,
-/// title position, and vertical focus geometry never move; only
-/// the width animates and the stack shifts the right-hand
-/// neighbours along. The backdrop crossfades in over the poster
-/// (poster stays visible, centre-cropped, while it loads and when
-/// there is no backdrop). Identity is untouched — same view, same
-/// focus binding — so focus cannot be lost to the morph. No morph
-/// under Reduce Motion or when the shape setting is already
-/// landscape.
+/// Focused poster (item 3): NO morph to landscape, NO crop.
+/// The card keeps its exact portrait geometry and the whole
+/// poster stays visible (aspect-fit); focus only scales it
+/// (button style) and lights the snowy-glass border/glow
+/// (item 8). `morphsOnFocus` is kept for call-site
+/// compatibility and deliberately ignored.
 struct PosterCard: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.isFocused) private var isFocused
@@ -507,23 +498,10 @@ struct PosterCard: View {
     private var height: CGFloat {
         WamdaMetrics.posterHeight(store.settings)
     }
-    /// Focused landscape width: 2.4x the portrait width at the
-    /// same height (~1.6 aspect, backdrop lightly side-cropped).
-    /// A full 16:9 would be 2.67x and shove neighbours/scroll
-    /// further for little gain.
-    private var expandedWidth: CGFloat { baseWidth * 2.4 }
-    private var isExpanded: Bool {
-        morphsOnFocus && isFocused && !reduceMotion
-            && store.settings.posterShape == .portrait
-    }
-    private var currentWidth: CGFloat {
-        isExpanded ? expandedWidth : baseWidth
-    }
-    /// Decode cap is CONSTANT across the morph: deriving it from
-    /// the animating width would change PosterImage's task key
-    /// mid-animation, restart the load, and blank the artwork.
+    /// Fixed geometry, focused or not (item 3).
+    private var currentWidth: CGFloat { baseWidth }
     private var artworkMaxPixelSize: CGFloat {
-        max(morphsOnFocus ? expandedWidth : baseWidth, height) * 2
+        max(baseWidth, height) * 2
     }
     /// Per-theme card treatment: Glass cards get a brighter
     /// glass edge and soft lift, OLED cards stay flat on true
@@ -566,41 +544,21 @@ struct PosterCard: View {
                     title: meta.name,
                     fallbackURLString: store.settings.posterShape
                         == .landscape ? meta.poster : meta.background,
-                    maxPixelSize: artworkMaxPixelSize
+                    maxPixelSize: artworkMaxPixelSize,
+                    // Whole poster, never cropped (item 3).
+                    contentMode: .fit
                 )
                 .frame(width: currentWidth, height: height)
-
-                // Backdrop layer: stays mounted (so its frame
-                // animates with the card instead of snapping to
-                // full width on insertion) but only LOADS while
-                // expanded — rows don't pay backdrop downloads for
-                // unfocused cards. Fades in over the cropped
-                // poster, back out as the card narrows. No
-                // backdrop in the metadata = the cropped poster
-                // is the expanded artwork.
-                if morphsOnFocus, meta.background != nil,
-                   store.settings.posterShape == .portrait {
-                    PosterImage(
-                        urlString: meta.background,
-                        kind: .backdrop,
-                        fallbackURLString: meta.poster,
-                        maxPixelSize: artworkMaxPixelSize,
-                        showsPlaceholder: false,
-                        loadsArtwork: isExpanded
-                    )
-                    .frame(width: currentWidth, height: height)
-                    .opacity(isExpanded ? 1 : 0)
-                    .accessibilityHidden(true)
-                }
             }
+            // Black behind the aspect-fit poster so any
+            // letterbox sliver reads as part of the card.
+            .background(Color.black)
             .frame(width: currentWidth, height: height)
             .clipShape(RoundedRectangle(
                 cornerRadius: store.palette.cardCornerRadius,
                 style: .continuous))
             // Focus shine: a soft light sheen sweeps across
-            // the focused poster (see PosterShineSweep). Width
-            // tracks the morph so the sweep stays clipped to the
-            // card at every intermediate size.
+            // the focused poster (see PosterShineSweep).
             .overlay {
                 if isFocused && !reduceMotion {
                     PosterShineSweep(width: currentWidth,
@@ -612,14 +570,27 @@ struct PosterCard: View {
                 RoundedRectangle(
                     cornerRadius: store.palette.cardCornerRadius,
                     style: .continuous)
-                    .stroke(Color.white.opacity(cardBorderOpacity),
-                            lineWidth: 1))
+                    .stroke(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(
+                                    isFocused ? 0.95
+                                        : cardBorderOpacity),
+                                Color.white.opacity(
+                                    isFocused ? 0.45
+                                        : cardBorderOpacity)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing),
+                        lineWidth: isFocused ? 3 : 1))
             .overlay(alignment: .topLeading) {
                 badges
                     .padding(10)
             }
-            .shadow(color: .black.opacity(cardShadowOpacity),
-                    radius: cardShadowRadius, y: 8)
+            .shadow(color: isFocused
+                    ? Color.white.opacity(0.35)
+                    : .black.opacity(cardShadowOpacity),
+                    radius: isFocused ? 20 : cardShadowRadius,
+                    y: 8)
             if showPosterTitle {
                 // Complete titles: wrap to two lines, never clip a
                 // word in half; fixed two-line height keeps rows even.
@@ -631,20 +602,13 @@ struct PosterCard: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
                     .foregroundColor(store.palette.primaryText)
-                    // Title keeps the portrait width during the
-                    // morph: animating it would re-wrap the text
-                    // every frame.
+                    // Title keeps the portrait width.
                     .frame(width: baseWidth,
                            height: 76 * min(store.settings.textScale, 1.6),
                            alignment: .topLeading)
             }
         }
-        // The morph: width (and the backdrop fade) animate on
-        // focus change; the stack re-layouts each frame, so
-        // neighbours glide instead of jumping. Moving focus to
-        // the next card shrinks this one and widens that one in
-        // the same 0.32 s, keeping total row width ~constant.
-        .animation(.easeInOut(duration: 0.32), value: isExpanded)
+        .animation(.easeOut(duration: 0.18), value: isFocused)
         .environment(\.layoutDirection,
                      store.settings.language.layoutDirection)
         .accessibilityLabel(meta.name)
@@ -792,7 +756,7 @@ struct PosterRow: View {
         VStack(alignment: .leading, spacing: 24) {
             HStack(spacing: 14) {
                 RoundedRectangle(cornerRadius: 3)
-                    .fill(store.palette.accent)
+                    .fill(Color.white.opacity(0.9))
                     .frame(width: 8, height: 44)
                 Text(title)
                     .font(WamdaTypography.font(
@@ -849,21 +813,21 @@ struct PosterRow: View {
                             if meta.id == items.first?.id,
                                let firstItemFocus {
                                 NavigationLink(value: meta) {
-                                    PosterCard(meta: meta,
-                                               morphsOnFocus: true)
+                                    PosterCard(meta: meta)
                                 }
-                                .buttonStyle(WamdaFocusButtonStyle(
-                                    cornerRadius: store.palette
-                                        .cardCornerRadius))
+                                .buttonStyle(
+                                    WamdaScaleFocusButtonStyle(
+                                        scale: 1.06,
+                                        glassBorder: false))
                                 .focused(firstItemFocus)
                             } else {
                                 NavigationLink(value: meta) {
-                                    PosterCard(meta: meta,
-                                               morphsOnFocus: true)
+                                    PosterCard(meta: meta)
                                 }
-                                .buttonStyle(WamdaFocusButtonStyle(
-                                    cornerRadius: store.palette
-                                        .cardCornerRadius))
+                                .buttonStyle(
+                                    WamdaScaleFocusButtonStyle(
+                                        scale: 1.06,
+                                        glassBorder: false))
                                 .focused($focusedID, equals: meta.id)
                             }
                         }
@@ -878,7 +842,7 @@ struct PosterRow: View {
                              + (isRTL ? 0 : leadingChromeInset))
                     .padding(.trailing, WamdaMetrics.sideMargin
                              + (isRTL ? leadingChromeInset : 0))
-                    // Room for the focus ring + subtle scale so the
+                    // Room for the glass glow + subtle scale so the
                     // focused poster is never clipped by the row.
                     .padding(.vertical, 16)
                 }
@@ -932,7 +896,7 @@ struct PosterRow: View {
                 where: { $0.id == focusedID }) else { return }
         let quality = store.settings.posterQuality
         let landscape = store.settings.posterShape == .landscape
-        let cap = max(WamdaMetrics.posterWidth(store.settings) * 2.4,
+        let cap = max(WamdaMetrics.posterWidth(store.settings),
                       WamdaMetrics.posterHeight(store.settings)) * 2
         for meta in items[index..<min(index + 7, items.count)] {
             let raw = landscape
@@ -1150,7 +1114,7 @@ struct ScreensaverPostersView: View {
             if slides.isEmpty {
                 // Nothing loaded yet: quiet gradient + name, no icon.
                 LinearGradient(
-                    colors: [store.palette.background,
+                    colors: [Color.white.opacity(0.06),
                              Color.black],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing)
@@ -1239,8 +1203,7 @@ struct ScreensaverPostersView: View {
 // قائمتي nav item, which pulses on arrival. Removal is a subtle
 // fade/shrink in place — no flight, no pulse. The overlay is
 // mounted by RootView above the NavigationStack, so it plays
-// over pushed detail pages too (where the chrome itself is
-// covered; the arrival ring drawn here still shows the target).
+// over pushed detail pages too.
 // Fully non-blocking: hit-testing off, no focusable content, and
 // the underlying toggle has already applied before it starts.
 //
@@ -1341,9 +1304,6 @@ private struct MyListFlightThumbnail: View {
     @State private var center: CGPoint?
     @State private var scale: CGFloat = 1
     @State private var opacity: Double = 0
-    @State private var rotation: Double = 0
-    @State private var ringScale: CGFloat = 0.5
-    @State private var ringOpacity: Double = 0
 
     private var startCenter: CGPoint {
         if let from = event.from {
@@ -1353,41 +1313,34 @@ private struct MyListFlightThumbnail: View {
                        y: screenSize.height / 2)
     }
 
-    /// Thumbnail size: the source poster's width, clamped so a
-    /// detail-page poster doesn't launch a billboard and a small
-    /// grid card still reads clearly.
+    /// Thumbnail size (item 6, lightened): deliberately
+    /// small — a big decoded poster + shadow + rotation was
+    /// the lag. Half the old clamp, no rotation, one cheap
+    /// shadow, shorter flight.
     private var thumbSize: CGSize {
-        let width = min(max(event.from?.width ?? 220, 130), 260)
+        let width = min(max((event.from?.width ?? 220) * 0.55,
+                            90), 150)
         return CGSize(width: width, height: width * 1.5)
     }
 
     var body: some View {
-        ZStack {
-            PosterImage(urlString: event.poster, title: event.title,
-                        maxPixelSize: 520)
-                .frame(width: thumbSize.width,
-                       height: thumbSize.height)
-                .clipShape(RoundedRectangle(cornerRadius: 16,
-                                            style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16,
-                                     style: .continuous)
-                        .stroke(Color.white.opacity(0.25),
-                                lineWidth: 1))
-                .shadow(color: .black.opacity(0.5),
-                        radius: 18, y: 10)
-                .scaleEffect(scale)
-                .rotationEffect(.degrees(rotation))
-                .opacity(opacity)
-                .position(center ?? startCenter)
-            // Arrival ring around the قائمتي nav item.
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(store.palette.accent, lineWidth: 4)
-                .frame(width: 170, height: 86)
-                .scaleEffect(ringScale)
-                .opacity(ringOpacity)
-                .position(target)
-        }
+        PosterImage(urlString: event.poster, title: event.title,
+                    maxPixelSize: 300,
+                    contentMode: .fit)
+            .frame(width: thumbSize.width,
+                   height: thumbSize.height)
+            .clipShape(RoundedRectangle(cornerRadius: 12,
+                                        style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12,
+                                 style: .continuous)
+                    .stroke(Color.white.opacity(0.35),
+                            lineWidth: 1))
+            .shadow(color: .black.opacity(0.4),
+                    radius: 6, y: 3)
+            .scaleEffect(scale)
+            .opacity(opacity)
+            .position(center ?? startCenter)
         .task { await run() }
     }
 
@@ -1400,22 +1353,16 @@ private struct MyListFlightThumbnail: View {
             } else {
                 center = startCenter
                 opacity = 1
-                // Brief pop so the eye catches the thumbnail
-                // lifting off the source poster, then fly.
-                withAnimation(.easeOut(duration: 0.14)) {
-                    scale = 1.06
-                }
-                try? await Task.sleep(nanoseconds: 150_000_000)
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeInOut(duration: 0.72)) {
+                // Straight into the flight (no pop phase):
+                // 0.45 s total, fading at the end.
+                withAnimation(.easeInOut(duration: 0.45)) {
                     center = target
-                    scale = 0.16
-                    rotation = -5
+                    scale = 0.22
                 }
-                withAnimation(.easeIn(duration: 0.3).delay(0.48)) {
+                withAnimation(.easeIn(duration: 0.18).delay(0.30)) {
                     opacity = 0
                 }
-                try? await Task.sleep(nanoseconds: 720_000_000)
+                try? await Task.sleep(nanoseconds: 450_000_000)
                 guard !Task.isCancelled else { return }
                 await pulse()
             }
@@ -1423,7 +1370,7 @@ private struct MyListFlightThumbnail: View {
             // Removal: subtle fade/shrink where the poster is.
             center = startCenter
             opacity = 0.95
-            let duration = reduceMotion ? 0.2 : 0.45
+            let duration = reduceMotion ? 0.15 : 0.30
             withAnimation(.easeOut(duration: duration)) {
                 scale = 0.92
                 opacity = 0
@@ -1437,17 +1384,12 @@ private struct MyListFlightThumbnail: View {
         }
     }
 
-    /// Highlight pulse on arrival: ring expands/fades here, and
-    /// the nav item itself pulses via `myListPulseCount`.
+    /// Arrival pulse: the قائمتي nav item itself pulses via
+    /// `myListPulseCount` (RootView). The old expanding
+    /// orange ring is gone (items 6 + 8).
     @MainActor
     private func pulse() async {
         store.myListPulseCount += 1
-        ringScale = 0.55
-        ringOpacity = 0.95
-        withAnimation(.easeOut(duration: 0.5)) {
-            ringScale = 1.55
-            ringOpacity = 0
-        }
-        try? await Task.sleep(nanoseconds: 520_000_000)
+        try? await Task.sleep(nanoseconds: 200_000_000)
     }
 }

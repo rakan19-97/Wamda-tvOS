@@ -603,10 +603,12 @@ struct CustomizationSettings: Codable, Hashable {
     /// Scaled point size for layout that must grow with the text
     /// (row heights, icon frames) without changing the font.
     func scaledSize(_ size: CGFloat) -> CGFloat { size * textScale }
-    /// Subtitle font at a scaled size (subtitle font choice).
+    /// Subtitle font at a scaled size (subtitle font choice x
+    /// numeric subtitle size x text size).
     func scaledSubtitleFont(size: CGFloat,
                             weight: Font.Weight = .semibold) -> Font {
-        subtitleFontChoice.font(size: size * textScale, weight: weight)
+        subtitleFontChoice.font(
+            size: size * textScale * subtitleScale, weight: weight)
     }
     /// Nearest legacy step for a percent value.
     static func nearestTextSize(percent: Int) -> TextSizeChoice {
@@ -631,7 +633,18 @@ struct CustomizationSettings: Codable, Hashable {
     var hideSpoilers: Bool = true
 
     // Subtitles
+    /// Legacy 3-step subtitle size, kept in sync (nearest step)
+    /// for the player build that still reads `subtitleSize.scale`.
     var subtitleSize: TextSizeChoice = .standard
+    /// Numeric subtitle size 30...200 (%) — the value Settings
+    /// edits with the remote arrows (item 15), replacing the old
+    /// 3-option picker. `subtitleScale` is what renderers should
+    /// multiply by; older saves migrate from `subtitleSize`
+    /// (small 90 / standard 100 / large 115) in the decoder.
+    var subtitleSizePercent: Int = 100
+    var subtitleScale: CGFloat {
+        CGFloat(min(max(subtitleSizePercent, 30), 200)) / 100.0
+    }
     var subtitleColorHex: String = "#FFFFFF"
     var subtitleBackground: Bool = true
     var subtitlePosition: SubtitlePosition = .bottom
@@ -823,6 +836,17 @@ struct CustomizationSettings: Codable, Hashable {
         detailLayout = c.tolerant(DetailLayout.self, forKey: .detailLayout, default: d.detailLayout)
         hideSpoilers = c.tolerant(Bool.self, forKey: .hideSpoilers, default: d.hideSpoilers)
         subtitleSize = c.tolerant(TextSizeChoice.self, forKey: .subtitleSize, default: d.subtitleSize)
+        // Percent migrates from the legacy 3-step size when absent
+        // (item 15), exactly like textSizePercent above.
+        subtitleSizePercent = min(max(
+            c.tolerant(Int.self, forKey: .subtitleSizePercent,
+                       default: Int((subtitleSize.scale * 100).rounded())),
+            30), 200)
+        // Keep the legacy step aligned with the percent so a
+        // player still reading `subtitleSize.scale` and an older
+        // build reading this save both stay close to the choice.
+        subtitleSize = CustomizationSettings.nearestTextSize(
+            percent: subtitleSizePercent)
         subtitleColorHex = c.tolerant(String.self, forKey: .subtitleColorHex, default: d.subtitleColorHex)
         subtitleBackground = c.tolerant(Bool.self, forKey: .subtitleBackground, default: d.subtitleBackground)
         subtitlePosition = c.tolerant(SubtitlePosition.self, forKey: .subtitlePosition, default: d.subtitlePosition)

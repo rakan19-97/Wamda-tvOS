@@ -61,9 +61,102 @@ struct AddonManifest: Codable, Hashable {
     var types: [String]?
     var catalogs: [AddonCatalog]?
     var resources: [AddonResource]?
+    /// Declared configuration fields (Stremio manifest `config`).
+    /// A `language`-keyed entry with options is how some add-ons
+    /// declare the language values they accept (item 21).
+    var config: [ConfigEntry]?
+
+    struct ConfigEntry: Codable, Hashable {
+        var key: String?
+        var title: String?
+        var type: String?
+        var options: [String]?
+    }
 
     func resource(named name: String) -> AddonResource? {
         resources?.first { $0.name == name }
+    }
+
+    /// The language value this add-on declares it accepts for
+    /// `preferred` (e.g. "ar"), or nil when it declares no
+    /// language surface at all. Sources, in order: the catalog's
+    /// `language` extra options, any catalog's language extra,
+    /// then a manifest `config` language entry. Option spelling
+    /// varies wildly ("ar", "ar-SA", "ara", "Arabic", "العربية"),
+    /// so matching is by language family, and the add-on's own
+    /// spelling is what gets sent back (item 21).
+    func declaredLanguageValue(preferred: String,
+                               catalogType: String? = nil,
+                               catalogID: String? = nil) -> String? {
+        var optionSets: [[String]] = []
+        if let catalogType, let catalogID,
+           let catalog = catalogs?.first(where: {
+               $0.type == catalogType && $0.id == catalogID
+           }),
+           let extra = catalog.extra?.first(where: {
+               $0.name == "language"
+           }) {
+            optionSets.append(extra.options ?? [])
+        }
+        for catalog in catalogs ?? [] {
+            if let extra = catalog.extra?.first(where: {
+                $0.name == "language"
+            }) {
+                optionSets.append(extra.options ?? [])
+            }
+        }
+        for entry in config ?? []
+        where (entry.key ?? "").lowercased() == "language"
+            || (entry.title ?? "").lowercased() == "language" {
+            optionSets.append(entry.options ?? [])
+        }
+        guard !optionSets.isEmpty else { return nil }
+        for options in optionSets {
+            if let match = Self.matchLanguageOption(
+                preferred, in: options) {
+                return match
+            }
+        }
+        // Declared a language surface but with no usable options
+        // list (free-form): the preferred code itself is the
+        // protocol value to send.
+        if optionSets.contains(where: { $0.isEmpty }) {
+            return preferred
+        }
+        return nil
+    }
+
+    /// Whether the manifest declares any language surface
+    /// (catalog extra or config entry) at all.
+    var declaresLanguage: Bool {
+        declaredLanguageValue(preferred: "ar") != nil
+            || (catalogs ?? []).contains {
+                $0.extra?.contains { $0.name == "language" } ?? false
+            }
+            || (config ?? []).contains {
+                ($0.key ?? "").lowercased() == "language"
+            }
+    }
+
+    private static func matchLanguageOption(
+        _ preferred: String, in options: [String]) -> String? {
+        let want = preferred.lowercased()
+        let aliases: [String: [String]] = [
+            "ar": ["ar", "ara", "arabic", "العربية", "عربي"],
+            "en": ["en", "eng", "english"]
+        ]
+        let wanted = aliases[want] ?? [want]
+        for option in options {
+            let value = option.trimmingCharacters(
+                in: .whitespaces).lowercased()
+            if wanted.contains(value) { return option }
+            // Regional variants: ar-SA / ar_EG / en-US...
+            let base = value.split(
+                whereSeparator: { $0 == "-" || $0 == "_" })
+                .first.map(String.init) ?? value
+            if wanted.contains(base) { return option }
+        }
+        return nil
     }
 }
 
@@ -118,6 +211,8 @@ struct MetaPreview: Codable, Identifiable, Hashable {
         case id, type, name, poster, background, logo, description
         case releaseInfo, year, imdbRating, runtime, genres, certification
         case imdbID = "imdb_id"
+        // Decode-only alternates some add-ons use.
+        case overview, synopsis, title
     }
 
     var resolvedIMDbID: String? {
@@ -187,6 +282,12 @@ struct MetaDetail: Codable, Hashable {
     /// FlexibleStringList accepts both (name field).
     var cast: FlexibleStringList?
     var director: FlexibleStringList?
+    /// Cast/crew with roles + photos when the add-on sends them
+    /// (item 21). Parsed tolerantly from `cast`/`director`
+    /// objects, `credits.cast/crew`, and Stremio's
+    /// `app_extras.cast/directors` — the old name-only list
+    /// silently dropped every photo those payloads carried.
+    var castCredits: [MetaCastCredit] = []
     /// Similar/recommended titles when the add-on provides them.
     var recommendations: [MetaPreview]?
     var certification: String?
@@ -201,8 +302,12 @@ struct MetaDetail: Codable, Hashable {
         case id, type, name, poster, background, logo, description
         case releaseInfo, year, imdbRating, runtime, genres, cast
         case director, recommendations, certification, status
-        case videos, trailerStreams
+        case videos, trailerStreams, castCredits
         case imdbID = "imdb_id"
+        // Decode-only alternate credit containers.
+        case credits
+        case appExtras = "app_extras"
+        case overview, synopsis, title
     }
 
     /// Best IMDb id for ratings lookups: explicit field, else a
@@ -371,6 +476,155 @@ struct FlexibleStringList: Codable, Hashable {
     }
 }
 
+/// One cast/crew member as parsed from add-on meta, with the
+/// photo/role fields add-ons actually send (item 21).
+struct MetaCastCredit: Codable, Hashable, Identifiable {
+    var name: String
+    var role: String?
+    var photoURL: String?
+    var isDirector: Bool = false
+    var id: String { name + "|" + (role ?? "") }
+
+    /// Tolerant credit-object shape: every spelling seen in the
+    /// wild for name / character / photo.
+    private struct RawCredit: Decodable {
+        var name: String?
+        var character: String?
+        var role: String?
+        var job: String?
+        var photo: String?
+        var profilePath: String?
+        var image: String?
+        var avatar: String?
+        var poster: String?
+        var photoURL: String?
+
+        enum CodingKeys: String, CodingKey {
+            case name, character, role, job, photo, image, avatar
+            case poster
+            case profilePath = "profile_path"
+            case photoURL = "photo_url"
+        }
+
+        var resolvedPhoto: String? {
+            MetaCastCredit.normalizedPhotoURL(
+                photo ?? photoURL ?? profilePath ?? image
+                    ?? avatar ?? poster)
+        }
+    }
+
+    private struct RawCredits: Decodable {
+        var cast: [RawCredit]?
+        var crew: [RawCredit]?
+    }
+
+    private struct RawAppExtras: Decodable {
+        var cast: [RawCredit]?
+        var directors: [RawCredit]?
+        var director: [RawCredit]?
+    }
+
+    /// Merge every credit container in a meta payload, richest
+    /// first (photo-bearing entries win per name), then fall
+    /// back to the plain name lists so nothing regresses.
+    static func parse(
+        from c: KeyedDecodingContainer<MetaDetail.CodingKeys>,
+        castNames: [String],
+        directorNames: [String]
+    ) -> [MetaCastCredit] {
+        var ordered: [MetaCastCredit] = []
+        func add(_ raw: RawCredit, isDirector: Bool) {
+            guard let name = raw.name?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty else { return }
+            let credit = MetaCastCredit(
+                name: name,
+                role: raw.character ?? raw.role ?? raw.job
+                    ?? (isDirector ? "إخراج" : nil),
+                photoURL: raw.resolvedPhoto,
+                isDirector: isDirector)
+            if let index = ordered.firstIndex(where: {
+                $0.name == name && $0.isDirector == isDirector
+            }) {
+                // Keep the richer entry (photo/role) per person.
+                if ordered[index].photoURL == nil {
+                    ordered[index].photoURL = credit.photoURL
+                }
+                if ordered[index].role == nil {
+                    ordered[index].role = credit.role
+                }
+            } else {
+                ordered.append(credit)
+            }
+        }
+        // Our own persisted form first (round-trip).
+        for credit in c.tolerantLossy([MetaCastCredit].self,
+                                      forKey: .castCredits) {
+            if !ordered.contains(where: {
+                $0.name == credit.name
+                    && $0.isDirector == credit.isDirector
+            }) {
+                ordered.append(credit)
+            }
+        }
+        if let extras = c.tolerantOptional(RawAppExtras.self,
+                                           forKey: .appExtras) {
+            for raw in extras.directors ?? extras.director ?? [] {
+                add(raw, isDirector: true)
+            }
+            for raw in extras.cast ?? [] { add(raw, isDirector: false) }
+        }
+        if let credits = c.tolerantOptional(RawCredits.self,
+                                            forKey: .credits) {
+            for raw in credits.crew ?? []
+            where (raw.job ?? "").lowercased() == "director" {
+                add(raw, isDirector: true)
+            }
+            for raw in credits.cast ?? [] { add(raw, isDirector: false) }
+        }
+        for raw in c.tolerantLossy([RawCredit].self, forKey: .cast) {
+            add(raw, isDirector: false)
+        }
+        for raw in c.tolerantLossy([RawCredit].self,
+                                   forKey: .director) {
+            add(raw, isDirector: true)
+        }
+        for name in directorNames
+        where !ordered.contains(where: {
+            $0.name == name && $0.isDirector
+        }) {
+            ordered.insert(
+                MetaCastCredit(name: name, role: "إخراج",
+                               photoURL: nil, isDirector: true),
+                at: min(ordered.filter(\.isDirector).count,
+                        ordered.count))
+        }
+        for name in castNames
+        where !ordered.contains(where: { $0.name == name }) {
+            ordered.append(MetaCastCredit(
+                name: name, role: nil, photoURL: nil,
+                isDirector: false))
+        }
+        return ordered
+    }
+
+    /// Absolute photo URL from the shapes add-ons send: full
+    /// URL, protocol-relative, or a TMDB profile path.
+    static func normalizedPhotoURL(_ raw: String?) -> String? {
+        guard let raw = raw?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        if raw.hasPrefix("http://") || raw.hasPrefix("https://") {
+            return raw
+        }
+        if raw.hasPrefix("//") { return "https:" + raw }
+        if raw.hasPrefix("/") {
+            return "https://image.tmdb.org/t/p/w185" + raw
+        }
+        return nil
+    }
+}
+
 /// One cast/crew member for the detail-page طاقم العمل row.
 /// Photos/roles come from TMDB credits when a token is available;
 /// add-on meta usually carries names only (honest placeholder then).
@@ -381,6 +635,14 @@ struct PersonCredit: Identifiable, Hashable {
     var tmdbPersonID: Int?
     var isDirector: Bool = false
     var id: String { name + "|" + (role ?? "") }
+}
+
+extension PersonCredit {
+    init(_ credit: MetaCastCredit) {
+        self.init(name: credit.name, role: credit.role,
+                  photoURL: credit.photoURL, tmdbPersonID: nil,
+                  isDirector: credit.isDirector)
+    }
 }
 
 /// Navigation target for a person's works page.
@@ -489,7 +751,7 @@ extension AddonCatalog.Extra {
 extension AddonManifest {
     private enum CodingKeys: String, CodingKey {
         case id, version, name, description, logo, types
-        case catalogs, resources
+        case catalogs, resources, config
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -506,6 +768,9 @@ extension AddonManifest {
         resources = c.contains(.resources)
             ? c.tolerantLossy([AddonResource].self, forKey: .resources)
             : nil
+        config = c.contains(.config)
+            ? c.tolerantLossy([ConfigEntry].self, forKey: .config)
+            : nil
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -517,6 +782,27 @@ extension AddonManifest {
         try c.encodeIfPresent(types, forKey: .types)
         try c.encodeIfPresent(catalogs, forKey: .catalogs)
         try c.encodeIfPresent(resources, forKey: .resources)
+        try c.encodeIfPresent(config, forKey: .config)
+    }
+}
+
+extension AddonManifest.ConfigEntry {
+    private enum CodingKeys: String, CodingKey {
+        case key, title, type, options
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        key = c.tolerantOptional(String.self, forKey: .key)
+        title = c.tolerantOptional(String.self, forKey: .title)
+        type = c.tolerantOptional(String.self, forKey: .type)
+        options = c.tolerantOptional([String].self, forKey: .options)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(key, forKey: .key)
+        try c.encodeIfPresent(title, forKey: .title)
+        try c.encodeIfPresent(type, forKey: .type)
+        try c.encodeIfPresent(options, forKey: .options)
     }
 }
 
@@ -547,12 +833,15 @@ extension MetaPreview {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = c.tolerant(String.self, forKey: .id, default: "")
         type = c.tolerant(String.self, forKey: .type, default: "movie")
-        name = c.tolerant(String.self, forKey: .name, default: "")
+        name = c.tolerantOptional(String.self, forKey: .name)
+            ?? c.tolerant(String.self, forKey: .title, default: "")
         poster = c.tolerantOptional(String.self, forKey: .poster)
         background = c.tolerantOptional(String.self, forKey: .background)
         logo = c.tolerantOptional(String.self, forKey: .logo)
         description = c.tolerantOptional(String.self,
                                          forKey: .description)
+            ?? c.tolerantOptional(String.self, forKey: .overview)
+            ?? c.tolerantOptional(String.self, forKey: .synopsis)
         releaseInfo = c.tolerantOptional(String.self,
                                          forKey: .releaseInfo)
         year = c.tolerantOptional(FlexibleInt.self, forKey: .year)
@@ -560,6 +849,8 @@ extension MetaPreview {
                                         forKey: .imdbRating)
         runtime = c.tolerantOptional(String.self, forKey: .runtime)
         genres = c.tolerantOptional([String].self, forKey: .genres)
+            ?? c.tolerantOptional(FlexibleStringList.self,
+                                  forKey: .genres)?.values
         certification = c.tolerantOptional(String.self,
                                            forKey: .certification)
         imdbID = c.tolerantOptional(String.self, forKey: .imdbID)
@@ -591,12 +882,15 @@ extension MetaDetail {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = c.tolerant(String.self, forKey: .id, default: "")
         type = c.tolerant(String.self, forKey: .type, default: "movie")
-        name = c.tolerant(String.self, forKey: .name, default: "")
+        name = c.tolerantOptional(String.self, forKey: .name)
+            ?? c.tolerant(String.self, forKey: .title, default: "")
         poster = c.tolerantOptional(String.self, forKey: .poster)
         background = c.tolerantOptional(String.self, forKey: .background)
         logo = c.tolerantOptional(String.self, forKey: .logo)
         description = c.tolerantOptional(String.self,
                                          forKey: .description)
+            ?? c.tolerantOptional(String.self, forKey: .overview)
+            ?? c.tolerantOptional(String.self, forKey: .synopsis)
         releaseInfo = c.tolerantOptional(String.self,
                                          forKey: .releaseInfo)
         year = c.tolerantOptional(FlexibleInt.self, forKey: .year)
@@ -604,6 +898,8 @@ extension MetaDetail {
                                         forKey: .imdbRating)
         runtime = c.tolerantOptional(String.self, forKey: .runtime)
         genres = c.tolerantOptional([String].self, forKey: .genres)
+            ?? c.tolerantOptional(FlexibleStringList.self,
+                                  forKey: .genres)?.values
         cast = c.tolerantOptional(FlexibleStringList.self, forKey: .cast)
         director = c.tolerantOptional(FlexibleStringList.self,
                                       forKey: .director)
@@ -619,6 +915,10 @@ extension MetaDetail {
             ? c.tolerantLossy([AddonStream].self,
                               forKey: .trailerStreams) : nil
         imdbID = c.tolerantOptional(String.self, forKey: .imdbID)
+        castCredits = MetaCastCredit.parse(from: c,
+                                           castNames: cast?.values ?? [],
+                                           directorNames:
+                                               director?.values ?? [])
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -636,6 +936,9 @@ extension MetaDetail {
         try c.encodeIfPresent(genres, forKey: .genres)
         try c.encodeIfPresent(cast, forKey: .cast)
         try c.encodeIfPresent(director, forKey: .director)
+        if !castCredits.isEmpty {
+            try c.encode(castCredits, forKey: .castCredits)
+        }
         try c.encodeIfPresent(recommendations, forKey: .recommendations)
         try c.encodeIfPresent(certification, forKey: .certification)
         try c.encodeIfPresent(status, forKey: .status)

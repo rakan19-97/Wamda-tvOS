@@ -7,14 +7,37 @@ import Foundation
 /// user imported themselves.
 struct AddonClient {
     var session: URLSession = .shared
-    /// Preferred metadata language. Passed as the `language`
-    /// extra ONLY to catalogs that declare a `language` extra
-    /// (the protocol-allowed route); add-ons that bake language
-    /// into their manifest URL config (AIOMetadata etc.) already
-    /// return Arabic from that config. Unknown extras are never
-    /// sent blindly — some add-ons 404 on them, which would blank
-    /// catalogs (item 18/36).
+    /// Preferred metadata language (item 21). Propagation, in
+    /// order of safety:
+    /// 1. `Accept-Language` header on EVERY request — the route
+    ///    Stremio itself relies on for add-ons that localize by
+    ///    header, and harmless to add-ons that ignore it. This
+    ///    was missing entirely, so header-localizing add-ons
+    ///    answered in their English default while the same
+    ///    add-on in Stremio answered Arabic.
+    /// 2. The protocol `language` extra arg, with the add-on's
+    ///    own declared option spelling, ONLY where the manifest
+    ///    declares a language surface (catalog extra / config).
+    ///    Unknown extras are never sent blindly up front — some
+    ///    add-ons 404 on them, which would blank catalogs.
+    /// 3. For meta only: when the plain answer is not in the
+    ///    preferred language, retry with the extra arg and then
+    ///    a `?language=` query, keeping whichever answer is
+    ///    actually more Arabic. A failed retry changes nothing.
+    /// Add-ons that bake language into their manifest URL config
+    /// (AIOMetadata etc.) keep working through all of this: the
+    /// config path segment is never touched.
     var preferredLanguage: String? = "ar"
+
+    /// Accept-Language value for the preferred language.
+    private var acceptLanguage: String? {
+        guard let preferredLanguage, !preferredLanguage.isEmpty
+        else { return nil }
+        if preferredLanguage.lowercased().hasPrefix("ar") {
+            return "ar-SA,ar;q=0.9,en;q=0.5"
+        }
+        return "\(preferredLanguage),en;q=0.5"
+    }
 
     enum ClientError: LocalizedError {
         case badURL(String)
@@ -46,13 +69,10 @@ struct AddonClient {
     ) async throws -> [MetaPreview] {
         var extra = extra
         if extra["language"] == nil, let preferredLanguage,
-           let catalog = addon.manifest.catalogs?.first(where: {
-               $0.type == type && $0.id == catalogID
-           }),
-           catalog.extra?.contains(where: {
-               $0.name == "language"
-           }) == true {
-            extra["language"] = preferredLanguage
+           let declared = addon.manifest.declaredLanguageValue(
+               preferred: preferredLanguage,
+               catalogType: type, catalogID: catalogID) {
+            extra["language"] = declared
         }
         let url = resourceURL(
             base: addon.baseURL, resource: "catalog",
@@ -66,9 +86,202 @@ struct AddonClient {
     }
 
     func meta(addon: InstalledAddon, type: String, id: String) async throws -> MetaDetail {
+        // Declared language surface: send the extra arg up front
+        // with the add-on's own option spelling.
+        if let preferredLanguage,
+           let declared = addon.manifest.declaredLanguageValue(
+               preferred: preferredLanguage) {
+            let url = resourceURL(
+                base: addon.baseURL, resource: "meta",
+                type: type, id: id,
+                extra: ["language": declared])
+            if let response: MetaResponse = try? await get(url) {
+                return response.meta
+            }
+            // Fall through to the plain request below.
+        }
         let url = resourceURL(base: addon.baseURL, resource: "meta", type: type, id: id)
         let response: MetaResponse = try await get(url)
-        return response.meta
+        var best = response.meta
+        // Undeclared surface but a non-Arabic answer: the add-on
+        // may still honour the extra arg or a language query
+        // (both are how Stremio-ecosystem add-ons localize when
+        // they don't declare it). Retry both, keep only a
+        // strictly more-Arabic answer, ignore failures.
+        guard let preferredLanguage,
+              preferredLanguage.lowercased().hasPrefix("ar"),
+              Self.arabicScore(best.name) == 0,
+              Self.arabicScore(best.description ?? "") == 0
+        else { return best }
+        let extraURL = resourceURL(
+            base: addon.baseURL, resource: "meta",
+            type: type, id: id,
+            extra: ["language": preferredLanguage])
+        if let retry: MetaResponse = try? await get(extraURL),
+           Self.metaArabicScore(retry.meta)
+               > Self.metaArabicScore(best) {
+            best = retry.meta
+        }
+        if Self.arabicScore(best.description ?? "") == 0 {
+            let queryURL = url + "?language=\(preferredLanguage)"
+            if let retry: MetaResponse = try? await get(queryURL),
+               Self.metaArabicScore(retry.meta)
+                   > Self.metaArabicScore(best) {
+                best = retry.meta
+            }
+        }
+        return best
+    }
+
+    /// Best meta across EVERY enabled meta add-on, merged
+    /// field-by-field preferring Arabic (item 21). The old
+    /// detail flow took the first answering add-on — usually
+    /// the catalog/stream add-on that produced the poster,
+    /// in English — and never asked the metadata add-on
+    /// (AIOMetadata/Cinemeta/TMDB) that Stremio shows Arabic
+    /// from. DetailView should call this instead of its
+    /// first-answer loop.
+    func bestMeta(addons: [InstalledAddon], type: String,
+                  id: String,
+                  preview: MetaPreview? = nil) async -> MetaDetail? {
+        let candidates = addons.filter { addon in
+            addon.isEnabled
+                && (addon.manifest.resource(named: "meta")?
+                    .matches(type: type, id: id) ?? false)
+        }
+        guard !candidates.isEmpty else { return nil }
+        let fetched = await withTaskGroup(
+            of: (Int, MetaDetail?).self
+        ) { group in
+            for (index, addon) in candidates.enumerated() {
+                group.addTask {
+                    (index, try? await self.meta(
+                        addon: addon, type: type, id: id))
+                }
+            }
+            var collected: [(Int, MetaDetail?)] = []
+            for await result in group { collected.append(result) }
+            return collected.sorted { $0.0 < $1.0 }
+                .compactMap { $0.1 }
+        }
+        guard var merged = fetched.max(by: {
+            Self.metaArabicScore($0) < Self.metaArabicScore($1)
+        }) else { return nil }
+        // Field-level Arabic preference over the base answer.
+        for other in fetched {
+            if Self.arabicScore(other.name)
+                > Self.arabicScore(merged.name) {
+                merged.name = other.name
+                // Poster/logo usually carry the localized title
+                // art with the Arabic name; take them together.
+                if let poster = other.poster { merged.poster = poster }
+                if let logo = other.logo { merged.logo = logo }
+                if let background = other.background {
+                    merged.background = background
+                }
+            }
+            if Self.arabicScore(other.description ?? "")
+                > Self.arabicScore(merged.description ?? "") {
+                merged.description = other.description
+            }
+            if Self.arabicScore((other.genres ?? []).joined())
+                > Self.arabicScore((merged.genres ?? []).joined()) {
+                merged.genres = other.genres
+            }
+            if Self.videosArabicScore(other.videos)
+                > Self.videosArabicScore(merged.videos) {
+                merged.videos = other.videos
+            }
+            if Self.castScore(other.castCredits)
+                > Self.castScore(merged.castCredits) {
+                merged.castCredits = other.castCredits
+                merged.cast = other.cast
+                merged.director = other.director
+            }
+            // Fill gaps from any answer, Arabic or not.
+            if merged.poster == nil { merged.poster = other.poster }
+            if merged.background == nil {
+                merged.background = other.background
+            }
+            if merged.logo == nil { merged.logo = other.logo }
+            if merged.description == nil {
+                merged.description = other.description
+            }
+            if merged.genres == nil { merged.genres = other.genres }
+            if merged.videos == nil { merged.videos = other.videos }
+            if merged.recommendations == nil {
+                merged.recommendations = other.recommendations
+            }
+            if merged.imdbRating == nil {
+                merged.imdbRating = other.imdbRating
+            }
+            if merged.imdbID == nil { merged.imdbID = other.imdbID }
+            if merged.runtime == nil { merged.runtime = other.runtime }
+            if merged.releaseInfo == nil {
+                merged.releaseInfo = other.releaseInfo
+            }
+            if merged.certification == nil {
+                merged.certification = other.certification
+            }
+        }
+        // The catalog preview itself may be the Arabic source
+        // (Arabic catalog, English meta add-on).
+        if let preview {
+            if Self.arabicScore(preview.name)
+                > Self.arabicScore(merged.name) {
+                merged.name = preview.name
+                if let poster = preview.poster {
+                    merged.poster = poster
+                }
+            }
+            if Self.arabicScore(preview.description ?? "")
+                > Self.arabicScore(merged.description ?? "") {
+                merged.description = preview.description
+            }
+            if Self.arabicScore((preview.genres ?? []).joined())
+                > Self.arabicScore((merged.genres ?? []).joined()) {
+                merged.genres = preview.genres
+            }
+            if merged.poster == nil { merged.poster = preview.poster }
+            if merged.background == nil {
+                merged.background = preview.background
+            }
+        }
+        return merged
+    }
+
+    // MARK: Arabic scoring (item 21)
+
+    /// Count of Arabic-script letters in a string.
+    static func arabicScore(_ text: String) -> Int {
+        text.unicodeScalars.reduce(0) { count, scalar in
+            count + ((0x0600...0x06FF).contains(scalar.value)
+                     || (0x0750...0x077F).contains(scalar.value)
+                     || (0x08A0...0x08FF).contains(scalar.value)
+                     ? 1 : 0)
+        }
+    }
+
+    static func metaArabicScore(_ meta: MetaDetail) -> Int {
+        arabicScore(meta.description ?? "") * 2
+            + arabicScore(meta.name) * 3
+            + arabicScore((meta.genres ?? []).joined())
+            + videosArabicScore(meta.videos)
+    }
+
+    static func videosArabicScore(_ videos: [MetaVideo]?) -> Int {
+        (videos ?? []).reduce(0) {
+            $0 + arabicScore($1.displayTitle)
+                + arabicScore($1.overview ?? $1.description ?? "")
+        }
+    }
+
+    /// Richer cast wins: photos first, then roles, then count.
+    static func castScore(_ credits: [MetaCastCredit]) -> Int {
+        credits.reduce(0) {
+            $0 + 1 + ($1.photoURL != nil ? 10 : 0)
+                + ($1.role != nil ? 2 : 0)
+        }
     }
 
     func streams(addon: InstalledAddon, type: String, videoID: String) async throws -> [AddonStream] {
@@ -189,11 +402,26 @@ struct AddonClient {
             for await result in group { collected.append(result) }
             return collected.sorted { $0.0 < $1.0 }
         }
-        var seen = Set<String>()
+        // Dedupe by id, but a later catalog's Arabic version of
+        // the same title replaces an earlier English one
+        // (item 21) instead of first-answer-wins.
+        var indexByID: [String: Int] = [:]
         var found: [MetaPreview] = []
         for (_, items) in perCatalog {
-            for item in items where seen.insert(item.id).inserted {
-                found.append(item)
+            for item in items {
+                if let index = indexByID[item.id] {
+                    let existing = found[index]
+                    let newScore = Self.arabicScore(item.name)
+                        + Self.arabicScore(item.description ?? "")
+                    let oldScore = Self.arabicScore(existing.name)
+                        + Self.arabicScore(existing.description ?? "")
+                    if newScore > oldScore {
+                        found[index] = item
+                    }
+                } else {
+                    indexByID[item.id] = found.count
+                    found.append(item)
+                }
             }
         }
         return found
@@ -279,6 +507,10 @@ struct AddonClient {
         }
         var request = URLRequest(url: url)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let acceptLanguage {
+            request.setValue(acceptLanguage,
+                             forHTTPHeaderField: "Accept-Language")
+        }
         request.timeoutInterval = 20
         let (data, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {

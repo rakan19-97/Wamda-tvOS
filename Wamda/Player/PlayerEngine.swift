@@ -52,6 +52,8 @@ struct PlaybackRequest: Identifiable, Hashable {
     var isTrailer: Bool = false
     /// A next episode exists, so تخطي النهاية can jump straight to it.
     var hasNextEpisode: Bool = false
+    /// A previous episode exists (player previous-episode control).
+    var hasPreviousEpisode: Bool = false
     /// Subtitle file chosen in اختيار ملف الترجمة (remembered per
     /// title); nil = automatic preferred-language sync.
     var preferredSubtitleURL: String? = nil
@@ -278,19 +280,23 @@ struct PlayerView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
     let request: PlaybackRequest
-    /// تخطي النهاية with a next episode available: the detail page
-    /// closes this player, selects the next episode and auto-plays
-    /// its best stream. Nil when there is no next episode route.
-    var onSkipToNextEpisode: (() -> Void)? = nil
+    /// Next/previous episode (transport buttons, and تخطي النهاية
+    /// for next): the detail page closes this player, selects
+    /// that episode and auto-plays the «إعداداتي» match. Nil when
+    /// there is no such episode.
+    var onNextEpisode: (() -> Void)? = nil
+    var onPreviousEpisode: (() -> Void)? = nil
 
     @State private var engineOverride: PlayerEngineKind?
     @State private var didFallback = false
     @State private var resumeSeconds: Double
 
     init(request: PlaybackRequest,
-         onSkipToNextEpisode: (() -> Void)? = nil) {
+         onNextEpisode: (() -> Void)? = nil,
+         onPreviousEpisode: (() -> Void)? = nil) {
         self.request = request
-        self.onSkipToNextEpisode = onSkipToNextEpisode
+        self.onNextEpisode = onNextEpisode
+        self.onPreviousEpisode = onPreviousEpisode
         _resumeSeconds = State(initialValue: request.resumeSeconds)
     }
     @State private var failureMessage: String?
@@ -391,6 +397,8 @@ struct PlayerView: View {
                         },
                         onProgress: recordProgress,
                         onFailure: { handleFailure(of: .remux) },
+                        onNextEpisode: onNextEpisode,
+                        onPreviousEpisode: onPreviousEpisode,
                         onClose: { dismiss() },
                         onStats: { stats = $0 }
                     )
@@ -411,8 +419,34 @@ struct PlayerView: View {
                 .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
                 .focused($hiddenAnchorFocused)
                 .opacity(0.01)
+                // Move handling lives ONLY on this hidden anchor:
+                // a player-wide onMoveCommand competed with focus
+                // movement between transport controls (item
+                // 10/11). While chrome is hidden, left/right
+                // seek (RTL: right = back toward the start at
+                // the right edge, left = forward) and show the
+                // bar; up/down just show it.
+                .onMoveCommand { direction in
+                    let rtl = store.settings.language
+                        .layoutDirection == .rightToLeft
+                    switch direction {
+                    case .left:
+                        seekPlayback(by: rtl ? 10 : -10)
+                    case .right:
+                        seekPlayback(by: rtl ? -10 : 10)
+                    default:
+                        break
+                    }
+                    showControls()
+                }
             }
 
+            // Pause emblem sits UNDER the chrome so the
+            // transport/tools stay visible and focusable over
+            // its black background.
+            if isPaused, durationSeconds > 0, !request.isTrailer {
+                pauseEmblem
+            }
             skipSegmentOverlay
             subtitleSyncToast
             dolbyBadge
@@ -422,9 +456,6 @@ struct PlayerView: View {
                 .allowsHitTesting(controlsVisible)
             if showStats, controlsVisible,
                !store.cinemaModeActive { statsOverlay }
-            if isPaused, durationSeconds > 0, !request.isTrailer {
-                pauseCard
-            }
             if durationSeconds > 0, !request.isTrailer {
                 finishTimeBadge
                     .opacity(controlsVisible ? 1 : 0)
@@ -436,8 +467,7 @@ struct PlayerView: View {
                         .foregroundColor(.white)
                         .padding(.horizontal, 32)
                         .padding(.vertical, 16)
-                        .background(Color.black.opacity(0.75))
-                        .cornerRadius(16)
+                        .frostedGlass(cornerRadius: 16)
                     Spacer()
                 }
                 .padding(.horizontal, 90)
@@ -445,9 +475,11 @@ struct PlayerView: View {
             }
         }
         .background(Color.black)
-        // Item 28: any press shows the controls; Menu first hides
-        // them, a second Menu (controls already hidden) exits.
-        .onMoveCommand { _ in showControls() }
+        // Menu first hides the chrome, a second Menu (chrome
+        // already hidden) exits. No player-wide onMoveCommand:
+        // it competed with transport focus movement; showing
+        // the bar is driven by focus changes, button presses,
+        // play/pause, and the hidden anchor's move handler.
         .onPlayPauseCommand {
             showControls()
             // AVKit toggles play/pause itself on the native path;
@@ -559,7 +591,14 @@ struct PlayerView: View {
     /// Show controls + time indicator and (re)start the hide timer.
     /// Called on entry, any remote press, and every control action.
     private func showControls() {
+        // One focus owner: chrome APPEARING releases the hidden
+        // anchor / skip-button focus so the transport's
+        // play/pause is the only highlighted control. (Only on
+        // the hidden→visible transition: clearing while already
+        // visible would drop focus with nowhere to land.)
         if !controlsVisible {
+            hiddenAnchorFocused = false
+            skipButtonFocused = false
             withAnimation(.easeOut(duration: 0.25)) {
                 controlsVisible = true
             }
@@ -578,8 +617,12 @@ struct PlayerView: View {
             controlsVisible = false
             showTools = false
         }
+        // Hand focus to exactly one invisible-or-skip owner so
+        // the next press always lands somewhere predictable.
         if activeSkipSegment == nil {
             hiddenAnchorFocused = true
+        } else {
+            skipButtonFocused = true
         }
     }
 
@@ -739,30 +782,33 @@ struct PlayerView: View {
                 Color.clear
                     .onAppear { applySkip(segment, automatic: true) }
             } else {
-                // Items 24/26: small platform-style pill at the
-                // bottom (trailing side), sitting just above the
-                // transport bar while it is visible and dropping
-                // near the bottom edge once chrome auto-hides.
+                // Item 9: skip pill anchored to the LEADING
+                // bottom corner (physical right in Arabic),
+                // while the remaining-time / ends-at badge
+                // lives at the opposite (trailing) corner — the
+                // two can never overlap. Primary skip first in
+                // reading order, then next-episode, then dismiss.
                 VStack {
                     Spacer()
                     HStack(alignment: .center, spacing: 14) {
-                        Spacer()
                         Button {
-                            dismissedSegments.insert(segment.kind)
-                            showControls()
+                            applySkip(segment, automatic: false)
                         } label: {
-                            Text(store.tr("إخفاء", "Dismiss"))
-                                .font(.system(size: 23, weight: .medium))
-                                .foregroundColor(.white.opacity(0.75))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
+                            Label(skipTitle(segment.kind),
+                                  systemImage: "forward.end.fill")
+                                .font(.system(size: 23, weight: .semibold))
+                                .padding(.horizontal, 24)
+                                .padding(.vertical, 12)
+                                .frostedGlass(cornerRadius: 12)
+                                .foregroundColor(.white)
                         }
-                        .buttonStyle(WamdaFocusButtonStyle(
-                            cornerRadius: 10, scale: 1.08))
+                        .buttonStyle(SnowyGlassFocusButtonStyle(
+                            cornerRadius: 12, scale: 1.06))
+                        .focused($skipButtonFocused)
                         if segment.kind == .outro,
                            request.hasNextEpisode,
                            store.settings.showNextEpisode,
-                           onSkipToNextEpisode != nil {
+                           onNextEpisode != nil {
                             // Next episode: deliberately small,
                             // beside تخطي النهاية, not the hero.
                             Button {
@@ -776,38 +822,29 @@ struct PlayerView: View {
                                                   weight: .semibold))
                                     .padding(.horizontal, 18)
                                     .padding(.vertical, 10)
-                                    .background(Color.black.opacity(0.55))
+                                    .frostedGlass(cornerRadius: 12)
                                     .foregroundColor(.white)
-                                    .cornerRadius(10)
-                                    .overlay(RoundedRectangle(
-                                        cornerRadius: 10)
-                                        .stroke(Color.white.opacity(0.35),
-                                                lineWidth: 1))
                             }
-                            .buttonStyle(WamdaFocusButtonStyle(
-                                cornerRadius: 10, scale: 1.08))
+                            .buttonStyle(SnowyGlassFocusButtonStyle(
+                                cornerRadius: 12, scale: 1.06))
                         }
                         Button {
-                            applySkip(segment, automatic: false)
+                            dismissedSegments.insert(segment.kind)
+                            showControls()
                         } label: {
-                            Label(skipTitle(segment.kind),
-                                  systemImage: "forward.end.fill")
-                                .font(.system(size: 23, weight: .semibold))
-                                .padding(.horizontal, 24)
-                                .padding(.vertical, 12)
-                                .background(Color.black.opacity(0.65))
-                                .foregroundColor(.white)
-                                .cornerRadius(10)
-                                .overlay(RoundedRectangle(
-                                    cornerRadius: 10)
-                                    .stroke(Color.white.opacity(0.5),
-                                            lineWidth: 1))
+                            Text(store.tr("إخفاء", "Dismiss"))
+                                .font(.system(size: 23, weight: .medium))
+                                .foregroundColor(.white.opacity(0.85))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
                         }
-                        .buttonStyle(WamdaFocusButtonStyle(
-                            cornerRadius: 10, scale: 1.08))
-                        .focused($skipButtonFocused)
+                        .buttonStyle(SnowyGlassFocusButtonStyle(
+                            cornerRadius: 12, scale: 1.06))
+                        Spacer()
                     }
                 }
+                .environment(\.layoutDirection,
+                             store.settings.language.layoutDirection)
                 .padding(.horizontal, 90)
                 .padding(.bottom, controlsVisible ? 250 : 60)
                 .animation(.easeOut(duration: 0.25),
@@ -841,9 +878,9 @@ struct PlayerView: View {
         if segment.kind == .outro, automatic || forceNextEpisode,
            request.hasNextEpisode,
            store.settings.showNextEpisode,
-           let onSkipToNextEpisode {
+           let onNextEpisode {
             if !automatic { learnSkip(segment) }
-            onSkipToNextEpisode()
+            onNextEpisode()
             return
         }
         if !automatic { learnSkip(segment) }
@@ -866,6 +903,10 @@ struct PlayerView: View {
                 showID: showID,
                 secondsBeforeEnd: durationSeconds - currentSeconds)
         }
+    }
+
+    private func seekPlayback(by delta: Double) {
+        seekPlayback(to: currentSeconds + delta)
     }
 
     private func seekPlayback(to seconds: Double) {
@@ -1048,8 +1089,7 @@ struct PlayerView: View {
                     .foregroundColor(.white)
                     .padding(.horizontal, 30)
                     .padding(.vertical, 14)
-                    .background(Color.black.opacity(0.78))
-                    .cornerRadius(16)
+                    .frostedGlass(cornerRadius: 16)
                 Spacer()
             }
             .padding(.top, 60)
@@ -1112,8 +1152,12 @@ struct PlayerView: View {
                 } label: {
                     Label(chosenSubtitleMenuLabel,
                           systemImage: "captions.bubble.fill")
-                        .foregroundColor(store.palette.accent)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
                 }
+                .buttonStyle(SnowyGlassFocusButtonStyle(
+                    cornerRadius: 12, scale: 1.05))
                 Button {
                     Task { await syncSubtitles() }
                 } label: {
@@ -1121,7 +1165,7 @@ struct PlayerView: View {
                                    "Re-sync Subtitles"),
                           systemImage: "arrow.triangle.2.circlepath")
                 }
-                .foregroundColor(store.palette.accent)
+                .foregroundColor(Color.white)
             }
             Text(store.tr(
                 "المزامنة تختار ترجمة اللغة المفضلة وتطبق الإزاحة المحفوظة وتتحقق من تحميل الملف — مو محاذاة صوتية تلقائية.",
@@ -1228,50 +1272,45 @@ struct PlayerView: View {
         }
     }
 
-    /// 25-2 (Rakan's pick): glass capsule at the bottom —
-    /// title + remaining + ends-at, no black box.
-    private var pauseCard: some View {
+    /// Item 18: pause emblem — a yellow play triangle centred
+    /// in a clear arched doorway opening with golden light
+    /// inside, on a black background. Title + remaining /
+    /// ends-at sit under the emblem in a frosted capsule.
+    /// Non-interactive: chrome drawn above it stays focusable.
+    private var pauseEmblem: some View {
         let remaining = max(durationSeconds - currentSeconds, 0)
         let finish = Date().addingTimeInterval(
             remaining / max(speed, 0.1))
-        return VStack {
-            Spacer()
-            HStack {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 12) {
-                        Image(systemName: "pause.fill")
-                            .font(.system(size: 24, weight: .bold))
-                            .foregroundColor(store.palette.accent)
-                        Text(request.title)
-                            .font(.system(size: 32, weight: .bold))
-                            .foregroundColor(.white)
-                            .lineLimit(1)
-                    }
+        return ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 34) {
+                PauseDoorwayEmblem()
+                    .frame(width: 340, height: 440)
+                VStack(spacing: 8) {
+                    Text(request.title)
+                        .font(.system(size: 34, weight: .bold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                     Text(store.tr(
                         "المتبقي \(Self.clockText(remaining)) — ينتهي الساعة \(Self.timeText(finish))",
                         "\(Self.clockText(remaining)) left — finishes at \(Self.timeText(finish))"))
-                        .font(.system(size: 23, weight: .medium))
-                        .foregroundColor(.white.opacity(0.8))
+                        .font(.system(size: 24, weight: .medium))
+                        .foregroundColor(.white.opacity(0.85))
                 }
-                .frame(maxWidth: 950, alignment: .leading)
-                .padding(.horizontal, 30)
+                .padding(.horizontal, 36)
                 .padding(.vertical, 18)
-                .background(.ultraThinMaterial,
-                            in: Capsule(style: .continuous))
-                .overlay(Capsule(style: .continuous).stroke(
-                    Color.white.opacity(0.25), lineWidth: 1))
-                .shadow(color: .black.opacity(0.45), radius: 16, y: 4)
-                Spacer()
+                .frostedGlass(cornerRadius: 999)
             }
+            .padding(.horizontal, 90)
         }
-        .padding(.horizontal, 90)
-        .padding(.bottom, controlsVisible ? 250 : 60)
-        .animation(.easeOut(duration: 0.25), value: controlsVisible)
         .allowsHitTesting(false)
         .transition(.opacity)
     }
 
-    /// ينتهي الساعة badge beside progress; updates on seek/speed
+    /// Remaining-time indicator: TRAILING bottom corner
+    /// (physical left in Arabic), opposite the skip pill
+    /// (item 9), frosted snowy glass. Updates on seek/speed
     /// because it derives from live progress + speed.
     private var finishTimeBadge: some View {
         let remaining = max(durationSeconds - currentSeconds, 0)
@@ -1282,16 +1321,17 @@ struct PlayerView: View {
             HStack {
                 Spacer()
                 Text(store.tr(
-                    "ينتهي الساعة \(Self.timeText(finish))",
-                    "Ends at \(Self.timeText(finish))"))
+                    "المتبقي \(Self.clockText(remaining)) • ينتهي الساعة \(Self.timeText(finish))",
+                    "\(Self.clockText(remaining)) left • Ends at \(Self.timeText(finish))"))
                     .font(.system(size: 24, weight: .semibold))
                     .foregroundColor(.white)
                     .padding(.horizontal, 20)
                     .padding(.vertical, 10)
-                    .background(Color.black.opacity(0.6))
-                    .cornerRadius(12)
+                    .frostedGlass(cornerRadius: 14)
             }
         }
+        .environment(\.layoutDirection,
+                     store.settings.language.layoutDirection)
         .padding(.horizontal, 90)
         .padding(.bottom, 250)
         .allowsHitTesting(false)
@@ -1318,7 +1358,28 @@ struct PlayerView: View {
 
     private var toolsOverlay: some View {
         VStack(alignment: .trailing, spacing: 16) {
-            HStack {
+            HStack(spacing: 18) {
+                // Native (AVKit) path has no custom transport
+                // bar, so episode controls live here in the
+                // chrome; the remux bar carries its own. RTL:
+                // previous episode is first (physical right in
+                // Arabic), tools at the trailing edge.
+                if engine == .native, request.type == "series" {
+                    episodeChromeButton(
+                        title: store.tr("الحلقة السابقة",
+                                        "Previous Episode"),
+                        symbol: "backward.end.fill",
+                        enabled: onPreviousEpisode != nil) {
+                        onPreviousEpisode?()
+                    }
+                    episodeChromeButton(
+                        title: store.tr("الحلقة التالية",
+                                        "Next Episode"),
+                        symbol: "forward.end.fill",
+                        enabled: onNextEpisode != nil) {
+                        onNextEpisode?()
+                    }
+                }
                 Spacer()
                 Button {
                     showTools.toggle()
@@ -1335,10 +1396,9 @@ struct PlayerView: View {
                         .font(.system(size: 27, weight: .semibold))
                         .padding(.horizontal, 22)
                         .padding(.vertical, 12)
-                        .background(Color.black.opacity(0.65))
-                        .cornerRadius(14)
+                        .frostedGlass(cornerRadius: 14)
                 }
-                .buttonStyle(WamdaFocusButtonStyle(
+                .buttonStyle(SnowyGlassFocusButtonStyle(
                     cornerRadius: 14, scale: 1.06))
                 .foregroundColor(.white)
                 .opacity(store.cinemaModeActive && !showTools
@@ -1349,8 +1409,31 @@ struct PlayerView: View {
             }
             Spacer()
         }
+        .environment(\.layoutDirection,
+                     store.settings.language.layoutDirection)
         .padding(.horizontal, 90)
         .padding(.top, 130)
+    }
+
+    private func episodeChromeButton(
+        title: String, symbol: String, enabled: Bool,
+        action: @escaping () -> Void) -> some View {
+        Button {
+            showControls()
+            action()
+        } label: {
+            Label(title, systemImage: symbol)
+                .font(.system(size: 25, weight: .semibold))
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+                .frostedGlass(cornerRadius: 14)
+        }
+        .buttonStyle(SnowyGlassFocusButtonStyle(
+            cornerRadius: 14, scale: 1.06))
+        .foregroundColor(.white)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.35)
+        .accessibilityLabel(title)
     }
 
     private var toolsPanel: some View {
@@ -1360,12 +1443,12 @@ struct PlayerView: View {
                     .frame(width: 260, alignment: .leading)
                 ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0],
                         id: \.self) { value in
-                    Button(String(format: "%.2gx", value)) {
+                    Button((speed == value ? "✓ " : "")
+                           + String(format: "%.2gx", value)) {
                         speed = value
                         nativeController.setRate(value)
                     }
-                    .foregroundColor(speed == value
-                                     ? store.palette.accent : .white)
+                    .foregroundColor(.white)
                 }
             }
             HStack(spacing: 18) {
@@ -1380,7 +1463,7 @@ struct PlayerView: View {
                         sleepDeadline = nil
                     }
                 }
-                .foregroundColor(store.palette.accent)
+                .foregroundColor(Color.white)
                 if let sleepDeadline {
                     Text(store.tr(
                         "يوقف بعد \(max(0, Int(sleepDeadline.timeIntervalSinceNow / 60))) دقيقة",
@@ -1412,7 +1495,7 @@ struct PlayerView: View {
                     store.cinemaModeActive.toggle()
                     if store.cinemaModeActive { showStats = false }
                 }
-                .foregroundColor(store.palette.accent)
+                .foregroundColor(Color.white)
                 Text(store.tr(
                     "بافر عميق، بدون ساعة/إحصائيات، واجهة خافتة — ويرجع كل شي بعد الخروج",
                     "Deep buffer, no clock/stats, dimmed chrome — restored after"))
@@ -1427,7 +1510,7 @@ struct PlayerView: View {
                        : store.tr("إظهار", "Show")) {
                     showStats.toggle()
                 }
-                .foregroundColor(store.palette.accent)
+                .foregroundColor(Color.white)
             }
             if engine == .native {
                 Text(store.tr(
@@ -1441,12 +1524,11 @@ struct PlayerView: View {
         .font(.system(size: 27))
         .foregroundColor(.white)
         .padding(30)
-        .background(Color.black.opacity(0.82))
-        .cornerRadius(22)
-        // Item 21: focus = scale + accent ring, never the tvOS
-        // default white box, for every button in the panel.
-        .buttonStyle(WamdaFocusButtonStyle(
-            cornerRadius: 12, scale: 1.08))
+        .frostedGlass(cornerRadius: 22)
+        // Items 5/8: the single snowy-glass focus ring for
+        // every button in the panel; labels draw none.
+        .buttonStyle(SnowyGlassFocusButtonStyle(
+            cornerRadius: 12, scale: 1.06))
     }
 
     private var sleepLabel: String {
@@ -1467,7 +1549,7 @@ struct PlayerView: View {
             Button("-50") { adjust(-50) }
             Text(String(format: "%+d ms", valueMs))
                 .font(.system(size: 27, design: .monospaced))
-                .foregroundColor(store.palette.accent)
+                .foregroundColor(Color.white)
                 .frame(width: 170)
             Button("+50") { adjust(50) }
             Button("+500") { adjust(500) }
@@ -1485,7 +1567,7 @@ struct PlayerView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(store.tr("إحصائيات التشغيل", "Playback Stats"))
                 .font(.system(size: 27, weight: .bold))
-                .foregroundColor(store.palette.accent)
+                .foregroundColor(Color.white)
             if let bitrate = stats.bitrateMbps {
                 statLine(store.tr("معدل البت", "Bitrate"),
                          String(format: "%.1f Mbps%@", bitrate,
@@ -1519,8 +1601,7 @@ struct PlayerView: View {
             Spacer()
         }
         .padding(24)
-        .background(Color.black.opacity(0.72))
-        .cornerRadius(18)
+        .frostedGlass(cornerRadius: 18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 90)
         .padding(.top, 130)
@@ -1548,11 +1629,136 @@ struct PlayerView: View {
                 .multilineTextAlignment(.center)
             Button(store.tr("رجوع", "Back")) { dismiss() }
                 .font(.system(size: 28, weight: .semibold))
-                .buttonStyle(WamdaFocusButtonStyle(
-                    cornerRadius: 16, scale: 1.06))
+                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 16, scale: 1.06))
         }
         .foregroundColor(.white)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - Pause emblem (item 18)
+
+/// Arched doorway, doors open, golden light spilling out, with
+/// a yellow play triangle in the centre of the opening.
+struct PauseDoorwayEmblem: View {
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            ZStack {
+                // Golden light inside the opening.
+                ArchShape()
+                    .fill(LinearGradient(
+                        colors: [Color(red: 1.0, green: 0.92,
+                                       blue: 0.55),
+                                 Color(red: 1.0, green: 0.72,
+                                       blue: 0.18),
+                                 Color(red: 0.85, green: 0.48,
+                                       blue: 0.05)],
+                        startPoint: .top, endPoint: .bottom))
+                // Bright core of the light.
+                ArchShape()
+                    .fill(RadialGradient(
+                        colors: [Color.white.opacity(0.85),
+                                 Color.clear],
+                        center: .center,
+                        startRadius: 10,
+                        endRadius: w * 0.62))
+                    .padding(.horizontal, w * 0.10)
+                    .padding(.top, h * 0.06)
+                // Open door panels, angled inward.
+                DoorPanelShape(mirrored: false)
+                    .fill(Color.black.opacity(0.62))
+                DoorPanelShape(mirrored: true)
+                    .fill(Color.black.opacity(0.62))
+                DoorPanelShape(mirrored: false)
+                    .stroke(Color(red: 1.0, green: 0.78,
+                                  blue: 0.25).opacity(0.9),
+                            lineWidth: 3)
+                DoorPanelShape(mirrored: true)
+                    .stroke(Color(red: 1.0, green: 0.78,
+                                  blue: 0.25).opacity(0.9),
+                            lineWidth: 3)
+                // Clear arched frame.
+                ArchShape()
+                    .stroke(LinearGradient(
+                        colors: [Color(red: 1.0, green: 0.85,
+                                       blue: 0.35),
+                                 Color(red: 0.80, green: 0.52,
+                                       blue: 0.08)],
+                        startPoint: .top, endPoint: .bottom),
+                            lineWidth: 7)
+                // Threshold step the light falls on.
+                Capsule()
+                    .fill(Color(red: 1.0, green: 0.75,
+                                blue: 0.22).opacity(0.55))
+                    .frame(width: w * 0.86, height: 10)
+                    .offset(y: h * 0.50)
+                    .blur(radius: 4)
+                // Yellow play triangle, centred in the opening.
+                PlayTriangleShape()
+                    .fill(Color(red: 1.0, green: 0.82, blue: 0.10))
+                    .overlay(PlayTriangleShape().stroke(
+                        Color.black.opacity(0.35), lineWidth: 3))
+                    .frame(width: w * 0.34, height: w * 0.38)
+                    .offset(x: w * 0.03, y: h * 0.04)
+                    .shadow(color: Color(red: 1.0, green: 0.75,
+                                         blue: 0.15).opacity(0.8),
+                            radius: 22)
+            }
+        }
+        .accessibilityLabel("Paused")
+    }
+}
+
+/// Rectangle with a semicircular arch top.
+struct ArchShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let radius = rect.width / 2
+        path.move(to: CGPoint(x: rect.minX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX,
+                                 y: rect.minY + radius))
+        path.addArc(center: CGPoint(x: rect.midX,
+                                    y: rect.minY + radius),
+                    radius: radius,
+                    startAngle: .degrees(180),
+                    endAngle: .degrees(0),
+                    clockwise: false)
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// One open door leaf, foreshortened toward the centre.
+struct DoorPanelShape: Shape {
+    var mirrored: Bool
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width, h = rect.height
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: mirrored ? rect.maxX - x * w
+                                : rect.minX + x * w,
+                    y: rect.minY + y * h)
+        }
+        var path = Path()
+        path.move(to: point(0.03, 0.99))
+        path.addLine(to: point(0.30, 0.90))
+        path.addLine(to: point(0.30, 0.34))
+        path.addLine(to: point(0.03, 0.46))
+        path.closeSubpath()
+        return path
+    }
+}
+
+struct PlayTriangleShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.midY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        path.closeSubpath()
+        return path
     }
 }
 
@@ -1849,6 +2055,9 @@ struct RemuxPlayerView: View {
     var onSubtitleTracks: ([String], String?) -> Void = { _, _ in }
     var onProgress: (Double, Double) -> Void = { _, _ in }
     var onFailure: () -> Void = {}
+    /// Episode controls (nil = no such episode, button disabled).
+    var onNextEpisode: (() -> Void)? = nil
+    var onPreviousEpisode: (() -> Void)? = nil
     var onClose: () -> Void = {}
     var onStats: (PlaybackStats) -> Void = { _ in }
 
@@ -1963,15 +2172,24 @@ struct RemuxPlayerView: View {
             .allowsHitTesting(controlsVisible)
             .animation(.easeOut(duration: 0.25),
                        value: controlsVisible)
+            .environment(\.layoutDirection,
+                         store.settings.language.layoutDirection)
             .onChange(of: focusedControl) { _ in onInteraction() }
             .onChange(of: controlsVisible) { visible in
-                // Land on play/pause when chrome reappears.
-                if visible { focusedControl = 3 }
+                if visible {
+                    // Land on play/pause when chrome reappears.
+                    focusedControl = 4
+                } else {
+                    // Release transport focus so the host's
+                    // hidden anchor / skip button is the single
+                    // focus owner while chrome is hidden.
+                    focusedControl = nil
+                }
             }
             .onAppear {
                 // Default focus on entry is play/pause too
                 // (controls start visible, so onChange never fires).
-                if controlsVisible { focusedControl = 3 }
+                if controlsVisible { focusedControl = 4 }
             }
         }
     }
@@ -2173,8 +2391,7 @@ struct RemuxPlayerView: View {
                     .font(.system(size: 40))
                     .padding(6)
             }
-            .buttonStyle(WamdaFocusButtonStyle(
-                cornerRadius: 26, scale: 1.1))
+            .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 26, scale: 1.1))
             .foregroundColor(.white.opacity(0.85))
         }
     }
@@ -2189,8 +2406,7 @@ struct RemuxPlayerView: View {
                 .foregroundColor(.white.opacity(0.85))
         }
         .padding(40)
-        .background(Color.black.opacity(0.55))
-        .cornerRadius(24)
+        .frostedGlass(cornerRadius: 24)
     }
 
     /// Host-drawn subtitles: text cues styled per settings, PGS bitmap
@@ -2227,7 +2443,7 @@ struct RemuxPlayerView: View {
         // Audit fix: host-drawn subtitles honour the chosen
         // subtitle font and the 30–200% text size, on top of the
         // dedicated subtitle-size step (clamped to stay readable).
-        let subtitleScale = store.settings.subtitleSize.scale
+        let subtitleScale = store.settings.subtitleScale
             * store.settings.textScale
         switch cue.body {
         case .image(let image):
@@ -2278,11 +2494,11 @@ struct RemuxPlayerView: View {
                     .frame(width: geometry.size.width
                            * bufferedFraction, height: 6)
                 Capsule()
-                    .fill(store.palette.accent)
+                    .fill(Color.white)
                     .frame(width: geometry.size.width * fraction,
                            height: 6)
                 Circle()
-                    .fill(store.palette.accent)
+                    .fill(Color.white)
                     .frame(width: 16, height: 16)
                     .offset(x: isRTL
                             ? -(geometry.size.width * fraction) + 8
@@ -2294,64 +2510,87 @@ struct RemuxPlayerView: View {
         .environment(\.layoutDirection, .leftToRight)
     }
 
+    /// Items 10/11: fully RTL (Arabic) frosted-glass transport
+    /// bar. Reading order = code order: previous episode,
+    /// seek back, play/pause, seek forward, next episode, then
+    /// audio / subtitles at the trailing edge. In Arabic the
+    /// first control rests at the physical right and focus
+    /// walks leftwards; progress fills right-to-left with the
+    /// current time at the right (see progressBar).
     private var transportBar: some View {
         VStack(spacing: 18) {
             HStack(spacing: 20) {
                 Text(Self.formatTime(currentTime))
                     .font(.system(size: 24, design: .monospaced))
+                    .accessibilityLabel(store.tr(
+                        "الوقت الحالي", "Current time"))
                 progressBar
-                Text(Self.formatTime(duration))
+                Text("-" + Self.formatTime(
+                        max(duration - currentTime, 0)))
                     .font(.system(size: 24, design: .monospaced))
+                    .accessibilityLabel(store.tr(
+                        "الوقت المتبقي", "Time remaining"))
             }
             .foregroundColor(.white)
 
-            HStack(spacing: 20) {
-                Button {
-                    onInteraction()
+            HStack(spacing: 16) {
+                if request.type == "series" {
+                transportButton(
+                    symbol: "backward.end.fill", focus: 1,
+                    label: store.tr("الحلقة السابقة",
+                                    "Previous Episode"),
+                    enabled: onPreviousEpisode != nil) {
+                    onPreviousEpisode?()
+                }
+                }
+                transportButton(
+                    symbol: "gobackward.60", focus: 2,
+                    label: store.tr("رجوع ٦٠ ثانية",
+                                    "Back 60 seconds")) {
                     seek(by: -60)
-                } label: {
-                    Image(systemName: "gobackward.60")
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
                 }
-                .focused($focusedControl, equals: 1)
-                Button {
-                    onInteraction()
+                transportButton(
+                    symbol: "gobackward.10", focus: 3,
+                    label: store.tr("رجوع ١٠ ثوانٍ",
+                                    "Back 10 seconds")) {
                     seek(by: -10)
-                } label: {
-                    Image(systemName: "gobackward.10")
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
                 }
-                .focused($focusedControl, equals: 2)
                 Button {
                     onInteraction()
-                    if isPlaying { engine?.pause() } else { engine?.play() }
+                    if isPlaying { engine?.pause() }
+                    else { engine?.play() }
                 } label: {
-                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                    Image(systemName: isPlaying
+                          ? "pause.fill" : "play.fill")
                         .font(.system(size: 44))
-                        .padding(.horizontal, 22)
-                        .padding(.vertical, 10)
-                }
-                .focused($focusedControl, equals: 3)
-                Button {
-                    onInteraction()
-                    seek(by: 10)
-                } label: {
-                    Image(systemName: "goforward.10")
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
+                        .padding(.horizontal, 26)
+                        .padding(.vertical, 12)
                 }
                 .focused($focusedControl, equals: 4)
-                Button {
-                    onInteraction()
-                    seek(by: 60)
-                } label: {
-                    Image(systemName: "goforward.60")
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
+                .accessibilityLabel(isPlaying
+                    ? store.tr("إيقاف مؤقت", "Pause")
+                    : store.tr("تشغيل", "Play"))
+                transportButton(
+                    symbol: "goforward.10", focus: 5,
+                    label: store.tr("تقديم ١٠ ثوانٍ",
+                                    "Forward 10 seconds")) {
+                    seek(by: 10)
                 }
-                .focused($focusedControl, equals: 5)
+                transportButton(
+                    symbol: "goforward.60", focus: 6,
+                    label: store.tr("تقديم ٦٠ ثانية",
+                                    "Forward 60 seconds")) {
+                    seek(by: 60)
+                }
+                if request.type == "series" {
+                transportButton(
+                    symbol: "forward.end.fill", focus: 7,
+                    label: store.tr("الحلقة التالية",
+                                    "Next Episode"),
+                    enabled: onNextEpisode != nil) {
+                    onNextEpisode?()
+                }
+                }
 
                 Spacer()
 
@@ -2359,47 +2598,72 @@ struct RemuxPlayerView: View {
                     onInteraction()
                     cycleAudioTrack()
                 } label: {
-                    Label(trackLabel(audioTracks, activeID: activeAudioID,
-                                     fallback: store.tr("الصوت", "Audio")),
+                    Label(trackLabel(audioTracks,
+                                     activeID: activeAudioID,
+                                     fallback: store.tr(
+                                        "الصوت", "Audio")),
                           systemImage: "speaker.wave.2.fill")
                         .lineLimit(1)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
                 }
                 .disabled(audioTracks.count < 2)
-                .focused($focusedControl, equals: 6)
+                .opacity(audioTracks.count < 2 ? 0.45 : 1)
+                .focused($focusedControl, equals: 8)
+                .accessibilityLabel(store.tr(
+                    "مسار الصوت — اضغط للتبديل",
+                    "Audio track — press to switch"))
 
                 Button {
                     onInteraction()
                     cycleSubtitleTrack()
                 } label: {
-                    Label(trackLabel(subtitleTracks, activeID: activeSubtitleID,
-                                     fallback: store.tr("الترجمة", "Subtitles")),
+                    Label(trackLabel(subtitleTracks,
+                                     activeID: activeSubtitleID,
+                                     fallback: store.tr(
+                                        "الترجمة", "Subtitles")),
                           systemImage: "captions.bubble.fill")
                         .lineLimit(1)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
                 }
                 .disabled(subtitleTracks.isEmpty)
-                .focused($focusedControl, equals: 7)
+                .opacity(subtitleTracks.isEmpty ? 0.45 : 1)
+                .focused($focusedControl, equals: 9)
+                .accessibilityLabel(store.tr(
+                    "الترجمة — اضغط للتبديل أو الإيقاف",
+                    "Subtitles — press to switch or turn off"))
             }
             .font(.system(size: 27))
             .foregroundColor(.white)
-            // Item 21: scale + accent ring on focus, no white box.
-            .buttonStyle(WamdaFocusButtonStyle(
-                cornerRadius: 14, scale: 1.1))
+            // Items 5/8: one snowy-glass focus ring per button.
+            .buttonStyle(SnowyGlassFocusButtonStyle(
+                cornerRadius: 14, scale: 1.08))
         }
-        // 24-1 (Rakan's pick): bottom glass bar, small icons.
+        // Frosted snowy glass bar (ultra-thin material + snow
+        // wash + white gradient edge via frostedGlass).
         .padding(.horizontal, 34)
         .padding(.vertical, 22)
-        .background(.ultraThinMaterial,
-                    in: RoundedRectangle(cornerRadius: 28,
-                                         style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 28,
-                                  style: .continuous)
-            .stroke(Color.white.opacity(0.22), lineWidth: 1))
-        .shadow(color: .black.opacity(0.4), radius: 18, y: 6)
+        .frostedGlass(cornerRadius: 28)
         .opacity(store.cinemaModeActive ? 0.85 : 1)
+    }
+
+    private func transportButton(
+        symbol: String, focus: Int, label: String,
+        enabled: Bool = true,
+        action: @escaping () -> Void) -> some View {
+        Button {
+            onInteraction()
+            action()
+        } label: {
+            Image(systemName: symbol)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+        }
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.35)
+        .focused($focusedControl, equals: focus)
+        .accessibilityLabel(label)
     }
 
     // MARK: Transport helpers

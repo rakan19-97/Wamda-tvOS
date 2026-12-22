@@ -17,6 +17,9 @@ enum DiscoveryService {
 
     @MainActor
     static func cast(for detail: MetaDetail) async -> [PersonCredit] {
+        if !detail.castCredits.isEmpty {
+            return detail.castCredits.map(PersonCredit.init)
+        }
         if let credits = await tmdbCredits(for: detail), !credits.isEmpty {
             return credits
         }

@@ -41,28 +41,70 @@ extension Notification.Name {
     /// banner is loaded, otherwise as soon as one appears.
     static let wamdaFocusHomeBanner =
         Notification.Name("wamda.focusHomeBanner")
+    /// Home took focus (banner/poster/…): RootView resigns
+    /// chrome focus so exactly ONE FocusState is non-nil.
+    static let wamdaHomeClaimedFocus =
+        Notification.Name("wamda.homeClaimedFocus")
+    /// Chrome (or the launch profile picker) took focus:
+    /// Home resigns its focus state. Two simultaneously
+    /// non-nil FocusStates were the stuck-indicator bug:
+    /// the engine moved, then the stale state snapped
+    /// focus back to الرئيسية / the banner.
+    static let wamdaResignHomeFocus =
+        Notification.Name("wamda.resignHomeFocus")
 }
 
-/// The ONE focus treatment in the chrome and on Home: the
-/// focused element scales up slightly and nothing else changes
-/// — no white/orange outline, no focus fill, no glow
-/// (2026-12-22). `scale == 1` opts out (full-screen banner,
-/// whose info block scales instead of the artwork).
+/// The ONE focus treatment in the chrome and on Home
+/// (2026-12-22, item 8): frosted snowy glass — a translucent
+/// white glass border + soft white glow + slight scale.
+/// Never orange/accent, never the system white pill.
+/// `scale == 1` opts out of scaling (full-screen banner,
+/// whose info block scales instead of the artwork);
+/// `glassBorder == false` opts out of the border where the
+/// label already draws its own glass shape (nav capsules,
+/// poster cards), so borders never double up.
 struct WamdaScaleFocusButtonStyle: ButtonStyle {
     var scale: CGFloat = 1.06
+    var cornerRadius: CGFloat = 18
+    var glassBorder: Bool = true
 
     func makeBody(configuration: Configuration) -> some View {
-        ScaleFocusBody(configuration: configuration, scale: scale)
+        ScaleFocusBody(configuration: configuration,
+                       scale: scale,
+                       cornerRadius: cornerRadius,
+                       glassBorder: glassBorder)
     }
 
     private struct ScaleFocusBody: View {
         @Environment(\.isFocused) private var isFocused
         let configuration: ButtonStyleConfiguration
         let scale: CGFloat
+        let cornerRadius: CGFloat
+        let glassBorder: Bool
 
         var body: some View {
             configuration.label
                 .focusEffectDisabled()
+                .overlay {
+                    if glassBorder {
+                        RoundedRectangle(
+                            cornerRadius: cornerRadius,
+                            style: .continuous)
+                            .stroke(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(
+                                            isFocused ? 0.95 : 0),
+                                        Color.white.opacity(
+                                            isFocused ? 0.45 : 0)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing),
+                                lineWidth: isFocused ? 3 : 0)
+                    }
+                }
+                .shadow(color: isFocused && glassBorder
+                        ? Color.white.opacity(0.35) : .clear,
+                        radius: 16, y: 4)
                 .scaleEffect(configuration.isPressed && scale > 1
                              ? 0.98 : (isFocused ? scale : 1))
                 .animation(.easeOut(duration: 0.18),
@@ -109,6 +151,16 @@ struct RootView: View {
     /// Launch splash, shown once per launch when enabled in
     /// Appearance settings; any remote press skips it.
     @State private var splashDone = false
+    /// «من يشاهد؟» launch profile picker (item 20): shown
+    /// once per launch, right after the splash (or at launch
+    /// when the splash is off), as a centred overlay with
+    /// Home visible behind it.
+    @State private var showLaunchProfilePicker = false
+    @State private var launchProfilePickerShown = false
+    @FocusState private var launchProfileFocus: String?
+    /// Picker selection needed a PIN: land on Home once the
+    /// PIN sheet resolves instead of stranding focus.
+    @State private var pendingHomeFocusAfterPIN = false
 
     /// Home is the only full-bleed banner section.
     private var isBannerSection: Bool {
@@ -122,13 +174,24 @@ struct RootView: View {
     var body: some View {
         NavigationStack(path: $navPath) {
             ZStack {
+                // Whole app on elegant black by default
+                // (item 18); ThemedBackgroundView adds only
+                // a whisper of light over it.
+                Color.black.ignoresSafeArea()
                 ThemedBackgroundView()
                 content
                     .padding(.leading, contentLeadingInset)
                     .padding(.top, contentTopInset)
                     .environment(\.wamdaLeadingChromeInset,
                                  bannerLeadingInset)
-                    .focusSection()
+                // NO .focusSection() on the whole content:
+                // its full-screen frame overlapped the chrome
+                // section, so arrows from the nav pill were
+                // captured by the content section (whose
+                // remembered item was the banner under the
+                // pill) and the nav indicator never moved.
+                // Native geometry + the explicit banner
+                // handoffs are the single focus model now.
                 chrome
             }
             .overlay(alignment: .top) {
@@ -247,6 +310,11 @@ struct RootView: View {
                     .environmentObject(store)
             }
         }
+        // While the launch picker is up it is the ONLY focus
+        // owner: the whole stack behind it is disabled (still
+        // fully visible), so arrows can never wander into
+        // Home/nav behind the overlay.
+        .disabled(showLaunchProfilePicker)
         .overlay(alignment: clockAlignment) {
             if store.settings.showClock,
                !(store.cinemaModeActive && store.isPlaybackActive) {
@@ -261,6 +329,9 @@ struct RootView: View {
                     .environment(\.layoutDirection, .leftToRight)
                     .padding(.horizontal, clockHorizontalPadding)
                     .padding(.top, clockTopPadding)
+                    // Fixed overlay, never scrolls, never
+                    // intercepts focus or presses (item 4).
+                    .allowsHitTesting(false)
             }
         }
         .overlay(alignment: .bottom) {
@@ -280,23 +351,28 @@ struct RootView: View {
                 ) {
                     splashDone = true
                     lastInteraction = Date()
-                    // Launch lands on the Home banner, not in
-                    // the nav pill: Home claims banner focus
-                    // now, or as soon as a banner loads.
-                    if section == .home {
-                        // Next runloop turn, after the splash
-                        // button has unmounted, so its focus
-                        // teardown cannot override the claim.
-                        DispatchQueue.main.async {
-                            NotificationCenter.default.post(
-                                name: .wamdaFocusHomeBanner,
-                                object: nil)
-                        }
-                    } else {
-                        chromeFocus = section.rawValue
-                    }
+                    // After the splash: «من يشاهد؟» over Home
+                    // (item 20), once per launch. Dismissing
+                    // it lands focus on the Home banner.
+                    presentLaunchProfilePicker()
                 }
                 .ignoresSafeArea()
+            }
+        }
+        .overlay {
+            if showLaunchProfilePicker {
+                launchProfilePicker
+                    .transition(.opacity)
+            }
+        }
+        .onAppear {
+            // Splash off: the picker still shows once, at
+            // launch, over Home. Guarded so a later re-appear
+            // (cover dismissal) never re-presents or yanks
+            // focus.
+            if !store.settings.splashEnabled,
+               !launchProfilePickerShown {
+                presentLaunchProfilePicker()
             }
         }
         .onChange(of: store.myListPulseCount) { _, _ in
@@ -381,8 +457,27 @@ struct RootView: View {
                 chromeFocus = profileFocusTarget
             }
         }
-        .onChange(of: store.pinChallenge?.id) { _, _ in
+        .onChange(of: store.pinChallenge?.id) { _, challengeID in
             lastInteraction = Date()
+            if challengeID == nil, pendingHomeFocusAfterPIN {
+                pendingHomeFocusAfterPIN = false
+                focusHomeAfterLaunchPicker()
+            }
+        }
+        .onChange(of: chromeFocus) { _, newValue in
+            // Single focus owner: chrome took focus, Home
+            // must resign its state (and vice versa below),
+            // or the stale state snaps focus back.
+            if newValue != nil {
+                NotificationCenter.default.post(
+                    name: .wamdaResignHomeFocus, object: nil)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .wamdaHomeClaimedFocus)) { _ in
+            if chromeFocus != nil {
+                chromeFocus = nil
+            }
         }
         .onChange(of: store.isGuestMode) { _, isGuest in
             lastInteraction = Date()
@@ -424,6 +519,7 @@ struct RootView: View {
     /// (idle-on-a-setting must not yank them out — item 15).
     private var screensaverAllowed: Bool {
         !store.isPlaybackActive
+            && !showLaunchProfilePicker
             && !showProfileSwitcher
             && store.pinChallenge == nil
             && store.externalPlaybackMessage == nil
@@ -461,21 +557,13 @@ struct RootView: View {
 
     // MARK: Clock placement (clear of profile/sidebar, item 7)
 
-    /// Physical corner for the clock. In the approved top-bar
-    /// shape the capsule is always top-right, clear of the
-    /// wordmark on the left; other chrome styles
-    /// follow the user's clock-position setting (يمين/يسار are
-    /// explicit physical sides, flipped under RTL).
+    /// The clock is FIXED at the physical top-right corner
+    /// (item 4) in every chrome style and language — an
+    /// overlay on the root, so it never scrolls with Home.
+    /// Leading is the physical right under RTL.
     private var clockAlignment: Alignment {
-        if store.settings.navigationStyle == .topBar {
-            let isRTL = store.settings.language.layoutDirection
-                == .rightToLeft
-            return isRTL ? .topLeading : .topTrailing
-        }
-        let wantsRight = store.settings.clockPosition == .right
-        let isRTL = store.settings.language.layoutDirection
-            == .rightToLeft
-        return wantsRight != isRTL ? .topTrailing : .topLeading
+        store.settings.language.layoutDirection == .rightToLeft
+            ? .topLeading : .topTrailing
     }
 
     private var clockHorizontalPadding: CGFloat {
@@ -487,12 +575,13 @@ struct RootView: View {
             return store.settings.navigationStyle == .topBar
                 ? 60 : 90
         }
-        let isRTL = store.settings.language.layoutDirection
-            == .rightToLeft
-        let sidebarOnRight = isRTL
-        let clockOnRight = store.settings.clockPosition == .right
-        return sidebarOnRight == clockOnRight
-            ? sidebarWidth + 40 : 90
+        // Clock is always physical right; the sidebar sits
+        // on the right only in RTL, where the capsule insets
+        // past it instead of sitting on the profile chip.
+        let sidebarOnRight =
+            store.settings.language.layoutDirection
+                == .rightToLeft
+        return sidebarOnRight ? sidebarWidth + 40 : 90
     }
 
     private var clockTopPadding: CGFloat {
@@ -586,7 +675,10 @@ struct RootView: View {
         switch section {
         case .home:
             HomeView(initialFocusClaimed:
-                        $homeInitialFocusClaimed)
+                        $homeInitialFocusClaimed,
+                     focusBlocked: showLaunchProfilePicker
+                        || (store.settings.splashEnabled
+                            && !splashDone))
         case .myList: MyListView()
         case .calendar: CalendarView()
         case .stats: StatsView()
@@ -774,7 +866,8 @@ struct RootView: View {
                 fontSize: pillFontSize,
                 design: store.settings.fontChoice)
         }
-        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+        .buttonStyle(WamdaScaleFocusButtonStyle(
+            scale: 1.06, glassBorder: false))
         .focused($chromeFocus, equals: item.rawValue)
         // Native focus only: left/right walk the pill,
         // down enters Home content by geometry. The old
@@ -805,7 +898,8 @@ struct RootView: View {
                 fontSize: pillFontSize,
                 design: store.settings.fontChoice)
         }
-        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+        .buttonStyle(WamdaScaleFocusButtonStyle(
+            scale: 1.06, glassBorder: false))
         .focused($chromeFocus, equals: "addons")
         .zIndex(chromeFocus == "addons" ? 1 : 0)
     }
@@ -892,7 +986,8 @@ struct RootView: View {
                 fontChoice: store.settings.fontChoice,
                 textScale: store.settings.textScale)
         }
-        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+        .buttonStyle(WamdaScaleFocusButtonStyle(
+            scale: 1.06, glassBorder: false))
         .focused($chromeFocus, equals: "profile")
     }
 
@@ -912,7 +1007,8 @@ struct RootView: View {
                                        0.9), 1.3),
                 design: store.settings.fontChoice)
         }
-        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+        .buttonStyle(WamdaScaleFocusButtonStyle(
+            scale: 1.06, glassBorder: false))
         .focused($chromeFocus, equals: "addons")
     }
 
@@ -932,7 +1028,8 @@ struct RootView: View {
                 design: store.settings.fontChoice,
                 compact: compact)
         }
-        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+        .buttonStyle(WamdaScaleFocusButtonStyle(
+            scale: 1.06, glassBorder: false))
         .focused($chromeFocus, equals: item.rawValue)
         // قائمتي only: report its frame as the fly-animation
         // target, and pulse (scale only, no ring) when a flown
@@ -945,14 +1042,264 @@ struct RootView: View {
         .scaleEffect(item == .myList && myListNavPulsing
                      ? 1.07 : 1.0)
     }
+
+    // MARK: Launch profile picker «من يشاهد؟» (item 20)
+
+    /// Present once per launch. Resigns every other focus
+    /// owner first, then claims picker focus on the active
+    /// profile next runloop (after the splash unmounts), so
+    /// there is never a second non-nil FocusState fighting.
+    private func presentLaunchProfilePicker() {
+        guard !launchProfilePickerShown else { return }
+        launchProfilePickerShown = true
+        chromeFocus = nil
+        NotificationCenter.default.post(
+            name: .wamdaResignHomeFocus, object: nil)
+        withAnimation(.easeInOut(duration: 0.35)) {
+            showLaunchProfilePicker = true
+        }
+        DispatchQueue.main.async {
+            if showLaunchProfilePicker {
+                launchProfileFocus = store.activeProfileID
+            }
+        }
+    }
+
+    /// Centred overlay over Home (visible behind the dim):
+    /// circular avatars + add-profile, frosted glass card,
+    /// snowy-glass focus. Select dismisses to Home; Menu
+    /// dismisses keeping the current profile.
+    private var launchProfilePicker: some View {
+        ZStack {
+            Color.black.opacity(0.55)
+                .ignoresSafeArea()
+            VStack(spacing: 40) {
+                Text(store.tr("من يشاهد؟", "Who's Watching?"))
+                    .font(WamdaTypography.displayFont(
+                        store.settings, size: 64, weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .fixedSize()
+                // Centred row when it fits; scrolls only
+                // when there are too many profiles.
+                Group {
+                    if store.profiles.count <= 5 {
+                        launchProfileRow
+                    } else {
+                        ScrollView(.horizontal,
+                                   showsIndicators: false) {
+                            launchProfileRow
+                        }
+                    }
+                }
+                .focusSection()
+                Button {
+                    dismissLaunchProfilePicker()
+                } label: {
+                    Text(store.tr("إلغاء", "Cancel"))
+                        .font(WamdaTypography.font(
+                            store.settings, size: 28,
+                            weight: .semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 38)
+                        .padding(.vertical, 16)
+                        .frostedGlass(cornerRadius: 999,
+                                      opacity: 0.55)
+                }
+                .buttonStyle(WamdaScaleFocusButtonStyle(
+                    scale: 1.06, cornerRadius: 999))
+                .focused($launchProfileFocus, equals: "cancel")
+            }
+            .padding(.horizontal, 72)
+            .padding(.vertical, 56)
+            .frostedGlass(cornerRadius: 36, opacity: 0.62)
+            .padding(.horizontal, 90)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .ignoresSafeArea()
+        .onExitCommand { dismissLaunchProfilePicker() }
+    }
+
+    private var launchProfileRow: some View {
+        HStack(alignment: .top, spacing: 36) {
+                ForEach(store.profiles) { profile in
+                    Button {
+                        selectLaunchProfile(profile)
+                    } label: {
+                        LaunchProfileChoiceLabel(
+                            avatar: profile.avatar,
+                            name: profile.name,
+                            isActive: profile.id
+                                == store.activeProfileID,
+                            isKids: profile.isKidsProfile,
+                            hasPIN: ProfileSecurity.hasPIN(
+                                profileID: profile.id),
+                            settings: store.settings)
+                    }
+                    .buttonStyle(
+                        WamdaScaleFocusButtonStyle(
+                            scale: 1.08,
+                            glassBorder: false))
+                    .focused($launchProfileFocus,
+                             equals: profile.id)
+                }
+                Button {
+                    addLaunchProfile()
+                } label: {
+                    LaunchProfileChoiceLabel(
+                        avatar: nil,
+                        name: store.tr("إضافة ملف",
+                                       "Add Profile"),
+                        isActive: false,
+                        isKids: false,
+                        hasPIN: false,
+                        settings: store.settings)
+                }
+                .buttonStyle(WamdaScaleFocusButtonStyle(
+                    scale: 1.08, glassBorder: false))
+                .focused($launchProfileFocus,
+                         equals: "add-profile")
+            }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 24)
+    }
+
+    private func selectLaunchProfile(_ profile: Profile) {
+        let targetID = profile.id
+        dismissLaunchProfilePicker(focusHome: false)
+        // Deferred: picker teardown (and a possible PIN
+        // sheet) must not fight in one update.
+        DispatchQueue.main.async {
+            if targetID != store.activeProfileID {
+                store.requestSwitchProfile(to: targetID)
+            }
+            if store.pinChallenge != nil {
+                pendingHomeFocusAfterPIN = true
+            } else {
+                focusHomeAfterLaunchPicker()
+            }
+        }
+    }
+
+    private func addLaunchProfile() {
+        let base = store.tr("ملف جديد", "New Profile")
+        var name = base
+        var suffix = 2
+        while store.profiles.contains(
+            where: { $0.name == name }) {
+            name = "\(base) \(suffix)"
+            suffix += 1
+        }
+        store.addProfile(name: name)
+        if let created = store.profiles.last {
+            store.switchProfile(to: created.id)
+        }
+        dismissLaunchProfilePicker()
+    }
+
+    private func dismissLaunchProfilePicker(
+        focusHome: Bool = true) {
+        launchProfileFocus = nil
+        withAnimation(.easeInOut(duration: 0.3)) {
+            showLaunchProfilePicker = false
+        }
+        lastInteraction = Date()
+        if focusHome {
+            focusHomeAfterLaunchPicker()
+        }
+    }
+
+    /// Dismissal lands on the Home banner (Home claims it
+    /// now or as soon as one loads), never in the nav pill.
+    private func focusHomeAfterLaunchPicker() {
+        if section == .home {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(
+                    name: .wamdaFocusHomeBanner, object: nil)
+            }
+        } else {
+            chromeFocus = section.rawValue
+        }
+    }
+}
+
+/// One «من يشاهد؟» choice: big circular avatar (or a glass
+/// plus circle for add-profile) + name, snowy-glass ring
+/// and glow on focus, quiet white ring on the active one.
+private struct LaunchProfileChoiceLabel: View {
+    @Environment(\.isFocused) private var isFocused
+    let avatar: ProfileAvatar?
+    let name: String
+    let isActive: Bool
+    let isKids: Bool
+    let hasPIN: Bool
+    let settings: CustomizationSettings
+
+    var body: some View {
+        VStack(spacing: 18) {
+            ZStack {
+                if let avatar {
+                    ProfileAvatarView(avatar: avatar, size: 170)
+                } else {
+                    Circle()
+                        .fill(.ultraThinMaterial.opacity(0.65))
+                        .frame(width: 170, height: 170)
+                        .overlay(
+                            Circle().stroke(
+                                Color.white.opacity(0.45),
+                                lineWidth: 2))
+                    Image(systemName: "plus")
+                        .font(.system(size: 64, weight: .semibold))
+                        .foregroundColor(.white)
+                }
+            }
+            .overlay(
+                Circle().stroke(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(
+                                isFocused ? 0.98
+                                    : (isActive ? 0.55 : 0)),
+                            Color.white.opacity(
+                                isFocused ? 0.50
+                                    : (isActive ? 0.25 : 0))],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing),
+                    lineWidth: isFocused ? 5 : 3))
+            .shadow(color: isFocused
+                    ? Color.white.opacity(0.45) : .clear,
+                    radius: 22, y: 6)
+            Text(name)
+                .font(WamdaTypography.font(
+                    settings, size: 32, weight: .semibold))
+                .foregroundColor(.white)
+                .lineLimit(1)
+                .fixedSize()
+            HStack(spacing: 10) {
+                if isKids {
+                    Image(systemName: "figure.child")
+                }
+                if hasPIN {
+                    Image(systemName: "lock.fill")
+                }
+            }
+            .font(.system(size: 23))
+            .foregroundColor(Color.white.opacity(0.75))
+            .frame(height: 28)
+        }
+        .padding(20)
+        .animation(.easeOut(duration: 0.18), value: isFocused)
+    }
 }
 
 
 // MARK: - Chrome labels
 //
-// ONE focus treatment everywhere (2026-12-22): the focused
-// item scales up and NOTHING else changes — no white/orange
-// outline, no focus fill, no glow, text never recolours.
+// ONE focus treatment everywhere (item 8): frosted snowy
+// glass — translucent white fill, white border, soft white
+// glow, scale. Never orange; text never recolours.
 // Selected (current section) reads as bold white text on a
 // lighter neutral pill/fill, exactly like the reference bar.
 // Nav words are fixed-size: complete, never truncated.
@@ -984,12 +1331,33 @@ struct NavPillLabel: View {
         .foregroundColor(.white)
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
+        // Frosted snowy glass focus (item 8): focused item
+        // gets a translucent white glass fill + bright
+        // white border + glow (scale comes from the button
+        // style); selected keeps its quieter inner pill.
+        // This moving glass capsule IS the nav indicator.
         .background(
             Capsule(style: .continuous)
-                .fill(isSelected
-                      ? Color.white.opacity(0.16)
-                      : Color.clear))
-        .scaleEffect(isFocused ? 1.06 : 1.0)
+                .fill(isFocused
+                      ? Color.white.opacity(0.22)
+                      : (isSelected
+                         ? Color.white.opacity(0.16)
+                         : Color.clear)))
+        .overlay(
+            Capsule(style: .continuous)
+                .stroke(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(
+                                isFocused ? 0.95 : 0),
+                            Color.white.opacity(
+                                isFocused ? 0.45 : 0)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing),
+                    lineWidth: isFocused ? 2.5 : 0))
+        .shadow(color: isFocused
+                ? Color.white.opacity(0.35) : .clear,
+                radius: 14, y: 3)
         .animation(.easeOut(duration: 0.18), value: isFocused)
     }
 }
@@ -1007,10 +1375,11 @@ struct NavButtonLabel: View {
 
     var body: some View {
         HStack(spacing: compact ? 8 : 14) {
-            // Selected indicator: a small accent bar, so the
-            // accent marks position without tinting the text.
+            // Selected indicator: a small white bar (no
+            // orange anywhere in the chrome, item 8).
             Capsule()
-                .fill(isSelected ? palette.accent : Color.clear)
+                .fill(isSelected
+                      ? Color.white.opacity(0.9) : Color.clear)
                 .frame(width: 5, height: fontSize * 1.15)
             Image(systemName: symbol)
                 .frame(width: compact ? 30 : 40)
@@ -1033,8 +1402,25 @@ struct NavButtonLabel: View {
                alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(isSelected ? palette.surface : Color.clear))
-        .scaleEffect(isFocused ? 1.06 : 1.0)
+                .fill(isFocused
+                      ? Color.white.opacity(0.20)
+                      : (isSelected
+                         ? palette.surface : Color.clear)))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(
+                                isFocused ? 0.95 : 0),
+                            Color.white.opacity(
+                                isFocused ? 0.45 : 0)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing),
+                    lineWidth: isFocused ? 2.5 : 0))
+        .shadow(color: isFocused
+                ? Color.white.opacity(0.32) : .clear,
+                radius: 14, y: 3)
         .animation(.easeOut(duration: 0.18), value: isFocused)
     }
 }
@@ -1063,15 +1449,27 @@ struct ProfileChipLabel: View {
             weight: .semibold))
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .scaleEffect(isFocused ? 1.06 : 1.0)
+        .background(
+            Capsule(style: .continuous)
+                .fill(isFocused
+                      ? Color.white.opacity(0.20) : Color.clear))
+        .overlay(
+            Capsule(style: .continuous)
+                .stroke(Color.white.opacity(
+                            isFocused ? 0.9 : 0),
+                        lineWidth: isFocused ? 2.5 : 0))
+        .shadow(color: isFocused
+                ? Color.white.opacity(0.32) : .clear,
+                radius: 14, y: 3)
         .animation(.easeOut(duration: 0.18), value: isFocused)
     }
 }
 
 /// Shared focus treatment for plain-style buttons/cards in
-/// Detail and Browse: scale only — no outline anywhere.
-/// (Name kept for its existing call sites; `palette` and
-/// `cornerRadius` are now unused.)
+/// Detail and Browse: frosted snowy glass border + white
+/// glow + scale (item 8) — never the orange accent.
+/// (Name kept for its existing call sites; `palette` is now
+/// unused.)
 struct AccentFocusRing<Content: View>: View {
     @Environment(\.isFocused) private var isFocused
     let palette: ThemePalette
@@ -1080,6 +1478,22 @@ struct AccentFocusRing<Content: View>: View {
 
     var body: some View {
         content()
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius,
+                                 style: .continuous)
+                    .stroke(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(
+                                    isFocused ? 0.95 : 0),
+                                Color.white.opacity(
+                                    isFocused ? 0.45 : 0)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing),
+                        lineWidth: isFocused ? 3 : 0))
+            .shadow(color: isFocused
+                    ? Color.white.opacity(0.35) : .clear,
+                    radius: 16, y: 4)
             .scaleEffect(isFocused ? 1.06 : 1.0)
             .animation(.easeOut(duration: 0.18), value: isFocused)
     }

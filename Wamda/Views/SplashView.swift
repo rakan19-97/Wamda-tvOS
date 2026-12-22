@@ -154,6 +154,11 @@ struct SplashView: View {
         guard !finished else { return }
         finished = true
         player?.stop()
+        // Resign splash focus BEFORE handing off, so the
+        // «من يشاهد؟» picker (RootView) is the single focus
+        // owner from its first frame — a still-focused
+        // splash tearing down used to fight the next claim.
+        focused = false
         onFinished()
     }
 }

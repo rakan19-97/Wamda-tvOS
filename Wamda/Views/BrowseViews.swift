@@ -650,13 +650,20 @@ struct LibraryView: View {
 
 /// Searches across add-on catalogs that declare the `search` extra.
 ///
-/// Focus/keyboard notes (the old field could not be reached and
-/// dictation inserted nothing): the header row is its own
-/// focusSection, the field owns default focus when the section
-/// opens, and nothing disables or overlays it. Selecting the
-/// focused field opens the tvOS keyboard, whose microphone button
-/// provides Arabic/English dictation into the field; results
-/// update as the text changes (debounced) and on submit.
+/// Compact in-app keyboard (Rakan 2026-12-22): the system tvOS
+/// keyboard is full-screen and hides the results, so search no
+/// longer uses a TextField at all. A frosted-glass keyboard
+/// panel (~40% of the width, leading side) sits beside the live
+/// results; every key press updates `query`, and the existing
+/// 300ms-debounced live search republishes results per letter
+/// while focus stays on the keyboard. Focus crosses between the
+/// panel and the results geometrically (two focusSections), and
+/// the explicit "to results" / "back to keyboard" buttons are a
+/// guaranteed bridge if geometry ever fails. Focus here is
+/// white-on-black glass only — never the amber accent ring the
+/// shared focus styles draw. Trade-off: no system dictation
+/// microphone (that only exists inside the full-screen system
+/// keyboard this replaces).
 struct SearchView: View {
     @EnvironmentObject private var store: AppStore
     @State private var query = ""
@@ -667,81 +674,457 @@ struct SearchView: View {
     /// Monotonic search generation: stale parallel responses
     /// from an older query never overwrite newer results.
     @State private var searchGeneration = 0
-    @FocusState private var searchFieldFocused: Bool
+    /// Focused keyboard key (letter or utility id), restored
+    /// when crossing back from the results.
+    @FocusState private var focusedKeyID: String?
+    @State private var lastFocusedKeyID: String?
     /// Focused result, restored on return from a detail page
-    /// (the field only claims default focus on first entry).
+    /// (the keyboard only claims focus on first entry).
     @FocusState private var focusedResultID: String?
     @State private var lastFocusedResultID: String?
+    /// Keyboard script, independent of the UI language; nil
+    /// follows the UI language until the user toggles it.
+    @State private var keyboardArabicOverride: Bool?
+    @State private var showingNumbers = false
+
+    private var keyboardIsArabic: Bool {
+        keyboardArabicOverride
+            ?? (store.settings.language == .arabic)
+    }
+
+    /// Key rows in VISUAL left-to-right order (the panel forces
+    /// LTR geometry, so focus moves the way the keys look). The
+    /// Arabic rows are the standard layout read right-to-left:
+    /// ض is the rightmost key of the top row, ش of the home row.
+    private var keyRows: [[String]] {
+        if showingNumbers {
+            return [
+                ["1", "2", "3", "4", "5",
+                 "6", "7", "8", "9", "0"],
+                ["-", "/", ":", ";", "(",
+                 ")", "&", "@", "\"", "'"],
+                [".", ",", "?", "!", "_",
+                 "+", "=", "*", "#", "%"],
+            ]
+        }
+        if keyboardIsArabic {
+            return [
+                ["د", "ج", "ح", "خ", "ه", "ع",
+                 "غ", "ف", "ق", "ث", "ص", "ض"],
+                ["ط", "ك", "م", "ن", "ت", "ا",
+                 "ل", "ب", "ي", "س", "ش"],
+                ["ذ", "ظ", "ز", "و", "ة", "ى",
+                 "لا", "ر", "ؤ", "ء", "ئ"],
+            ]
+        }
+        return [
+            ["q", "w", "e", "r", "t",
+             "y", "u", "i", "o", "p"],
+            ["a", "s", "d", "f", "g",
+             "h", "j", "k", "l"],
+            ["z", "x", "c", "v", "b", "n", "m"],
+        ]
+    }
+
+    /// Utility key ids: stable across layouts, so toggling the
+    /// script/numbers never drops focus off the pressed key.
+    private var utilityKeyIDs: [String] {
+        ["key-lang", "key-numbers", "key-space",
+         "key-delete", "key-clear", "key-results"]
+    }
+
+    private var currentKeyIDs: Set<String> {
+        Set(keyRows.flatMap { $0 } + utilityKeyIDs)
+    }
+
+    /// Where focus lands entering the keyboard: the last key
+    /// used if it still exists in this layout, else the first
+    /// letter in reading order.
+    private var keyboardEntryKeyID: String {
+        if let lastFocusedKeyID,
+           currentKeyIDs.contains(lastFocusedKeyID) {
+            return lastFocusedKeyID
+        }
+        if showingNumbers { return "1" }
+        return keyboardIsArabic ? "ض" : "q"
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 28) {
-            HStack(spacing: 28) {
-                TextField(store.tr("ابحث عن فيلم أو مسلسل…",
-                                   "Search movies & shows…"),
-                          text: $query)
-                    .font(WamdaTypography.font(store.settings,
-                                               size: 32))
-                    .frame(minHeight: 72)
-                    .focused($searchFieldFocused)
-                    .submitLabel(.search)
-                    .autocorrectionDisabled(true)
-                    .onSubmit { runSearch() }
-                // Voice search: move focus to the field; selecting
-                // it opens the tvOS keyboard with its dictation
-                // microphone (Arabic + English).
-                Button {
-                    searchFieldFocused = true
-                } label: {
-                    DetailPillLabel(
-                        title: store.tr("بحث صوتي", "Voice Search"),
-                        symbol: "mic.fill",
-                        palette: store.palette)
-                }
-                .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
-                // Never disabled: a disabled button is unfocusable
-                // on tvOS and breaks the focus path.
-                Button {
-                    if query.trimmingCharacters(
-                        in: .whitespaces).isEmpty {
-                        searchFieldFocused = true
-                    } else {
-                        runSearch()
-                    }
-                } label: {
-                    DetailPillLabel(
-                        title: store.tr("بحث", "Search"),
-                        symbol: "magnifyingglass",
-                        palette: store.palette)
-                }
-                .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+        GeometryReader { geo in
+            HStack(alignment: .top, spacing: 36) {
+                keyboardPanel(
+                    width: max(geo.size.width * 0.40, 540))
+                resultsColumn
             }
-            .padding(.horizontal, WamdaMetrics.sideMargin)
-            .padding(.top, WamdaMetrics.verticalMargin)
-            .focusSection()
+            .padding(.horizontal, 60)
+            .padding(.top, 24)
+            .padding(.bottom, 48)
+            .frame(width: geo.size.width,
+                   height: geo.size.height)
+        }
+        // True black behind the glass, whatever the theme.
+        .background(Color.black.ignoresSafeArea())
+        .onChange(of: focusedKeyID) { _, newValue in
+            if let newValue { lastFocusedKeyID = newValue }
+        }
+        .onChange(of: focusedResultID) { _, newValue in
+            if let newValue { lastFocusedResultID = newValue }
+        }
+        .onChange(of: results.map(\.id)) { _, newIDs in
+            // A live republish removed the focused poster:
+            // keep focus in the grid (first result) or hand it
+            // back to the keyboard, never drop it entirely.
+            guard let staleID = focusedResultID,
+                  !newIDs.contains(staleID) else {
+                return
+            }
+            // Next runloop: re-aiming focus inside the update
+            // that removed the poster fought the focus engine
+            // elsewhere in the app.
+            DispatchQueue.main.async {
+                guard focusedResultID == nil
+                        || focusedResultID == staleID else {
+                    return
+                }
+                if let first = newIDs.first {
+                    focusedResultID = first
+                } else {
+                    focusedResultID = nil
+                    focusedKeyID = keyboardEntryKeyID
+                }
+            }
+        }
+        .onAppear {
+            // Returning from a result's detail page restores
+            // that poster; first entry focuses the keyboard.
+            // Deferred: claiming focus synchronously in
+            // onAppear fought the chrome's own claim before.
+            Task { @MainActor in
+                if let lastFocusedResultID,
+                   results.contains(
+                    where: { $0.id == lastFocusedResultID }) {
+                    focusedResultID = lastFocusedResultID
+                } else {
+                    focusedKeyID = keyboardEntryKeyID
+                }
+            }
+        }
+        .onChange(of: query) { _, newValue in
+            // Live results per typed letter (debounced 300ms so
+            // add-ons are not hit on every keystroke; cancelling
+            // the task + bumping the generation drops stale
+            // in-flight responses). Previous results stay on
+            // screen beside the keyboard while the new query
+            // loads — blanking per letter felt like lag.
+            searchTask?.cancel()
+            let term = newValue.trimmingCharacters(
+                in: .whitespaces)
+            if term.isEmpty {
+                results = []
+                searchedOnce = false
+                isSearching = false
+                return
+            }
+            searchGeneration += 1
+            searchTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard !Task.isCancelled else { return }
+                await search(term: term)
+            }
+        }
+    }
+
+    // MARK: Keyboard panel
+
+    private func keyboardPanel(width: CGFloat) -> some View {
+        VStack(spacing: 16) {
+            queryField
+            // LTR geometry inside the panel: key order and
+            // left/right focus movement match what is drawn,
+            // in both UI languages.
+            VStack(spacing: 12) {
+                ForEach(keyRows.indices, id: \.self) { row in
+                    HStack(spacing: 8) {
+                        ForEach(keyRows[row], id: \.self) { key in
+                            letterKey(key)
+                        }
+                    }
+                    .frame(maxHeight: .infinity)
+                }
+                utilityRow
+                    .frame(height: 80)
+            }
+            .environment(\.layoutDirection, .leftToRight)
+            resultsButton
+                .frame(height: 68)
             Text(store.tr(
-                "اختر حقل البحث لفتح لوحة المفاتيح، ومنها زر الميكروفون للإملاء الصوتي بالعربي أو الإنجليزي. النتائج تتحدث أثناء الكتابة.",
-                "Select the search field to open the keyboard; its microphone button dictates in Arabic or English. Results update as you type."))
-                .font(WamdaTypography.font(store.settings,
-                                           size: WamdaMetrics.captionSize))
-                .foregroundColor(store.palette.secondaryText)
-                .lineLimit(3)
+                "النتائج تتحدث مع كل حرف. حرّك لليسار أو اضغط «إلى النتائج» للتنقل فيها.",
+                "Results update with every letter. Move right or press To Results to browse them."))
+                .font(WamdaTypography.font(
+                    store.settings,
+                    size: WamdaMetrics.captionSize))
+                .foregroundColor(.white.opacity(0.55))
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, WamdaMetrics.sideMargin)
+        }
+        .padding(24)
+        .frame(width: width)
+        .frame(maxHeight: .infinity)
+        .frostedGlass(cornerRadius: 32)
+        .focusSection()
+    }
+
+    /// Read-only query display (NOT a TextField: selecting one
+    /// is what opened the full-screen system keyboard).
+    private var queryField: some View {
+        HStack(spacing: 18) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 30, weight: .semibold))
+                .foregroundColor(.white.opacity(0.65))
+            Text(query.isEmpty
+                 ? store.tr("ابحث عن فيلم أو مسلسل…",
+                            "Search movies & shows…")
+                 : query)
+                .font(WamdaTypography.font(store.settings,
+                                           size: 32,
+                                           weight: .semibold))
+                .foregroundColor(query.isEmpty
+                                 ? .white.opacity(0.45)
+                                 : .white)
+                .lineLimit(1)
+                // Keep the end of a long query visible.
+                .truncationMode(.head)
+                .minimumScaleFactor(0.7)
+            Spacer(minLength: 0)
+            if isSearching {
+                ProgressView()
+                    .tint(.white)
+            }
+        }
+        .padding(.horizontal, 26)
+        .frame(height: 88)
+        .frostedGlass(cornerRadius: 20)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(query.isEmpty
+            ? store.tr("حقل البحث فارغ", "Search field, empty")
+            : query)
+    }
+
+    private func letterKey(_ key: String) -> some View {
+        Button {
+            appendToQuery(key)
+        } label: {
+            // Fixed glyph size: the 200% text-size setting
+            // would overflow a 12-across Arabic row.
+            Text(key)
+                .font(.system(size: 30, weight: .semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .buttonStyle(SearchGlassKeyStyle(cornerRadius: 16))
+        .focused($focusedKeyID, equals: key)
+        .accessibilityLabel(key)
+    }
+
+    private var utilityRow: some View {
+        HStack(spacing: 8) {
+            utilityKey(id: "key-lang",
+                       title: keyboardIsArabic ? "EN" : "عربي",
+                       label: store.tr("تبديل لغة لوحة المفاتيح",
+                                       "Switch keyboard language")) {
+                keyboardArabicOverride = !keyboardIsArabic
+            }
+            .frame(width: 104)
+            utilityKey(id: "key-numbers",
+                       title: showingNumbers
+                           ? (keyboardIsArabic ? "أبجد" : "ABC")
+                           : "123",
+                       label: store.tr("الأرقام والرموز",
+                                       "Numbers and symbols")) {
+                showingNumbers.toggle()
+            }
+            .frame(width: 104)
+            // Space takes the leftover width.
+            utilityKey(id: "key-space",
+                       title: store.tr("مسافة", "Space"),
+                       label: store.tr("مسافة", "Space")) {
+                appendSpace()
+            }
+            utilityKey(id: "key-delete",
+                       symbol: "delete.left",
+                       label: store.tr("حذف حرف",
+                                       "Delete character")) {
+                if !query.isEmpty { query.removeLast() }
+            }
+            .frame(width: 104)
+            utilityKey(id: "key-clear",
+                       symbol: "xmark.circle",
+                       label: store.tr("مسح البحث",
+                                       "Clear search")) {
+                query = ""
+            }
+            .frame(width: 104)
+        }
+    }
+
+    private func utilityKey(id: String,
+                            title: String? = nil,
+                            symbol: String? = nil,
+                            label: String,
+                            action: @escaping () -> Void)
+        -> some View {
+        Button(action: action) {
+            Group {
+                if let symbol {
+                    Image(systemName: symbol)
+                        .font(.system(size: 30,
+                                      weight: .semibold))
+                } else {
+                    Text(title ?? "")
+                        .font(.system(size: 26,
+                                      weight: .semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+            }
+        }
+        .buttonStyle(SearchGlassKeyStyle(cornerRadius: 16))
+        .focused($focusedKeyID, equals: id)
+        .accessibilityLabel(label)
+    }
+
+    /// Guaranteed keyboard -> results bridge (geometric focus
+    /// movement across the two sections also works). Never
+    /// disabled: a disabled button is unfocusable on tvOS and
+    /// breaks the focus path.
+    private var resultsButton: some View {
+        Button {
+            goToResults()
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "rectangle.grid.2x2")
+                    .font(.system(size: 26, weight: .semibold))
+                Text(results.isEmpty
+                     ? store.tr("إلى النتائج", "To Results")
+                     : store.tr("إلى النتائج (\(results.count))",
+                                "To Results (\(results.count))"))
+                    .font(WamdaTypography.font(
+                        store.settings, size: 28,
+                        weight: .bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+        }
+        .buttonStyle(SearchGlassKeyStyle(cornerRadius: 20))
+        .focused($focusedKeyID, equals: "key-results")
+    }
+
+    private func appendToQuery(_ key: String) {
+        guard query.count < 80 else { return }
+        query += key
+    }
+
+    private func appendSpace() {
+        guard !query.isEmpty, !query.hasSuffix(" "),
+              query.count < 80 else { return }
+        query += " "
+    }
+
+    private func goToResults() {
+        if let lastFocusedResultID,
+           results.contains(
+            where: { $0.id == lastFocusedResultID }) {
+            focusedResultID = lastFocusedResultID
+        } else if let first = results.first {
+            focusedResultID = first.id
+        } else {
+            // Nothing to cross to yet: search right now
+            // instead of waiting out the debounce.
+            runSearch()
+        }
+    }
+
+    // MARK: Results column
+
+    private var resultsColumn: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack(spacing: 18) {
+                Text(store.tr("النتائج", "Results"))
+                    .font(WamdaTypography.font(
+                        store.settings,
+                        size: WamdaMetrics.rowTitleSize,
+                        weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                if !results.isEmpty {
+                    Text("\(results.count)")
+                        .font(WamdaTypography.font(
+                            store.settings, size: 28,
+                            weight: .semibold))
+                        .foregroundColor(.white.opacity(0.55))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                // Guaranteed results -> keyboard bridge.
+                Button {
+                    focusedKeyID = keyboardEntryKeyID
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "keyboard")
+                            .font(.system(size: 24,
+                                          weight: .semibold))
+                        Text(store.tr("لوحة المفاتيح",
+                                      "Keyboard"))
+                            .font(WamdaTypography.font(
+                                store.settings, size: 26,
+                                weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 24)
+                    .frame(height: 58)
+                }
+                .buttonStyle(SearchGlassKeyStyle(
+                    cornerRadius: 29, expands: false))
+            }
 
             if store.enabledAddons.isEmpty {
-                EmptyStateView(
+                searchEmptyState(
                     symbol: "magnifyingglass",
-                    title: store.tr("لا توجد إضافات للبحث فيها", "No add-ons to search"),
+                    title: store.tr("لا توجد إضافات للبحث فيها",
+                                    "No add-ons to search"),
                     message: store.tr(
                         "البحث يشتغل عبر كتالوجات إضافاتك. استورد إضافة أولًا من الإعدادات.",
                         "Search runs across your add-ons' catalogs. Import an add-on in Settings first."))
+            } else if query.trimmingCharacters(
+                in: .whitespaces).isEmpty {
+                searchEmptyState(
+                    symbol: "keyboard",
+                    title: store.tr("ابدأ الكتابة",
+                                    "Start typing"),
+                    message: store.tr(
+                        "اكتب من لوحة المفاتيح وستظهر النتائج هنا مع كل حرف.",
+                        "Type on the keyboard and results will appear here with every letter."))
             } else if isSearching && results.isEmpty {
-                ProgressView()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if searchedOnce && results.isEmpty && !isSearching {
-                EmptyStateView(
+                VStack(spacing: 24) {
+                    ProgressView()
+                        .tint(.white)
+                    Text(store.tr("جارٍ البحث…", "Searching…"))
+                        .font(WamdaTypography.font(
+                            store.settings,
+                            size: WamdaMetrics.bodySize,
+                            weight: .semibold))
+                        .foregroundColor(.white.opacity(0.65))
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity,
+                       maxHeight: .infinity)
+            } else if searchedOnce && results.isEmpty
+                        && !isSearching {
+                searchEmptyState(
                     symbol: "magnifyingglass",
-                    title: store.tr("ما لقينا شيئًا", "No results"),
+                    title: store.tr("ما لقينا شيئًا",
+                                    "No results"),
                     message: store.tr(
                         "جرّب كلمة ثانية، أو تأكد أن إضافاتك تدعم البحث.",
                         "Try another term, or check that your add-ons support search."))
@@ -758,16 +1141,19 @@ struct SearchView: View {
                             NavigationLink(value: meta) {
                                 PosterCard(meta: meta)
                             }
-                            .buttonStyle(WamdaFocusButtonStyle(
-                                cornerRadius: store.palette
-                                    .cardCornerRadius))
+                            .buttonStyle(
+                                SearchWhiteFocusStyle(
+                                    cornerRadius: store.palette
+                                        .cardCornerRadius))
                             .focused($focusedResultID,
                                      equals: meta.id)
                         }
                     }
-                    .padding(.horizontal, WamdaMetrics.sideMargin)
-                    .padding(.top, 28)
-                    .padding(.bottom, WamdaMetrics.verticalMargin)
+                    // Room for the focus scale/ring so the
+                    // scroll view does not clip them.
+                    .padding(.horizontal, 14)
+                    .padding(.top, 14)
+                    .padding(.bottom, 40)
                     // LTR grid geometry (RTL focus fix, see
                     // PosterRow); card text stays RTL-aware.
                     .environment(\.layoutDirection, .leftToRight)
@@ -775,47 +1161,39 @@ struct SearchView: View {
                 .focusSection()
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity,
+               alignment: .topLeading)
         .focusSection()
-        .defaultFocus($searchFieldFocused, true)
-        .onChange(of: focusedResultID) { _, newValue in
-            if let newValue { lastFocusedResultID = newValue }
+    }
+
+    /// Compact empty state sized for the results column
+    /// (EmptyStateView assumes the full screen width).
+    private func searchEmptyState(symbol: String,
+                                  title: String,
+                                  message: String)
+        -> some View {
+        VStack(spacing: 22) {
+            Image(systemName: symbol)
+                .font(.system(size: 64))
+                .foregroundColor(.white.opacity(0.55))
+            Text(title)
+                .font(WamdaTypography.displayFont(
+                    store.settings, size: 40, weight: .bold))
+                .foregroundColor(.white)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+            Text(message)
+                .font(WamdaTypography.font(
+                    store.settings,
+                    size: WamdaMetrics.bodySize))
+                .foregroundColor(.white.opacity(0.65))
+                .multilineTextAlignment(.center)
+                .lineLimit(4)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .onAppear {
-            // Returning from a result's detail page restores
-            // that poster; first entry focuses the field.
-            Task { @MainActor in
-                if let lastFocusedResultID,
-                   results.contains(
-                    where: { $0.id == lastFocusedResultID }) {
-                    focusedResultID = lastFocusedResultID
-                } else {
-                    searchFieldFocused = true
-                }
-            }
-        }
-        .onChange(of: query) { _, newValue in
-            // Live results while typing/dictating (debounced so
-            // add-ons are not hit on every keystroke).
-            searchTask?.cancel()
-            let term = newValue.trimmingCharacters(
-                in: .whitespaces)
-            if term.isEmpty {
-                results = []
-                searchedOnce = false
-                isSearching = false
-                return
-            }
-            // Live per-letter (Rakan 2026-12-22): every
-            // character searches after a short 300ms debounce;
-            // cancelling the task + bumping the generation
-            // drops stale in-flight responses.
-            searchGeneration += 1
-            searchTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 300_000_000)
-                guard !Task.isCancelled else { return }
-                await search(term: term)
-            }
-        }
+        .padding(44)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frostedGlass(cornerRadius: 32)
     }
 
     private func runSearch() {
@@ -886,6 +1264,97 @@ struct SearchView: View {
         }
         guard generation == searchGeneration else { return }
         isSearching = false
+    }
+}
+
+/// Frosted-glass key with a WHITE focus treatment (solid white
+/// fill, black glyph, slight scale) — deliberately not
+/// WamdaFocusButtonStyle, whose ring is the amber accent.
+/// The label must not set its own foreground colour; this
+/// style owns it so focus can invert it.
+private struct SearchGlassKeyStyle: ButtonStyle {
+    var cornerRadius: CGFloat = 16
+    /// Keys fill their row cell; pills size to their label.
+    var expands: Bool = true
+
+    func makeBody(configuration: Configuration) -> some View {
+        KeyBody(configuration: configuration,
+                cornerRadius: cornerRadius,
+                expands: expands)
+    }
+
+    private struct KeyBody: View {
+        @Environment(\.isFocused) private var isFocused
+        let configuration: ButtonStyleConfiguration
+        let cornerRadius: CGFloat
+        let expands: Bool
+
+        var body: some View {
+            configuration.label
+                .foregroundColor(isFocused ? .black : .white)
+                .frame(maxWidth: expands ? .infinity : nil,
+                       maxHeight: expands ? .infinity : nil)
+                .background {
+                    if isFocused {
+                        RoundedRectangle(
+                            cornerRadius: cornerRadius,
+                            style: .continuous)
+                            .fill(Color.white)
+                    } else {
+                        // The shared app glass recipe.
+                        FrostedGlassBackground(
+                            cornerRadius: cornerRadius)
+                    }
+                }
+                .shadow(color: isFocused
+                        ? .white.opacity(0.30) : .clear,
+                        radius: 16, y: 4)
+                .focusEffectDisabled()
+                .scaleEffect(configuration.isPressed
+                             ? 0.96
+                             : (isFocused ? 1.06 : 1))
+                .animation(.easeOut(duration: 0.16),
+                           value: isFocused)
+                .animation(.easeOut(duration: 0.10),
+                           value: configuration.isPressed)
+        }
+    }
+}
+
+/// White ring + scale for result posters (no amber accent).
+private struct SearchWhiteFocusStyle: ButtonStyle {
+    var cornerRadius: CGFloat = 22
+
+    func makeBody(configuration: Configuration) -> some View {
+        PosterBody(configuration: configuration,
+                   cornerRadius: cornerRadius)
+    }
+
+    private struct PosterBody: View {
+        @Environment(\.isFocused) private var isFocused
+        let configuration: ButtonStyleConfiguration
+        let cornerRadius: CGFloat
+
+        var body: some View {
+            configuration.label
+                .focusEffectDisabled()
+                .overlay(
+                    RoundedRectangle(
+                        cornerRadius: cornerRadius,
+                        style: .continuous)
+                        .stroke(Color.white,
+                                lineWidth: isFocused ? 3.5 : 0))
+                .shadow(color: isFocused
+                        ? .white.opacity(0.35) : .clear,
+                        radius: 18, y: 6)
+                .scaleEffect(configuration.isPressed
+                             ? 0.98
+                             : (isFocused ? 1.05 : 1))
+                .animation(.easeOut(duration: 0.18),
+                           value: isFocused)
+                .animation(.easeOut(duration: 0.12),
+                           value: configuration.isPressed)
+        }
     }
 }
 

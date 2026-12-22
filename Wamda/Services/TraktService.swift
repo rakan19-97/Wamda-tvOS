@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // MARK: - Trakt sync (progress + watched history bridge Wamda <-> Infuse)
@@ -16,15 +17,29 @@ import Foundation
 // - Before handing a stream to Infuse, the latest Trakt position for
 //   that item is passed as Infuse's resume position.
 //
-// Auth: the user creates his own Trakt API app (trakt.tv/oauth/
-// applications, redirect urn:ietf:wg:oauth:2.0:oob) and enters its
-// Client ID + Secret in the Sync section. No credentials are embedded
-// in the app. Device-code OAuth: POST /oauth/device/code, user enters
-// the code at trakt.tv/activate, we poll POST /oauth/device/token.
-// Access/refresh tokens and the client secret live in the Keychain
-// only. API base https://api.trakt.tv with headers
+// Auth (item 17): the user creates his own Trakt API app and
+// enters ONLY its Client ID in the Sync section — Trakt has
+// deprecated the Client Secret for user sign-in in favour of
+// PKCE, and new apps may not even receive a secret. The secret
+// field stays as an optional legacy fallback: when present it
+// is sent, when absent nothing requires it. No credentials are
+// embedded in the app.
+// - Primary TV flow: device-code OAuth on the auth host
+//   (POST https://auth.trakt.tv/oauth/device/code, user enters
+//   the code at the verification URL, poll
+//   POST https://auth.trakt.tv/oauth/device/token) with
+//   client_id only (+ legacy secret only if the user saved one).
+// - PKCE (S256) authorization-code flow is implemented below
+//   (authorize URL builder + code exchange with code_verifier,
+//   never a secret) for any surface that can open a browser
+//   and receive the redirect.
+// - Refresh sends the secret only when one is stored.
+// Access/refresh tokens and any legacy secret live in the
+// Keychain only. API base https://api.trakt.tv with headers
 // trakt-api-version: 2, trakt-api-key: <client_id>,
-// Authorization: Bearer <access_token>.
+// Authorization: Bearer <access_token>. OAuth routes go to
+// https://auth.trakt.tv per current Trakt docs (the old code
+// posted them to the API host).
 //
 // Identity mapping is strict: only IMDb (tt…) and TMDB (tmdb:…) ids
 // from add-on meta/video ids are mapped, including episode ids like
@@ -145,7 +160,7 @@ enum TraktError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingCredentials:
-            return "أدخل Client ID وClient Secret الخاصين بتطبيق Trakt تبعك أولًا."
+            return "أدخل Client ID الخاص بتطبيق Trakt تبعك أولًا — ما تحتاج Client Secret."
         case .notConnected:
             return "Trakt غير مربوط بعد."
         case .rateLimited:
@@ -189,6 +204,12 @@ final class TraktService: ObservableObject {
 
     private static let lastSyncKey = "wamda.trakt.lastSync"
     private let baseURL = "https://api.trakt.tv"
+    /// OAuth host per current Trakt docs: authorize, token,
+    /// refresh, revoke and the device flow all live here.
+    private let authBaseURL = "https://auth.trakt.tv"
+    /// PKCE verifier for an in-flight authorization-code flow.
+    /// Memory only, one sign-in, discarded after exchange.
+    private var pkceVerifier: String?
 
     private init() {
         isConnected = KeychainStore.load(
@@ -197,18 +218,34 @@ final class TraktService: ObservableObject {
         lastSyncDate = stored > 0 ? Date(timeIntervalSince1970: stored) : nil
     }
 
+    /// Client ID alone is enough (item 17): Trakt deprecated
+    /// the secret for user sign-in (PKCE instead), so requiring
+    /// it blocked every new app that never received one.
     var hasCredentials: Bool {
         KeychainStore.load(KeychainStore.Keys.traktClientID) != nil
-            && KeychainStore.load(KeychainStore.Keys.traktClientSecret) != nil
     }
 
-    func saveCredentials(clientID: String, clientSecret: String) {
+    /// Whether a legacy secret is also stored (optional).
+    var hasClientSecret: Bool {
+        KeychainStore.load(KeychainStore.Keys.traktClientSecret) != nil
+    }
+
+    /// Save the Client ID; the secret is optional legacy. An
+    /// empty secret clears any stored one so it stops being
+    /// sent — saving ID-only is a deliberate choice.
+    func saveCredentials(clientID: String,
+                         clientSecret: String = "") {
         let id = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         let secret = clientSecret.trimmingCharacters(
             in: .whitespacesAndNewlines)
-        guard !id.isEmpty, !secret.isEmpty else { return }
+        guard !id.isEmpty else { return }
         KeychainStore.save(id, for: KeychainStore.Keys.traktClientID)
-        KeychainStore.save(secret, for: KeychainStore.Keys.traktClientSecret)
+        if secret.isEmpty {
+            KeychainStore.delete(KeychainStore.Keys.traktClientSecret)
+        } else {
+            KeychainStore.save(secret,
+                               for: KeychainStore.Keys.traktClientSecret)
+        }
         lastError = nil
     }
 
@@ -229,9 +266,7 @@ final class TraktService: ObservableObject {
 
     func beginConnect() async {
         guard let clientID = KeychainStore.load(
-            KeychainStore.Keys.traktClientID),
-              KeychainStore.load(
-                KeychainStore.Keys.traktClientSecret) != nil else {
+            KeychainStore.Keys.traktClientID) else {
             lastError = TraktError.missingCredentials.localizedDescription
             return
         }
@@ -251,7 +286,7 @@ final class TraktService: ObservableObject {
             deviceCode = code
             userCode = shown
             verificationURL = (json["verification_url"] as? String)
-                ?? "https://trakt.tv/activate"
+                ?? "https://auth.trakt.tv/activate"
             let interval = (json["interval"] as? NSNumber)?.doubleValue ?? 5
             let expiresIn = (json["expires_in"] as? NSNumber)?.doubleValue
                 ?? 600
@@ -274,14 +309,116 @@ final class TraktService: ObservableObject {
         userCode = nil
         verificationURL = nil
         deviceCode = nil
+        pkceVerifier = nil
+    }
+
+    // MARK: PKCE authorization-code flow (item 17)
+    //
+    // Trakt's recommended sign-in: no client_secret anywhere.
+    // A fresh code_verifier (43-128 chars, unreserved set) is
+    // generated per sign-in, its SHA-256 base64url digest goes
+    // to the authorize URL as code_challenge (S256, the only
+    // method Trakt supports), and the verifier itself is sent
+    // once at token exchange. The device flow above stays the
+    // primary TV path (no browser on tvOS); this is for any
+    // surface that can open the authorize page and receive
+    // the redirect back.
+
+    /// Build the PKCE authorize URL for the saved Client ID.
+    /// Stores the verifier in memory for the exchange; calling
+    /// again replaces it (one sign-in at a time).
+    func pkceAuthorizeURL(redirectURI: String) -> URL? {
+        guard let clientID = KeychainStore.load(
+            KeychainStore.Keys.traktClientID) else {
+            lastError = TraktError.missingCredentials
+                .localizedDescription
+            return nil
+        }
+        let verifier = Self.makeCodeVerifier()
+        pkceVerifier = verifier
+        var components = URLComponents(
+            string: authBaseURL + "/oauth/authorize")
+        components?.queryItems = [
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "client_id", value: clientID),
+            URLQueryItem(name: "redirect_uri", value: redirectURI),
+            URLQueryItem(name: "code_challenge",
+                         value: Self.codeChallenge(for: verifier)),
+            URLQueryItem(name: "code_challenge_method",
+                         value: "S256")
+        ]
+        return components?.url
+    }
+
+    /// Exchange an authorization code for tokens with the
+    /// stored PKCE verifier. No client_secret is sent.
+    func exchangeAuthorizationCode(_ code: String,
+                                   redirectURI: String) async {
+        guard let clientID = KeychainStore.load(
+            KeychainStore.Keys.traktClientID),
+              let verifier = pkceVerifier else {
+            lastError = TraktError.missingCredentials
+                .localizedDescription
+            return
+        }
+        isConnecting = true
+        lastError = nil
+        defer {
+            isConnecting = false
+            pkceVerifier = nil
+        }
+        do {
+            let (data, status) = try await rawRequest(
+                method: "POST", path: "/oauth/token",
+                body: ["code": code,
+                       "client_id": clientID,
+                       "redirect_uri": redirectURI,
+                       "grant_type": "authorization_code",
+                       "code_verifier": verifier],
+                authorized: false)
+            guard status == 200 else {
+                throw TraktError.http(status)
+            }
+            try storeTokens(from: data)
+            isConnected = true
+            store?.settings.traktSyncEnabled = true
+            await pullSync(force: true)
+        } catch {
+            lastError = (error as? LocalizedError)?
+                .errorDescription ?? error.localizedDescription
+        }
+    }
+
+    /// 64-char verifier from the RFC 7636 unreserved set,
+    /// drawn from the system CSPRNG.
+    static func makeCodeVerifier() -> String {
+        let alphabet = Array(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                + "abcdefghijklmnopqrstuvwxyz"
+                + "0123456789-._~")
+        var generator = SystemRandomNumberGenerator()
+        return String((0..<64).map { _ in
+            alphabet[Int.random(in: 0..<alphabet.count,
+                                using: &generator)]
+        })
+    }
+
+    /// S256 challenge: base64url(SHA-256(verifier)), no padding.
+    static func codeChallenge(for verifier: String) -> String {
+        let digest = SHA256.hash(data: Data(verifier.utf8))
+        return Data(digest).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
     }
 
     private func pollForToken(interval: Double, expiresIn: Double) async {
         guard let code = deviceCode,
               let clientID = KeychainStore.load(
-                KeychainStore.Keys.traktClientID),
-              let clientSecret = KeychainStore.load(
-                KeychainStore.Keys.traktClientSecret) else { return }
+                KeychainStore.Keys.traktClientID) else { return }
+        // Legacy secret only when the user actually saved one.
+        let clientSecret = KeychainStore.load(
+            KeychainStore.Keys.traktClientSecret)
         var wait = max(interval, 1)
         let deadline = Date().addingTimeInterval(expiresIn)
         while !Task.isCancelled, Date() < deadline {
@@ -289,11 +426,14 @@ final class TraktService: ObservableObject {
                 nanoseconds: UInt64(wait * 1_000_000_000))
             if Task.isCancelled { return }
             do {
+                var tokenBody: [String: Any] = [
+                    "code": code, "client_id": clientID]
+                if let clientSecret {
+                    tokenBody["client_secret"] = clientSecret
+                }
                 let (data, status) = try await rawRequest(
                     method: "POST", path: "/oauth/device/token",
-                    body: ["code": code,
-                           "client_id": clientID,
-                           "client_secret": clientSecret],
+                    body: tokenBody,
                     authorized: false)
                 switch status {
                 case 200:
@@ -371,18 +511,21 @@ final class TraktService: ObservableObject {
         guard let refresh = KeychainStore.load(
             KeychainStore.Keys.traktRefreshToken),
               let clientID = KeychainStore.load(
-                KeychainStore.Keys.traktClientID),
-              let clientSecret = KeychainStore.load(
-                KeychainStore.Keys.traktClientSecret) else {
+                KeychainStore.Keys.traktClientID) else {
             return access
+        }
+        var refreshBody: [String: Any] = [
+            "refresh_token": refresh,
+            "client_id": clientID,
+            "redirect_uri": "urn:ietf:wg:oauth:2.0:oob",
+            "grant_type": "refresh_token"]
+        if let clientSecret = KeychainStore.load(
+            KeychainStore.Keys.traktClientSecret) {
+            refreshBody["client_secret"] = clientSecret
         }
         let (data, status) = try await rawRequest(
             method: "POST", path: "/oauth/token",
-            body: ["refresh_token": refresh,
-                   "client_id": clientID,
-                   "client_secret": clientSecret,
-                   "redirect_uri": "urn:ietf:wg:oauth:2.0:oob",
-                   "grant_type": "refresh_token"],
+            body: refreshBody,
             authorized: false)
         guard status == 200 else {
             if status == 401 || status == 400 {
@@ -404,7 +547,11 @@ final class TraktService: ObservableObject {
         if Date() < rateLimitedUntil {
             throw TraktError.rateLimited
         }
-        guard let url = URL(string: baseURL + path) else {
+        // OAuth routes live on the auth host; everything else
+        // stays on the API host (current Trakt docs).
+        let host = path.hasPrefix("/oauth/")
+            ? authBaseURL : baseURL
+        guard let url = URL(string: host + path) else {
             throw TraktError.network(path)
         }
         var request = URLRequest(url: url)

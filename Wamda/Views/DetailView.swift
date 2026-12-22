@@ -52,13 +52,15 @@ struct DetailView: View {
     /// disabled Play button could not be reached at all).
     @FocusState private var focusedAction: DetailAction?
     /// Focus target inside the stream list (RankedStream.id, or
-    /// "smart-play"). Source / episode-source presses move FOCUS
+    /// "my-settings"). Source / episode-source presses move FOCUS
     /// here, not just scroll — scrolling alone left focus behind
     /// on the action row (audit item).
     @FocusState private var focusedStreamID: String?
     /// Source was pressed before streams arrived: focus the list
     /// as soon as loadStreams finishes.
     @State private var pendingStreamFocus = false
+    /// Note under the «إعداداتي» card when no link matches.
+    @State private var mySettingsNote: String?
     @State private var didSetInitialFocus = false
     enum DetailAction: Hashable {
         case play, source, trailer, myList, like, dislike, watched
@@ -147,7 +149,7 @@ struct DetailView: View {
                                  settings: store.settings)
     }
 
-    /// Move focus into the stream list (smart-play card first,
+    /// Move focus into the stream list («إعداداتي» card first,
     /// else first displayed stream). If streams have not arrived
     /// yet and `allowPending` is set, remember the intent and
     /// apply it in loadStreams; once loading has finished a
@@ -169,8 +171,8 @@ struct DetailView: View {
             target = best.id
         } else if let first = focusable.first {
             target = first.id
-        } else if bestStream != nil {
-            target = "smart-play"
+        } else if mySettingsStream != nil {
+            target = "my-settings"
         } else {
             target = nil
         }
@@ -273,23 +275,39 @@ struct DetailView: View {
         return videos[index + 1]
     }
 
-    /// Outro skip → next episode: close the player, select the next
-    /// episode, and auto-play its best stream once loaded.
-    private func advanceToNextEpisode() {
-        guard let next = nextVideo else { return }
+    /// Episode before the active one, for the player's
+    /// previous-episode control.
+    private var previousVideo: MetaVideo? {
+        guard let index = videos.firstIndex(
+            where: { $0.id == activeVideoID }),
+              index > 0 else { return nil }
+        return videos[index - 1]
+    }
+
+    /// Player next/previous (and outro skip → next): close the
+    /// player, select that episode, and auto-play the link
+    /// matching «إعداداتي» once its streams finish loading
+    /// (pendingAutoPlayNext in loadStreams; no match = focus
+    /// lands in the source list instead of a dead end).
+    private func moveToEpisode(_ video: MetaVideo?) {
+        guard let video else { return }
         pendingAutoPlayNext = true
         playback = nil
-        selectedVideoID = next.id
-        if let season = next.season { selectedSeason = season }
+        selectedVideoID = video.id
+        if let season = video.season { selectedSeason = season }
     }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading,
-                       spacing: WamdaMetrics.rowSpacing) {
-                    header
-                    actions(proxy)
+                // Approved mockup order, rich but organized:
+                // hero (poster + right-side frosted panel with
+                // title/ratings/synopsis/cast/icon actions),
+                // then seasons/episodes, similar strip, and
+                // finally the source list. One column, generous
+                // section spacing — nothing competes.
+                VStack(alignment: .leading, spacing: 48) {
+                    header(proxy)
                     if isSeries { episodesSection(proxy) }
                     similarSection
                     streamsSection
@@ -309,15 +327,23 @@ struct DetailView: View {
             // in all four directions from there.
             .ignoresSafeArea()
             .focusSection()
-            .defaultFocus($focusedAction, .play)
+            // Item 5: exactly ONE focus indicator. No
+            // .defaultFocus here — it competed with the manual
+            // initial-focus assignment in onAppear and could
+            // paint a second highlighted element. Initial focus
+            // is set once, manually, below; every button draws
+            // its single snowy-glass ring via
+            // SnowyGlassFocusButtonStyle and labels draw none.
         }
         .background { detailBackdrop }
         // Menu/back pops exactly this page (never exits the app).
         .onExitCommand { dismiss() }
         .fullScreenCover(item: $playback) { request in
             PlayerView(request: request,
-                       onSkipToNextEpisode: nextVideo == nil
-                           ? nil : { advanceToNextEpisode() })
+                       onNextEpisode: nextVideo == nil
+                           ? nil : { moveToEpisode(nextVideo) },
+                       onPreviousEpisode: previousVideo == nil
+                           ? nil : { moveToEpisode(previousVideo) })
                 .environmentObject(store)
         }
         .sheet(isPresented: $showComparison) {
@@ -351,6 +377,11 @@ struct DetailView: View {
                     .serverMemory(metaID: preview.id)?.subtitleURL
             }
         }
+        .onChange(of: focusedAction) { _, action in
+            // One focus owner at a time: returning to the action
+            // row clears any stale stream-list focus target.
+            if action != nil { focusedStreamID = nil }
+        }
         .onDisappear { stopTrailerPreview() }
         .onChange(of: playback) { _, newValue in
             if newValue != nil { stopTrailerPreview() }
@@ -365,7 +396,7 @@ struct DetailView: View {
     /// the focus path or swallow remote presses.
     private var detailBackdrop: some View {
         ZStack {
-            store.palette.background
+            Color.black
             PosterImage(urlString: meta.background ?? meta.poster,
                         title: meta.name, kind: .backdrop,
                         fallbackURLString: meta.poster,
@@ -379,16 +410,21 @@ struct DetailView: View {
                     .ignoresSafeArea()
                     .transition(.opacity)
             }
+            // Black cinematic scrims: gentle at the top so the
+            // artwork breathes, deep at the bottom where the
+            // sections scroll, and darkened on the physical
+            // right where the title panel sits (both languages
+            // keep the panel right of the poster).
             LinearGradient(
-                colors: [store.palette.background.opacity(0.25),
-                         store.palette.background.opacity(0.72),
-                         store.palette.background],
+                colors: [Color.black.opacity(0.30),
+                         Color.black.opacity(0.62),
+                         Color.black],
                 startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
             LinearGradient(
-                colors: [store.palette.background.opacity(0.55),
-                         .clear],
-                startPoint: .leading, endPoint: .center)
+                colors: [Color.black.opacity(0.58), .clear],
+                startPoint: UnitPoint(x: 1, y: 0.5),
+                endPoint: UnitPoint(x: 0.42, y: 0.5))
                 .ignoresSafeArea()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -412,11 +448,11 @@ struct DetailView: View {
     // Both detailLayout settings use this layout now;
     // posterFirst only enlarges the floating poster.
 
-    private var header: some View {
-        // Reference poster is 340x510; the poster-first layout
-        // setting only enlarges it a step (380x570).
+    private func header(_ proxy: ScrollViewProxy) -> some View {
+        // Reference poster is 320x480; the poster-first layout
+        // setting only enlarges it a step (360x540).
         let posterWidth: CGFloat =
-            store.settings.detailLayout == .posterFirst ? 380 : 340
+            store.settings.detailLayout == .posterFirst ? 360 : 320
         // LTR HStack pins the poster to the physical left and the
         // text column to its right in both UI languages; the text
         // column itself follows the UI direction (Arabic aligns
@@ -433,27 +469,37 @@ struct DetailView: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 24,
                                      style: .continuous)
-                        .stroke(Color.white.opacity(0.18),
-                                lineWidth: 1))
-                .shadow(color: .black.opacity(0.55),
-                        radius: 28, y: 14)
+                        .stroke(LinearGradient(
+                            colors: [Color.white.opacity(0.45),
+                                     Color.white.opacity(0.10)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing),
+                                lineWidth: 1.5))
+                .shadow(color: .black.opacity(0.65),
+                        radius: 32, y: 16)
                 // قائمتي fly animation starts from this poster
                 // when toggled from the detail action row.
                 .background(PosterFrameReporter(metaID: preview.id))
                 .allowsHitTesting(false)
-            titleBlock
+            // Right-side frosted-glass panel: title, meta,
+            // ratings, synopsis, cast circles and the icon
+            // action row live together in one organized card
+            // over the backdrop (approved mockup).
+            titleBlock(proxy)
+                .padding(36)
+                .frostedGlass(cornerRadius: 32, opacity: 0.55)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .environment(\.layoutDirection,
                              store.settings.language
                                 .layoutDirection)
         }
         .environment(\.layoutDirection, .leftToRight)
-        // First screen: backdrop visible above, header + the
-        // action row fit inside the 60pt top/bottom margins so
-        // default focus on Play never scrolls the title away;
-        // episodes peek below. A tall title block (two-line
-        // title + ratings + cast) simply grows past the minimum.
-        .frame(minHeight: 660, alignment: .bottomLeading)
+        // First screen: backdrop visible above, hero panel
+        // fits inside the 60pt top/bottom margins so initial
+        // focus on Play never scrolls the title away; episodes
+        // peek below. A tall panel (two-line title + cast)
+        // simply grows past the minimum.
+        .frame(minHeight: 680, alignment: .bottomLeading)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -501,10 +547,10 @@ struct DetailView: View {
             ? nil : parts.joined(separator: "  •  ")
     }
 
-    private var titleBlock: some View {
-        VStack(alignment: .leading, spacing: 14) {
+    private func titleBlock(_ proxy: ScrollViewProxy) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
             Text(meta.name)
-                .font(.system(size: 76, weight: .bold,
+                .font(.system(size: 64, weight: .bold,
                               design: store.settings
                                   .fontChoice.design))
                 .foregroundColor(.white)
@@ -542,15 +588,23 @@ struct DetailView: View {
             if let description = preferredDescription,
                !description.isEmpty {
                 Text(description)
-                    .font(.system(size: 29))
+                    .font(.system(size: 27))
                     .foregroundColor(Color.white.opacity(0.92))
-                    .lineSpacing(8)
-                    .lineLimit(4)
+                    .lineSpacing(6)
+                    .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: 1240, alignment: .leading)
             }
 
             headerCastRow
+
+            Rectangle()
+                .fill(Color.white.opacity(0.14))
+                .frame(height: 1)
+
+            // Icon action row closes the panel (play, trailer,
+            // source, list, watched, like, dislike).
+            actions(proxy)
         }
     }
 
@@ -561,8 +615,7 @@ struct DetailView: View {
     private var headerCastRow: some View {
         if !castMembers.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top,
-                           spacing: WamdaMetrics.itemSpacing) {
+                LazyHStack(alignment: .top, spacing: 24) {
                     ForEach(Array(castMembers.prefix(8))) { person in
                         NavigationLink(value: PersonRef(
                             name: person.name,
@@ -578,14 +631,23 @@ struct DetailView: View {
                                         qualityOverride:
                                             detailQuality,
                                         maxPixelSize: 400)
-                                        .frame(width: 120,
-                                               height: 120)
+                                        .frame(width: 96,
+                                               height: 96)
                                         .clipShape(Circle())
                                         .overlay(
                                             Circle().stroke(
-                                                Color.white
-                                                    .opacity(0.25),
-                                                lineWidth: 1))
+                                                LinearGradient(
+                                                    colors: [
+                                                        Color.white
+                                                            .opacity(0.5),
+                                                        Color.white
+                                                            .opacity(0.12)],
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing),
+                                                lineWidth: 1.5))
+                                        .shadow(color: .black
+                                                    .opacity(0.45),
+                                                radius: 12, y: 6)
                                     Text(person.name)
                                         .font(.system(
                                             size: 24,
@@ -595,7 +657,7 @@ struct DetailView: View {
                                         .minimumScaleFactor(0.8)
                                         .multilineTextAlignment(
                                             .center)
-                                        .frame(width: 164)
+                                        .frame(width: 140)
                                     if let role = person.role,
                                        !role.isEmpty {
                                         Text(person.isDirector
@@ -610,13 +672,13 @@ struct DetailView: View {
                                             .minimumScaleFactor(0.8)
                                             .multilineTextAlignment(
                                                 .center)
-                                            .frame(width: 164)
+                                            .frame(width: 140)
                                     }
                                 }
                                 .padding(10)
                             }
                         }
-                        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+                        .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 24, scale: 1.04))
                     }
                 }
                 // Headroom inside the row so the focused cast
@@ -627,9 +689,11 @@ struct DetailView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 16)
             }
-            .environment(\.layoutDirection, .leftToRight)
+            // Cast starts at the panel's leading edge —
+            // physical right in Arabic, like seasons/episodes.
+            .defaultScrollAnchor(.leading)
             .padding(.horizontal, -16)
-            .frame(maxWidth: 1320, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .focusSection()
         } else if let cast = detail?.cast?.values,
                   !cast.isEmpty {
@@ -660,12 +724,12 @@ struct DetailView: View {
     /// which is why Play could not be reached while streams were
     /// loading or filtered out; tapping it explains/scrolls
     /// instead. Every button is a real plain-style Button with
-    /// the single accent focus ring, and the row is narrow enough
+    /// the single snowy-glass focus ring, and the row is narrow enough
     /// to always fit on screen.
     private func actions(_ proxy: ScrollViewProxy) -> some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 24) {
-                // تشغيل — smart one-click play (best stream).
+                // تشغيل — one-click play of the «إعداداتي» match.
                 Button {
                     if let best = bestStream {
                         playStream(best.stream,
@@ -689,7 +753,7 @@ struct DetailView: View {
                         symbol: "play.fill", palette: store.palette,
                         isPrimary: true, isActive: false)
                 }
-                .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 56, scale: 1.05))
                 .focused($focusedAction, equals: .play)
                 .accessibilityLabel(store.settings.playerPreference
                     == .externalInfuse
@@ -718,11 +782,11 @@ struct DetailView: View {
                     }
                 } label: {
                     DetailIconLabel(
-                        symbol: "play.rectangle.on.rectangle",
+                        symbol: "server.rack",
                         palette: store.palette,
                         isPrimary: false, isActive: false)
                 }
-                .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 56, scale: 1.05))
                 .focused($focusedAction, equals: .source)
                 .accessibilityLabel(store.tr("المصدر", "Source"))
 
@@ -745,7 +809,7 @@ struct DetailView: View {
                         isPrimary: false,
                         isActive: store.isInMyList(metaID: preview.id))
                 }
-                .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 56, scale: 1.05))
                 .focused($focusedAction, equals: .myList)
                 .accessibilityLabel(
                     store.isInMyList(metaID: preview.id)
@@ -768,7 +832,7 @@ struct DetailView: View {
                         isActive: store.isWatched(
                             videoID: activeVideoID))
                 }
-                .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 56, scale: 1.05))
                 .focused($focusedAction, equals: .watched)
                 .accessibilityLabel(
                     store.isWatched(videoID: activeVideoID)
@@ -788,7 +852,7 @@ struct DetailView: View {
                         isPrimary: false,
                         isActive: verdict == .like)
                 }
-                .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 56, scale: 1.05))
                 .focused($focusedAction, equals: .like)
                 .accessibilityLabel(store.tr("أعجبني", "Like"))
 
@@ -802,7 +866,7 @@ struct DetailView: View {
                         isPrimary: false,
                         isActive: verdict == .dislike)
                 }
-                .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 56, scale: 1.05))
                 .focused($focusedAction, equals: .dislike)
                 .accessibilityLabel(store.tr("ما أعجبني", "Dislike"))
 
@@ -836,7 +900,7 @@ struct DetailView: View {
                                "Arabic subtitles available"),
                       systemImage: "captions.bubble.fill")
                     .font(.system(size: 24, weight: .medium))
-                    .foregroundColor(store.palette.accent)
+                    .foregroundColor(Color.white)
                     .lineLimit(1)
             }
 
@@ -854,7 +918,7 @@ struct DetailView: View {
                     if debridResolving { ProgressView() }
                     Text(debridStatus)
                         .font(.system(size: 25, weight: .medium))
-                        .foregroundColor(store.palette.accent)
+                        .foregroundColor(Color.white)
                         .lineLimit(4)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -872,55 +936,13 @@ struct DetailView: View {
     private var trailerButton: some View {
         Button {
             stopTrailerPreview()
-            if let trailer = directTrailer {
-                playback = PlaybackRequest(
-                    stream: trailer,
-                    title: meta.name + store.tr(" — الإعلان",
-                                                " — Trailer"),
-                    type: preview.type,
-                    videoID: preview.id + "-trailer",
-                    metaID: preview.id, poster: meta.poster,
-                    isTrailer: true)
-            } else if let youtubeTrailerID {
-                openYouTubeTrailer(youtubeTrailerID)
-            } else {
-                // Detail add-on sent no trailer: ask the other
-                // add-ons (DiscoveryService) before giving up, so
-                // the button is never dead.
-                actionNote = store.tr(
-                    "جارٍ البحث عن إعلان عند باقي إضافاتك…",
-                    "Looking for a trailer from your other add-ons…")
-                Task { @MainActor in
-                    if let info = await TrailerService
-                        .trailer(for: preview, store: store),
-                       let found = info.directStream {
-                        actionNote = nil
-                        playback = PlaybackRequest(
-                            stream: found,
-                            title: meta.name + store.tr(
-                                " — الإعلان", " — Trailer"),
-                            type: preview.type,
-                            videoID: preview.id + "-trailer",
-                            metaID: preview.id, poster: meta.poster,
-                            isTrailer: true)
-                    } else if let info = await TrailerService
-                        .trailer(for: preview, store: store),
-                              let ytID = info.youtubeID {
-                        actionNote = nil
-                        openYouTubeTrailer(ytID)
-                    } else {
-                        actionNote = store.tr(
-                            "ما لقينا إعلانًا لهذا العمل عند إضافاتك ولا TMDB.",
-                            "No trailer found from your add-ons or TMDB.")
-                    }
-                }
-            }
+            playTrailerInApp()
         } label: {
             DetailIconLabel(
                 symbol: "video.fill", palette: store.palette,
                 isPrimary: false, isActive: hasTrailer)
         }
-        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+        .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 56, scale: 1.05))
         .focused($focusedAction, equals: .trailer)
         .accessibilityLabel(store.tr("الإعلان", "Trailer"))
         .onChange(of: focusedAction) { _, focused in
@@ -942,6 +964,51 @@ struct DetailView: View {
         }
     }
 
+    /// Item 22: the trailer opens IN-APP directly. Route order:
+    /// (1) direct stream from this add-on's meta, (2) direct
+    /// stream from any other add-on (TrailerService checks them
+    /// before TMDB), both played fullscreen in Wamda's own
+    /// player. (3) Only when the sole trailer anywhere is a
+    /// YouTube id: tvOS has no WebKit/WKWebView and no Safari,
+    /// so an in-app YouTube embed is not feasible on this
+    /// platform, and extracting the YouTube stream would break
+    /// YouTube's terms — the honest legitimate route left is
+    /// the YouTube app deep link, labelled as such.
+    private func playTrailerInApp() {
+        if let trailer = directTrailer {
+            presentTrailer(trailer)
+            return
+        }
+        actionNote = store.tr(
+            "جارٍ البحث عن إعلان يشتغل داخل التطبيق عند إضافاتك…",
+            "Looking for a trailer that plays in-app from your add-ons…")
+        Task { @MainActor in
+            let info = await TrailerService
+                .trailer(for: preview, store: store)
+            if let found = info?.directStream, found.isPlayable {
+                actionNote = nil
+                presentTrailer(found)
+            } else if let ytID = info?.youtubeID ?? youtubeTrailerID {
+                openYouTubeTrailer(ytID)
+            } else {
+                actionNote = store.tr(
+                    "ما لقينا إعلانًا لهذا العمل عند إضافاتك ولا TMDB.",
+                    "No trailer found from your add-ons or TMDB.")
+            }
+        }
+    }
+
+    private func presentTrailer(_ stream: AddonStream) {
+        playback = PlaybackRequest(
+            stream: stream,
+            title: meta.name + store.tr(" — الإعلان",
+                                        " — Trailer"),
+            type: preview.type,
+            videoID: preview.id + "-trailer",
+            metaID: preview.id, poster: meta.poster,
+            isTrailer: true)
+    }
+
     /// YouTube-only trailer: deep-link the YouTube app
     /// (youtube://), falling back to the https universal link,
     /// and only then an honest Arabic note. Never a dead button.
@@ -959,8 +1026,8 @@ struct DetailView: View {
             return
         }
         actionNote = store.tr(
-            "جارٍ فتح الإعلان في تطبيق يوتيوب…",
-            "Opening the trailer in the YouTube app…")
+            "هذا الإعلان متوفر على يوتيوب فقط، وApple TV ما يدعم تشغيل يوتيوب داخل التطبيقات — جارٍ فتحه في تطبيق يوتيوب…",
+            "This trailer is YouTube-only, and Apple TV cannot embed YouTube inside apps — opening it in the YouTube app…")
         let appURL = URL(string: "youtube://www.youtube.com/watch?v=\(id)")
         let webURL = URL(string: "https://www.youtube.com/watch?v=\(id)")
         guard let appURL else { return }
@@ -1008,6 +1075,9 @@ struct DetailView: View {
 
     private func episodesSection(_ proxy: ScrollViewProxy) -> some View {
         VStack(alignment: .leading, spacing: 20) {
+            Text(store.tr("الحلقات", "Episodes"))
+                .font(.system(size: 38, weight: .bold))
+                .foregroundColor(.white)
             // Seasons selector chips (الموسم 1، الموسم 2…)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 18) {
@@ -1025,7 +1095,7 @@ struct DetailView: View {
                                 isSelected: season == activeSeason,
                                 palette: store.palette)
                         }
-                        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+                        .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 999, scale: 1.05))
                     }
                 }
                 // Focus-scale headroom inside the row (see the
@@ -1035,8 +1105,9 @@ struct DetailView: View {
                 .padding(.horizontal, 24)
                 .padding(.vertical, 16)
             }
-            // LTR row geometry (RTL focus fix, see PosterRow).
-            .environment(\.layoutDirection, .leftToRight)
+            // Item 7: RTL — chips start at the physical RIGHT
+            // in Arabic (leading = right) and run leftwards.
+            .defaultScrollAnchor(.leading)
             .padding(.horizontal, -24)
             .frame(maxWidth: .infinity, alignment: .leading)
             .focusSection()
@@ -1052,18 +1123,22 @@ struct DetailView: View {
                 .padding(.horizontal, 24)
                 .padding(.vertical, 24)
             }
-            .environment(\.layoutDirection, .leftToRight)
+            // Item 7: episode 1 rests at the physical RIGHT in
+            // Arabic; later episodes run leftwards and the row
+            // scrolls that way. defaultScrollAnchor(.leading)
+            // pins the initial offset to the leading (right)
+            // edge so the row never opens pre-scrolled.
+            .defaultScrollAnchor(.leading)
             .padding(.horizontal, -24)
             .frame(maxWidth: .infinity, alignment: .leading)
             .focusSection()
         }
-        // Items 32/37 reconciled: season chips start from the
-        // physical LEFT and episode cards run left-to-right
-        // (episode 1 first on the left), in both UI languages.
-        // Applying LTR to the whole section (not just the inner
-        // rows) also pins the section itself to the left edge
-        // instead of RTL-leading = physical right.
-        .environment(\.layoutDirection, .leftToRight)
+        // Item 7 (supersedes the old LTR pin): the whole
+        // section follows the UI language — Arabic is fully
+        // RTL starting from the right, English LTR from the
+        // left. Card text alignment follows automatically.
+        .environment(\.layoutDirection,
+                     store.settings.language.layoutDirection)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -1133,11 +1208,11 @@ struct DetailView: View {
                             Image(systemName: "eye.fill")
                                 .font(.system(size: 30,
                                               weight: .bold))
-                                .foregroundColor(.white)
+                                .foregroundColor(.black)
                                 .padding(14)
                                 .background(
                                     Circle().fill(
-                                        store.palette.accent))
+                                        Color.white))
                                 .padding(16)
                                 .accessibilityLabel(store.tr(
                                     "مشاهَدة", "Watched"))
@@ -1146,7 +1221,7 @@ struct DetailView: View {
                             VStack {
                                 Spacer()
                                 ProgressView(value: progress)
-                                    .tint(store.palette.accent)
+                                    .tint(Color.white)
                                     .padding(.horizontal, 16)
                                     .padding(.bottom, 12)
                             }
@@ -1155,12 +1230,24 @@ struct DetailView: View {
                     }
                     .frame(width: 480, height: 270)
                     .cornerRadius(18)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18)
-                            .stroke(isSelected
-                                    ? store.palette.accent.opacity(0.65)
-                                    : .clear,
-                                    lineWidth: 3))
+                    // Selected marker is a small snow check, NOT
+                    // a ring: the focus ring is the only ring
+                    // on the page (items 5/8), so a selected +
+                    // focused card never shows two outlines.
+                    .overlay(alignment: .topTrailing) {
+                        if isSelected {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 34,
+                                              weight: .bold))
+                                .foregroundColor(.white)
+                                .background(Circle().fill(
+                                    Color.black.opacity(0.55)))
+                                .padding(14)
+                                .accessibilityLabel(store.tr(
+                                    "الحلقة المختارة",
+                                    "Selected episode"))
+                        }
+                    }
 
                     Text(hideDetails
                          ? "\(video.episodeNumber ?? 0). "
@@ -1183,7 +1270,7 @@ struct DetailView: View {
                             .lineLimit(1)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 5)
-                            .background(store.palette.accent)
+                            .background(Color.white)
                             .cornerRadius(8)
                     }
                     if let released = video.released {
@@ -1211,7 +1298,7 @@ struct DetailView: View {
                 .padding(8)
             }
         }
-        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+        .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 18, scale: 1.04))
         .contextMenu {
             Button {
                 // Manual source choice for this episode: select
@@ -1237,7 +1324,7 @@ struct DetailView: View {
                 }
             } label: {
                 Label(store.tr("اختيار المصدر", "Choose Source"),
-                      systemImage: "play.rectangle.on.rectangle")
+                      systemImage: "server.rack")
             }
             Button {
                 store.setWatched(
@@ -1359,7 +1446,7 @@ struct DetailView: View {
                                 .padding(6)
                                 }
                             }
-                            .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+                            .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 18, scale: 1.04))
                         }
                     }
                     .padding(.horizontal, 24)
@@ -1387,12 +1474,12 @@ struct DetailView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text(store.tr("قد يعجبك أيضًا", "You May Also Like"))
                     .font(.system(size: 38, weight: .bold))
-                    .foregroundColor(store.palette.primaryText)
+                    .foregroundColor(.white)
                 Text(store.tr(
                     "ما لقينا عناوين مشابهة من إضافاتك لهذا العمل.",
                     "No similar titles found from your add-ons for this title."))
                     .font(.system(size: 27))
-                    .foregroundColor(store.palette.secondaryText)
+                    .foregroundColor(.white.opacity(0.7))
             }
         }
     }
@@ -1403,14 +1490,14 @@ struct DetailView: View {
         VStack(alignment: .leading, spacing: 20) {
             Text(store.tr("المصدر — روابط المشاهدة من إضافاتك", "Source — streams from your add-ons"))
                 .font(.system(size: 38, weight: .bold))
-                .foregroundColor(store.palette.primaryText)
+                .foregroundColor(.white)
                 .lineLimit(2)
                 .minimumScaleFactor(0.85)
 
             if let externalPlayerMessage {
                 Text(externalPlayerMessage)
                     .font(.system(size: 27))
-                    .foregroundColor(store.palette.accent)
+                    .foregroundColor(Color.white)
                     .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: 1500, alignment: .leading)
@@ -1421,7 +1508,7 @@ struct DetailView: View {
                     if debridResolving { ProgressView() }
                     Text(debridStatus)
                         .font(.system(size: 27, weight: .medium))
-                        .foregroundColor(store.palette.accent)
+                        .foregroundColor(Color.white)
                         .lineLimit(4)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -1441,16 +1528,13 @@ struct DetailView: View {
                     .font(.system(size: 27))
                     .foregroundColor(store.palette.secondaryText)
             } else {
-                smartPlayButton
-                if bestStream == nil,
-                   StreamRanker.bestIgnoringFilters(
-                       groups: streamGroups,
-                       settings: store.settings) != nil {
-                    Text(store.tr(
-                        "ما في رابط يطابق فلاتر التشغيل التلقائي عندك (الجودة/الحجم/استبعاد الجودة الرديئة). عدّلها من الإعدادات أو اختر يدويًا من القائمة تحت.",
-                        "No stream matches your auto-play filters (quality/size/low-quality exclusion). Adjust them in Settings or pick manually below."))
+                mySettingsCard
+                if let mySettingsNote {
+                    Text(mySettingsNote)
                         .font(.system(size: 27))
-                        .foregroundColor(store.palette.accent)
+                        .foregroundColor(.white.opacity(0.85))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: 1500, alignment: .leading)
                 }
                 HStack(spacing: 24) {
                     Button {
@@ -1462,7 +1546,7 @@ struct DetailView: View {
                             symbol: "tablecells",
                             palette: store.palette)
                     }
-                    .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+                    .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 38, scale: 1.04))
                     subtitleFilePicker
                     Button {
                         runSpeedTest()
@@ -1476,7 +1560,7 @@ struct DetailView: View {
                             symbol: "speedometer",
                             palette: store.palette)
                     }
-                    .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+                    .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 38, scale: 1.04))
                 }
                 .focusSection()
                 if let speedTestText {
@@ -1506,7 +1590,7 @@ struct DetailView: View {
                                 Image(systemName:
                                     "puzzlepiece.extension.fill")
                                     .foregroundColor(
-                                        store.palette.accent)
+                                        Color.white)
                                 Text(group.addon.manifest.name)
                                     .font(.system(size: 30,
                                                   weight: .bold))
@@ -1569,7 +1653,7 @@ struct DetailView: View {
                             symbol: "captions.bubble.fill",
                             palette: store.palette)
         }
-        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+        .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 38, scale: 1.04))
     }
 
     private var chosenSubtitleLabel: String {
@@ -1604,48 +1688,169 @@ struct DetailView: View {
         return nil
     }
 
-    /// One-click smart play: picks the best stream per the ranking
-    /// preferences and shows why (badges). Respects the chosen
-    /// player, including external Infuse.
+    /// Item 12: «إعداداتي» card (replaces «تشغيل ذكي»). It
+    /// shows the link that matches the user's chosen filters —
+    /// the auto-select filters from Settings AND the quality /
+    /// HDR filter chips below the card — with the matched link
+    /// named under the title. Pressing it auto-plays exactly
+    /// that source (through playStream, so Debrid resolution,
+    /// server memory and the Infuse preference all still apply).
+    /// No match: the card stays, says so, and pressing it
+    /// explains instead of playing something off-filter.
+    private var mySettingsStream: RankedStream? {
+        // Candidates must pass the Settings auto filters and be
+        // auto-playable; the chips below narrow them further.
+        let candidates = rankedStreams.filter { ranked in
+            StreamRanker.isAutoCandidate(
+                stream: ranked.stream, settings: store.settings)
+                && StreamRanker.passesAutoFilters(
+                    info: ranked.info, settings: store.settings)
+                && (qualityFilter == nil
+                    || ranked.info.qualityRank == qualityFilter)
+                && (hdrFilter == nil
+                    || ranked.info.hdr == hdrFilter)
+        }
+        // Server memory wins inside the matching set (same rule
+        // as bestStream), else the highest-ranked match.
+        if let best = bestStream,
+           candidates.contains(where: { $0.id == best.id }) {
+            return best
+        }
+        return candidates.max { $0.score < $1.score }
+    }
+
+    /// Human summary of the filters the card matched against.
+    private var mySettingsFilterSummary: String {
+        let settings = store.settings
+        var parts: [String] = []
+        func rankLabel(_ rank: Int) -> String {
+            switch rank {
+            case 4: return "4K"
+            case 3: return "1080p"
+            case 2: return "720p"
+            case 1: return "SD"
+            default: return store.tr("أي جودة", "Any quality")
+            }
+        }
+        if let qualityFilter {
+            parts.append(rankLabel(qualityFilter))
+        } else if settings.autoOnly4KRemux {
+            parts.append(store.tr("4K ريمكس فقط", "4K remux only"))
+        } else {
+            if settings.autoMinQualityRank > 0 {
+                parts.append(store.tr(
+                    "من \(rankLabel(settings.autoMinQualityRank))",
+                    "From \(rankLabel(settings.autoMinQualityRank))"))
+            }
+            if settings.autoMaxQualityRank < 4 {
+                parts.append(store.tr(
+                    "حتى \(rankLabel(settings.autoMaxQualityRank))",
+                    "Up to \(rankLabel(settings.autoMaxQualityRank))"))
+            }
+            if parts.isEmpty {
+                parts.append(settings.preferredQuality == .auto
+                    ? store.tr("أفضل جودة متاحة", "Best available")
+                    : settings.preferredQuality.label)
+            }
+        }
+        if let hdrFilter {
+            parts.append(hdrFilter.label)
+        } else {
+            switch settings.autoPreferredHDR {
+            case .any:
+                if settings.preferDolbyVision {
+                    parts.append("Dolby Vision")
+                }
+            case .dolbyVision: parts.append("Dolby Vision")
+            case .hdr10: parts.append("HDR10")
+            case .hdr10Plus: parts.append("HDR10+")
+            case .sdr: parts.append("SDR")
+            }
+        }
+        if settings.preferRemuxStreams, !settings.autoOnly4KRemux {
+            parts.append("Remux")
+        }
+        if settings.autoExcludeLowQuality {
+            parts.append(store.tr("بدون جودة رديئة",
+                                  "No low quality"))
+        }
+        if settings.maxStreamSizeGB > 0 {
+            parts.append(store.tr(
+                "حتى \(String(format: "%.0f", settings.maxStreamSizeGB)) GB",
+                "Up to \(String(format: "%.0f", settings.maxStreamSizeGB)) GB"))
+        }
+        return parts.joined(separator: " • ")
+    }
+
     @ViewBuilder
-    private var smartPlayButton: some View {
-        if let best = bestStream {
-            Button {
-                playStream(best.stream, addonName: best.addonName)
-            } label: {
-                DetailFocusRing(palette: store.palette,
-                                cornerRadius: 20, maxScale: 1.02) {
-                HStack(spacing: 24) {
-                    Image(systemName: "play.circle.fill")
-                        .font(.system(size: 64))
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(store.settings.playerPreference == .externalInfuse
-                             ? store.tr("تشغيل ذكي في Infuse",
-                                        "Smart Play in Infuse")
-                             : store.tr("تشغيل ذكي", "Smart Play"))
-                            .font(.system(size: 36, weight: .bold))
+    private var mySettingsCard: some View {
+        let matched = mySettingsStream
+        Button {
+            if let matched {
+                mySettingsNote = nil
+                playStream(matched.stream,
+                           addonName: matched.addonName)
+            } else {
+                mySettingsNote = store.tr(
+                    "ما في رابط يطابق إعداداتك والفلاتر المختارة تحت (\(mySettingsFilterSummary)). غيّر الفلاتر تحت أو عدّلها من الإعدادات، أو اختر رابطًا يدويًا من القائمة.",
+                    "No stream matches your settings and the filters chosen below (\(mySettingsFilterSummary)). Change the filters below or in Settings, or pick a stream manually.")
+            }
+        } label: {
+            HStack(spacing: 24) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 54, weight: .semibold))
+                    .foregroundColor(.white)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(store.settings.playerPreference
+                            == .externalInfuse
+                         ? store.tr("إعداداتي — تشغيل في Infuse",
+                                    "My Settings — Play in Infuse")
+                         : store.tr("إعداداتي", "My Settings"))
+                        .font(.system(size: 36, weight: .bold))
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.85)
+                    Text(mySettingsFilterSummary)
+                        .font(.system(size: 24, weight: .medium))
+                        .foregroundColor(.white.opacity(0.8))
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.85)
+                    // The matched link, below the filters.
+                    if let matched {
+                        Text(store.tr(
+                            "الرابط المطابق: \(matched.stream.displayName) — \(matched.addonName)",
+                            "Matching stream: \(matched.stream.displayName) — \(matched.addonName)"))
+                            .font(.system(size: 25,
+                                          weight: .semibold))
                             .lineLimit(2)
                             .minimumScaleFactor(0.85)
+                        badgeRow(matched.info.badges)
+                    } else {
                         Text(store.tr(
-                            "أفضل رابط حسب تفضيلاتك من \(best.addonName)",
-                            "Best stream for your preferences, from \(best.addonName)"))
-                            .font(.system(size: 24))
+                            "لا رابط مطابق حاليًا — اضغط للتفاصيل",
+                            "No matching stream right now — press for details"))
+                            .font(.system(size: 25,
+                                          weight: .semibold))
                             .foregroundColor(.white.opacity(0.85))
                             .lineLimit(2)
                             .minimumScaleFactor(0.85)
-                        badgeRow(best.info.badges)
                     }
-                    Spacer()
                 }
-                .foregroundColor(.white)
-                .padding(24)
-                .background(store.palette.accent.opacity(0.85))
-                .cornerRadius(20)
-                }
+                Spacer()
+                Image(systemName: "play.fill")
+                    .font(.system(size: 40, weight: .bold))
+                    .foregroundColor(.black)
+                    .frame(width: 88, height: 88)
+                    .background(Circle().fill(Color.white))
             }
-            .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
-            .focused($focusedStreamID, equals: "smart-play")
+            .foregroundColor(.white)
+            .padding(24)
+            .frostedGlass(cornerRadius: 20)
         }
+        .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 20, scale: 1.02))
+        .focused($focusedStreamID, equals: "my-settings")
+        .accessibilityLabel(store.tr(
+            "إعداداتي — تشغيل الرابط المطابق لفلاترك",
+            "My Settings — play the stream matching your filters"))
     }
 
     private func badgeRow(_ badges: [String]) -> some View {
@@ -1668,12 +1873,12 @@ struct DetailView: View {
     /// The old tvOS Pickers changed value on left/right arrow
     /// navigation (4K -> Dolby -> 1080 wrap bug, item 23): here
     /// arrows only move focus between chips, and the filter
-    /// changes ONLY on press. Selected = accent (orange) fill,
-    /// focus = scale + accent ring, never a big white box.
+    /// changes ONLY on press. Selected = snowy fill, focus =
+    /// the single frosted snowy-glass ring (items 5/8).
     private var streamControls: some View {
         VStack(alignment: .leading, spacing: 16) {
             filterRow(title: store.tr("الترتيب", "Sort")) {
-                filterChip(store.tr("الأذكى", "Smart"),
+                filterChip(store.tr("إعداداتي", "My Settings"),
                            selected: sortOrder == .smart) {
                     sortOrder = .smart
                 }
@@ -1759,7 +1964,7 @@ struct DetailView: View {
             SeasonChipLabel(title: title, isSelected: selected,
                             palette: store.palette)
         }
-        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+        .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 999, scale: 1.05))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -1839,8 +2044,9 @@ struct DetailView: View {
         Task { @MainActor in
             guard let ready = await debridResolved(stream)
             else { return }
-            // Every play path funnels through here (Play, smart
-            // play, episode press, stream row, comparison), so
+            // Every play path funnels through here (Play,
+            // «إعداداتي», episode press, stream row,
+            // comparison), so
             // this is the one routing decision: the external-
             // Infuse preference as before, plus — only when the
             // user turned it on (default off) — Dolby Vision
@@ -1879,6 +2085,7 @@ struct DetailView: View {
                     subtitles: subtitles,
                     genres: meta.genres ?? [],
                     hasNextEpisode: nextVideo != nil,
+                    hasPreviousEpisode: previousVideo != nil,
                     preferredSubtitleURL: effectiveSubtitle?.url
                         ?? selectedSubtitleURL,
                     preferredSubtitleTrackName:
@@ -1902,7 +2109,7 @@ struct DetailView: View {
                          ? "bolt.fill" : "play.slash"))
                     .foregroundColor(stream.isPlayable
                                      || stream.isDebridResolvable
-                                     ? store.palette.accent
+                                     ? Color.white
                                      : store.palette.secondaryText)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(stream.displayName)
@@ -1947,7 +2154,7 @@ struct DetailView: View {
                         .font(.system(size: 24, weight: .bold))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 5)
-                        .background(store.palette.accent.opacity(0.25))
+                        .background(Color.white.opacity(0.22))
                         .cornerRadius(8)
                 }
             }
@@ -1955,7 +2162,7 @@ struct DetailView: View {
             .frostedGlass(cornerRadius: 16)
             }
         }
-        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+        .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 16, scale: 1.02))
         .focused($focusedStreamID, equals: ranked.id)
         // Debrid rows stay focusable even without a provider so a
         // tap explains how to enable it instead of dead-ending.
@@ -1980,13 +2187,13 @@ struct DetailView: View {
                     .font(.system(size: 24, weight: .semibold))
                     .multilineTextAlignment(.center)
             }
-            .foregroundColor(store.palette.accent)
+            .foregroundColor(Color.white)
             .frame(width: 200)
             .padding(.vertical, 22)
             .frostedGlass(cornerRadius: 16)
             }
         }
-        .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
+        .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 16, scale: 1.02))
         .disabled(!stream.isPlayable && !stream.isDebridResolvable)
         }
     }
@@ -2086,38 +2293,21 @@ struct DetailView: View {
     @MainActor
     private func loadDetail() async {
         let client = AddonClient()
-        // Prefer the add-on that produced this item; otherwise try any
-        // add-on declaring the meta resource for this type/id.
-        var candidates: [InstalledAddon] = []
-        if let source = preview.sourceManifestURL,
-           let addon = store.enabledAddons.first(where: { $0.manifestURL == source }) {
-            candidates.append(addon)
-        }
-        for addon in store.enabledAddons
-        where !candidates.contains(where: { $0.manifestURL == addon.manifestURL }) {
-            if let resource = addon.manifest.resource(named: "meta"),
-               resource.matches(type: preview.type, id: preview.id) {
-                candidates.append(addon)
+        // Arabic-preferring merged meta from ALL metadata add-ons
+        // (same add-ons show Arabic in Stremio; first-answer was English).
+        if let loaded = await client.bestMeta(
+            addons: store.enabledAddons, type: preview.type,
+            id: preview.id, preview: preview) {
+            detail = loaded
+            ratings = await RatingsService.ratings(for: loaded, store: store)
+            Task {
+                castMembers = await DiscoveryService.cast(for: loaded)
+                castLoaded = true
             }
-        }
-        for addon in candidates {
-            if let loaded = try? await client.meta(
-                addon: addon, type: preview.type, id: preview.id) {
-                detail = loaded
-                ratings = await RatingsService.ratings(
+            Task {
+                similarTitles = await DiscoveryService.similar(
                     for: loaded, store: store)
-                // Non-blocking discovery extras.
-                Task {
-                    castMembers = await DiscoveryService.cast(
-                        for: loaded)
-                    castLoaded = true
-                }
-                Task {
-                    similarTitles = await DiscoveryService.similar(
-                        for: loaded, store: store)
-                    similarLoaded = true
-                }
-                return
+                similarLoaded = true
             }
         }
     }
@@ -2173,40 +2363,77 @@ struct DetailView: View {
 }
 
 
-/// Focus treatment for Detail cards/rows: the palette's single
-/// accent ring plus a scale capped per surface, so a full-width
-/// stream row does not swell past the side margins (and get
-/// clipped) the way an uncapped card scale would. Plain button
-/// style everywhere means no system white focus box; the ring
-/// and the scale are the whole cursor.
+/// Items 5/8: THE single focus indicator for Detail and the
+/// player. Frosted snowy glass: an ultra-thin material wash
+/// with a snow-white edge and a soft white glow, plus a capped
+/// scale. No orange/accent ring, no system white box
+/// (focusEffectDisabled), and — critically — labels draw NO
+/// focus ring of their own, so exactly one indicator can ever
+/// be on screen. Defined here, shared with PlayerEngine.swift.
+struct SnowyGlassFocusButtonStyle: ButtonStyle {
+    var cornerRadius: CGFloat = 18
+    var scale: CGFloat = 1.04
+
+    func makeBody(configuration: Configuration) -> some View {
+        SnowyBody(configuration: configuration,
+                  cornerRadius: cornerRadius, scale: scale)
+    }
+
+    private struct SnowyBody: View {
+        @Environment(\.isFocused) private var isFocused
+        let configuration: ButtonStyleConfiguration
+        let cornerRadius: CGFloat
+        let scale: CGFloat
+
+        var body: some View {
+            let shape = RoundedRectangle(
+                cornerRadius: cornerRadius, style: .continuous)
+            configuration.label
+                .focusEffectDisabled()
+                .background {
+                    if isFocused {
+                        shape.fill(.ultraThinMaterial)
+                            .overlay(shape.fill(
+                                Color.white.opacity(0.20)))
+                    }
+                }
+                .overlay(
+                    shape.stroke(
+                        isFocused ? Color.white.opacity(0.95)
+                                  : Color.clear,
+                        lineWidth: 3))
+                .shadow(color: isFocused
+                            ? Color.white.opacity(0.35) : .clear,
+                        radius: 18, y: 6)
+                .scaleEffect(configuration.isPressed
+                             ? 0.98
+                             : (isFocused ? min(scale, 1.06) : 1))
+                .animation(.easeOut(duration: 0.18),
+                           value: isFocused)
+                .animation(.easeOut(duration: 0.12),
+                           value: configuration.isPressed)
+        }
+    }
+}
+
+/// Pass-through wrapper kept for existing call sites. It used
+/// to draw its own accent ring + scale on top of the button
+/// style — that was the second, competing focus indicator
+/// (item 5). Now it draws nothing; the button style above is
+/// the one and only cursor.
 struct DetailFocusRing<Content: View>: View {
-    @Environment(\.isFocused) private var isFocused
     let palette: ThemePalette
     var cornerRadius: CGFloat = 18
     var maxScale: CGFloat = 1.05
     @ViewBuilder var content: () -> Content
 
-    var body: some View {
-        content()
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius,
-                                 style: .continuous)
-                    .stroke(isFocused ? palette.focusRingColor
-                            : Color.clear,
-                            lineWidth: palette.focusBorderWidth))
-            .scaleEffect(isFocused
-                         ? min(palette.focusScale, maxScale) : 1.0)
-            .animation(.easeOut(
-                duration: palette.focusAnimationDuration),
-                value: isFocused)
-    }
+    var body: some View { content() }
 }
 
-/// Circular icon-only action label. Focus = the palette's single
-/// ring colour over its focus fill, subtle scale (<=1.05); the
-/// primary (Play) button is a larger accent disc.
+/// Circular icon-only action label. Static frosted glass; the
+/// primary (Play) button is a larger snow disc with a dark
+/// glyph. Focus is drawn only by SnowyGlassFocusButtonStyle.
 struct DetailIconLabel: View {
-    @Environment(\.isFocused) private var isFocused
     let symbol: String
     let palette: ThemePalette
     let isPrimary: Bool
@@ -2216,35 +2443,22 @@ struct DetailIconLabel: View {
         Image(systemName: symbol)
             .font(.system(size: isPrimary ? 42 : 34,
                           weight: .semibold))
-            .foregroundColor(
-                isPrimary ? .white
-                    : (isActive ? palette.accent
-                       : palette.primaryText))
+            .foregroundColor(isPrimary ? .black : .white)
             .frame(width: isPrimary ? 112 : 92,
                    height: isPrimary ? 112 : 92)
             .background(
-                Circle().fill(
-                    isPrimary ? palette.accent
-                        : (isFocused ? palette.focusFillColor
-                           : palette.surface)))
+                Circle().fill(isPrimary ? Color.white
+                              : Color.white.opacity(
+                                    isActive ? 0.30 : 0.14)))
             .overlay(
-                Circle().stroke(
-                    isFocused ? palette.focusRingColor
-                        : Color.white.opacity(0.14),
-                    lineWidth: isFocused
-                        ? palette.focusBorderWidth : 1))
-            .scaleEffect(isFocused
-                         ? min(palette.focusScale, 1.05) : 1.0)
-            .animation(.easeOut(
-                duration: palette.focusAnimationDuration),
-                value: isFocused)
+                Circle().stroke(Color.white.opacity(0.22),
+                                lineWidth: 1))
     }
 }
 
 /// Pill label for secondary Detail buttons (compare/subtitles/
-/// speed) with the same single focus ring.
+/// speed): static frosted glass, no focus drawing of its own.
 struct DetailPillLabel: View {
-    @Environment(\.isFocused) private var isFocused
     let title: String
     let symbol: String
     let palette: ThemePalette
@@ -2252,33 +2466,23 @@ struct DetailPillLabel: View {
     var body: some View {
         Label(title, systemImage: symbol)
             .font(.system(size: 27, weight: .semibold))
-            .foregroundColor(palette.primaryText)
+            .foregroundColor(.white)
             .lineLimit(1)
             .minimumScaleFactor(0.8)
             .padding(.horizontal, 28)
             .frame(minWidth: 360, minHeight: 76)
             .background(
-                Capsule().fill(isFocused ? palette.focusFillColor
-                               : palette.surface))
+                Capsule().fill(Color.white.opacity(0.14)))
             .overlay(
-                Capsule().stroke(
-                    isFocused ? palette.focusRingColor
-                        : Color.white.opacity(0.14),
-                    lineWidth: isFocused
-                        ? palette.focusBorderWidth : 1))
-            .scaleEffect(isFocused
-                         ? min(palette.focusScale, 1.05) : 1.0)
-            .animation(.easeOut(
-                duration: palette.focusAnimationDuration),
-                value: isFocused)
+                Capsule().stroke(Color.white.opacity(0.22),
+                                 lineWidth: 1))
     }
 }
 
-/// Season chip with visible focus (selected = accent fill,
-/// focused = single accent ring; never both cursors at once
-/// beyond the one ring colour).
+/// Season/filter chip: selected = snow fill with dark text;
+/// focus is only the button style's snowy ring (never a second
+/// outline, never orange).
 struct SeasonChipLabel: View {
-    @Environment(\.isFocused) private var isFocused
     let title: String
     let isSelected: Bool
     let palette: ThemePalette
@@ -2286,8 +2490,7 @@ struct SeasonChipLabel: View {
     var body: some View {
         Text(title)
             .font(.system(size: 28, weight: .semibold))
-            .foregroundColor(isSelected ? .black
-                             : palette.primaryText)
+            .foregroundColor(isSelected ? .black : .white)
             .lineLimit(1)
             .minimumScaleFactor(0.85)
             .padding(.horizontal, 32)
@@ -2295,19 +2498,11 @@ struct SeasonChipLabel: View {
             // Season/filter chips are never under 56 tall.
             .frame(minHeight: WamdaMetrics.chipMinHeight)
             .background(
-                Capsule().fill(isSelected ? palette.accent
-                               : (isFocused ? palette.focusFillColor
-                                  : palette.surface)))
+                Capsule().fill(isSelected ? Color.white
+                               : Color.white.opacity(0.14)))
             .overlay(
-                Capsule().stroke(
-                    isFocused ? palette.focusRingColor
-                        : Color.clear,
-                    lineWidth: palette.focusBorderWidth))
-            .scaleEffect(isFocused
-                         ? min(palette.focusScale, 1.05) : 1.0)
-            .animation(.easeOut(
-                duration: palette.focusAnimationDuration),
-                value: isFocused)
+                Capsule().stroke(Color.white.opacity(0.22),
+                                 lineWidth: 1))
     }
 }
 

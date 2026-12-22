@@ -19,7 +19,7 @@ struct PINEntryView: View {
         VStack(spacing: 36) {
             Image(systemName: "lock.fill")
                 .font(.system(size: 64))
-                .foregroundColor(store.palette.accent)
+                .foregroundColor(Color.white)
             Text(store.tr(challenge.titleArabic, challenge.titleEnglish))
                 .font(.system(size: 52, weight: .bold))
                 .foregroundColor(store.palette.primaryText)
@@ -29,7 +29,7 @@ struct PINEntryView: View {
                 ForEach(0..<4, id: \.self) { index in
                     Circle()
                         .fill(index < pin.count
-                              ? store.palette.accent
+                              ? Color.white
                               : Color.white.opacity(0.2))
                         .frame(width: 30, height: 30)
                 }

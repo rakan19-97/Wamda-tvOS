@@ -24,12 +24,23 @@ import SwiftUI
 ///   * Returning from a detail page restores focus (and
 ///     therefore scroll position) to the exact poster/banner
 ///     that was opened; rows never claim focus on appear.
-/// Focus only scales — no white/orange outline anywhere.
+/// Focus is frosted snowy glass + scale (item 8), never
+/// orange. Exactly one FocusState in the app is non-nil at
+/// a time (Home <-> chrome handoffs resign the other side);
+/// two live states snapping focus back was the stuck nav
+/// indicator. The banner's FOCUSABLE frame starts below
+/// the nav bar — it used to overlap the pill, so the focus
+/// engine preferred the huge banner over the pill item to
+/// the right and arrows appeared dead.
 struct HomeView: View {
     /// Launch-only initial-focus claim, owned by RootView so
     /// returning to Home from another section does not yank
     /// focus out of the chrome.
     @Binding var initialFocusClaimed: Bool
+    /// True while the splash or the «من يشاهد؟» picker owns
+    /// focus: Home must not claim focus behind them. When it
+    /// clears, the pending launch claim runs.
+    var focusBlocked: Bool = false
     @EnvironmentObject private var store: AppStore
     @Environment(\.wamdaLeadingChromeInset)
     private var leadingChromeInset
@@ -447,6 +458,10 @@ struct HomeView: View {
         .onChange(of: focus) { _, newFocus in
             if let newFocus {
                 lastHomeFocus = newFocus
+                // Single owner: RootView resigns chrome
+                // focus now that Home holds it.
+                NotificationCenter.default.post(
+                    name: .wamdaHomeClaimedFocus, object: nil)
             }
             if newFocus == .banner {
                 // Resting on the banner previews its trailer.
@@ -467,6 +482,18 @@ struct HomeView: View {
             claimInitialFocusIfNeeded()
         }
         .onReceive(NotificationCenter.default.publisher(
+            for: .wamdaResignHomeFocus)) { _ in
+            // Chrome / launch picker took focus.
+            if focus != nil {
+                focus = nil
+            }
+        }
+        .onChange(of: focusBlocked) { _, blocked in
+            if !blocked {
+                claimInitialFocusIfNeeded()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(
             for: .wamdaFocusHomeBanner)) { _ in
             // Splash finished on Home: banner focus now, or
             // as soon as a banner/row target loads.
@@ -481,7 +508,7 @@ struct HomeView: View {
     /// Add-ons exist but no catalog content arrived (item 18):
     /// say so AND offer a focusable retry that rebuilds the
     /// rows from the enabled add-ons, plus a jump to add-on
-    /// management. Scale-only focus, like everywhere on Home.
+    /// management. Snowy-glass focus, like everywhere on Home.
     private var emptyCatalogState: some View {
         VStack(alignment: .leading, spacing: 28) {
             Text(store.tr(
@@ -542,8 +569,8 @@ struct HomeView: View {
     }
 
     /// «وش أشوف الليلة؟» — centered frosted-glass pill, same
-    /// glass material as the nav pill/clock. Focus scales it;
-    /// no outline.
+    /// glass material as the nav pill/clock. Focus adds
+    /// the snowy-glass border/glow + scale (item 8).
     private var tonightButton: some View {
         HStack(spacing: 0) {
             Spacer(minLength: 0)
@@ -575,7 +602,8 @@ struct HomeView: View {
                     .shadow(color: .black.opacity(0.35),
                             radius: 14, y: 4)
             }
-            .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.07))
+            .buttonStyle(WamdaScaleFocusButtonStyle(
+                scale: 1.07, cornerRadius: 999))
             .focused($focus, equals: .tonight)
             Spacer(minLength: 0)
         }
@@ -622,13 +650,13 @@ struct HomeView: View {
                 // shows under the glass nav), deepening toward
                 // the info block and the overlapping row, but
                 // the artwork itself runs to the bottom edge.
+                // Fades into the app's elegant black
+                // (item 18), whatever the theme palette says.
                 LinearGradient(
                     colors: [.clear,
                              Color.black.opacity(0.18),
-                             store.palette.background
-                                .opacity(0.72),
-                             store.palette.background
-                                .opacity(0.92)],
+                             Color.black.opacity(0.72),
+                             Color.black.opacity(0.94)],
                     startPoint: .top, endPoint: .bottom)
                     .frame(height: 1080)
             }
@@ -644,8 +672,20 @@ struct HomeView: View {
                            alignment: .bottomLeading)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(WamdaScaleFocusButtonStyle(scale: 1.0))
-            .frame(height: 720)
+            .buttonStyle(WamdaScaleFocusButtonStyle(
+                scale: 1.0, glassBorder: false))
+            // Focusable frame BELOW the nav bar (60 margin +
+            // 76 bar + gap) and clear of the overlay sidebar:
+            // the old full-width frame starting at y=0
+            // overlapped the nav pill, so Right from
+            // الرئيسية hit the banner instead of قائمتي and
+            // the indicator never moved. Artwork above stays
+            // full-screen; only the focus frame shrinks.
+            // Bottom edge unchanged (148 + 572 = 720), so
+            // poster-up / banner-down geometry is as before.
+            .frame(height: 572)
+            .padding(.top, 148)
+            .padding(.leading, leadingChromeInset)
             .focused($focus, equals: .banner)
             .onMoveCommand { direction in
                 handleHeroMove(direction)
@@ -676,8 +716,11 @@ struct HomeView: View {
     }
 
     /// Banner title / meta / synopsis / actions, ending above
-    /// the overlapping first row (link frame is 720 tall, info
-    /// bottom-padded inside it). Scales slightly on focus.
+    /// the overlapping first row. Approved layout: title +
+    /// synopsis on the RIGHT (leading edge in Arabic RTL;
+    /// every text block is leading-aligned at full width so
+    /// nothing drifts to the centre/left). Scales slightly
+    /// on focus; the Details pill turns snowy glass.
     private func heroInfo(_ meta: MetaPreview) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(meta.name)
@@ -708,6 +751,7 @@ struct HomeView: View {
                 store.settings, size: 28, weight: .semibold))
             .foregroundColor(.white.opacity(0.92))
             .lineLimit(1)
+            .frame(maxWidth: 1240, alignment: .leading)
             if let rating = meta.imdbRating {
                 RatingsChipsRow(ratings: [TitleRating(
                     source: .imdb,
@@ -722,6 +766,7 @@ struct HomeView: View {
                         store.settings, size: 28))
                     .lineLimit(3)
                     .foregroundColor(Color.white.opacity(0.88))
+                    .multilineTextAlignment(.leading)
                     .frame(maxWidth: 1080, alignment: .leading)
             }
             HStack(spacing: 24) {
@@ -737,17 +782,30 @@ struct HomeView: View {
                     .padding(.vertical, 18)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(.ultraThinMaterial))
+                            .fill(focus == .banner
+                                  ? AnyShapeStyle(
+                                      Color.white.opacity(0.22))
+                                  : AnyShapeStyle(
+                                      Material.ultraThinMaterial)))
                     .overlay(
                         Capsule(style: .continuous)
                             .stroke(
                                 LinearGradient(
                                     colors: [
-                                        Color.white.opacity(0.55),
-                                        Color.white.opacity(0.18)],
+                                        Color.white.opacity(
+                                            focus == .banner
+                                                ? 0.95 : 0.55),
+                                        Color.white.opacity(
+                                            focus == .banner
+                                                ? 0.50 : 0.18)],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing),
-                                lineWidth: 1.5))
+                                lineWidth: focus == .banner
+                                    ? 2.5 : 1.5))
+                    .shadow(color: focus == .banner
+                            ? Color.white.opacity(0.35)
+                            : .clear,
+                            radius: 14, y: 3)
                 if store.isInMyList(metaID: meta.id) {
                     Label(store.tr("في قائمتي", "In My List"),
                           systemImage: "bookmark.fill")
@@ -764,7 +822,10 @@ struct HomeView: View {
             }
             .padding(.top, 8)
         }
-        .padding(.leading, 90 + leadingChromeInset)
+        // Leading chrome inset is already on the link frame
+        // itself; adding it here too would double-shift the
+        // title past the sidebar.
+        .padding(.leading, 90)
         .padding(.trailing, 90)
         .padding(.bottom, 36)
         .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
@@ -835,7 +896,8 @@ struct HomeView: View {
     /// per launch (RootView's flag) or once per splash, and
     /// never over a restored detail-return position.
     private func claimInitialFocusIfNeeded() {
-        guard pendingForcedFocus || !initialFocusClaimed,
+        guard !focusBlocked,
+              pendingForcedFocus || !initialFocusClaimed,
               !awaitingReturn else { return }
         // The system may park focus on Tonight/a local-row
         // poster before catalogs arrive; the launch landing
@@ -1382,7 +1444,8 @@ struct HomeView: View {
 /// PosterRow (Components.swift): focus is Home's single
 /// FocusState (so banner-down, detail-return restore and
 /// scroll position all speak the same language), focus only
-/// scales the poster (no outline), and the row NEVER claims
+/// scales the poster with a snowy-glass border, and
+/// the row NEVER claims
 /// focus on appear — the old restore-on-appear yanked focus
 /// whenever a lazy row scrolled into existence.
 ///
@@ -1437,12 +1500,15 @@ private struct HomePosterRow: View {
                            spacing: WamdaMetrics.itemSpacing) {
                     ForEach(items) { meta in
                         NavigationLink(value: meta) {
-                            PosterCard(meta: meta,
-                                       morphsOnFocus: true)
+                            // No morph (item 3): the focused
+                            // poster stays a full portrait
+                            // poster, scale + glass only.
+                            PosterCard(meta: meta)
                         }
                         .buttonStyle(
                             WamdaScaleFocusButtonStyle(
-                                scale: 1.06))
+                                scale: 1.06,
+                                glassBorder: false))
                         .focused($focus, equals: .poster(
                             rowID: rowID, itemID: meta.id))
                     }
