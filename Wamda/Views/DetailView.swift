@@ -539,9 +539,6 @@ struct DetailView: View {
         remuxOnlyFilter = store.settings.contentRemuxOnly
     }
     private func saveGlobalFilters() { /* per-title only */ }
-        defaults.set(remuxOnlyFilter,
-                     forKey: "wamda.detailRemuxOnly")
-    }
 
     /// Shown when no metadata add-on answered: the preview
     /// still renders, but episodes/cast/ratings need a retry
