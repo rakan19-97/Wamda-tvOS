@@ -78,8 +78,11 @@ workflows:
             exit 1
           fi
           ls -lh "$APP_PATH/PlugIns"
-          EXPECTED_VERSION="$(grep -m1 'MARKETING_VERSION' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
-          EXPECTED_BUILD="$(grep -m1 'CURRENT_PROJECT_VERSION' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
+          # Anchor to real build-setting lines: an unanchored grep
+          # matches the Top Shelf shellScript comment in project.pbxproj
+          # (which mentions both names) and yields the whole script.
+          EXPECTED_VERSION="$(grep -m1 -E '^[[:space:]]*MARKETING_VERSION = ' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
+          EXPECTED_BUILD="$(grep -m1 -E '^[[:space:]]*CURRENT_PROJECT_VERSION = ' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
           for PLIST in "$APP_PATH/Info.plist" "$APPEX/Info.plist"; do
             PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
             PLIST_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
@@ -96,8 +99,8 @@ workflows:
             echo "AetherEngine is not exactVersion-pinned in project.pbxproj" >&2
             exit 1
           fi
-          VERSION="$(grep -m1 'MARKETING_VERSION' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
-          BUILD="$(grep -m1 'CURRENT_PROJECT_VERSION' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
+          VERSION="$(grep -m1 -E '^[[:space:]]*MARKETING_VERSION = ' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
+          BUILD="$(grep -m1 -E '^[[:space:]]*CURRENT_PROJECT_VERSION = ' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
           rm -rf Payload
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
