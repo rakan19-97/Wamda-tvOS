@@ -80,7 +80,6 @@ struct PINEntryView: View {
         }
         .padding(.horizontal, 72)
         .padding(.vertical, 56)
-        .frostedGlass(cornerRadius: 32, opacity: 0.72)
         .padding(.horizontal, 90)
         .padding(.vertical, 60)
         .defaultFocus($focusedDigit, "5")
@@ -176,7 +175,6 @@ struct ProfileSwitcherView: View {
                                            scale: 1.06))
         .padding(.horizontal, 72)
         .padding(.vertical, 56)
-        .frostedGlass(cornerRadius: 32, opacity: 0.72)
         .padding(.horizontal, 90)
         .padding(.vertical, 60)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -210,7 +208,6 @@ struct ProfileSwitcherView: View {
             }
             .foregroundColor(store.palette.primaryText)
             .padding(28)
-            .frostedGlass(cornerRadius: 24, opacity: 0.55)
         }
         .buttonStyle(WamdaFocusButtonStyle(
             cornerRadius: 24, scale: 1.05))

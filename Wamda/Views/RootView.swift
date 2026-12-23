@@ -359,14 +359,17 @@ struct RootView: View {
                 // Mid-scroll on Home the bar/logo fade away
                 // (chromeOpacity) rather than covering the
                 // posters passing underneath them.
-                chrome
-                    .opacity(chromeOpacity)
-                    .allowsHitTesting(chromeOpacity > 0)
-                    // Settings owns focus alone: chrome overlay
-                    // must not compete (entry crash). Menu exits.
-                    .disabled(section == .settings)
-                    .animation(.easeInOut(duration: 0.35),
-                               value: chromeOpacity)
+                // Settings owns focus alone: chrome is removed
+                // from the tree entirely there, not merely
+                // disabled, so its focusSection cannot compete
+                // during entry (entry crash). Menu exits.
+                if section != .settings {
+                    chrome
+                        .opacity(chromeOpacity)
+                        .allowsHitTesting(chromeOpacity > 0)
+                        .animation(.easeInOut(duration: 0.35),
+                                   value: chromeOpacity)
+                }
             }
             .overlay(alignment: .top) {
                 if let message = store.externalPlaybackMessage {
@@ -753,8 +756,12 @@ struct RootView: View {
             // after Home resigns its focus, so the two
             // FocusStates never fight and focus never lands
             // on an invisible pill item.
+            guard section != .settings else { return }
             homeChromeFaded = false
             DispatchQueue.main.async {
+                // Re-check: Settings may have been entered
+                // between the notification and this runloop.
+                guard section != .settings else { return }
                 chromeFocus = section.rawValue
             }
         }
@@ -1326,7 +1333,6 @@ struct RootView: View {
             }
             .padding(.horizontal, 72)
             .padding(.vertical, 56)
-            .frostedGlass(cornerRadius: 36, opacity: 0.62)
             .padding(.horizontal, 90)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }

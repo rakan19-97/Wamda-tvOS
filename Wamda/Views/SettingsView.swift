@@ -286,7 +286,7 @@ struct SettingsView: View {
                     // requestedAppSection handler). Three owners
                     // claiming in the same update is the focus
                     // contention that exited the app on entry.
-                    sideFocus = target
+                    claimSideFocus(target)
                 } else if !didInitialSection {
                     if store.addons.isEmpty {
                         // First run: land on Add-ons, the one
@@ -294,7 +294,7 @@ struct SettingsView: View {
                         // content. Otherwise Profiles.
                         selectedSection = .addons
                     }
-                    sideFocus = selectedSection
+                    claimSideFocus(selectedSection)
                 }
                 // Later appearances (screensaver dismissed,
                 // auto-theme tick, returning from a sheet)
@@ -306,7 +306,7 @@ struct SettingsView: View {
                 if didInitialSection,
                    sideFocus == nil, contentFocus == nil,
                    activePopup == nil {
-                    sideFocus = selectedSection
+                    claimSideFocus(selectedSection)
                 }
                 didInitialSection = true
             }
@@ -323,7 +323,7 @@ struct SettingsView: View {
                 store.requestedSettingsSection = nil
                 // Same single-owner rule when Add-ons is pressed
                 // while Settings is already on screen.
-                sideFocus = target
+                claimSideFocus(target)
             }
         }
         // Trakt state (connected / syncing / user code / errors)
@@ -358,7 +358,7 @@ struct SettingsView: View {
                       target.hasPrefix(
                         selectedSection.rawValue + ".")
                 else { return }
-                contentFocus = target
+                claimContentFocus(target)
             }
         }
         .onChange(of: contentFocus) { _, focused in
@@ -515,6 +515,22 @@ struct SettingsView: View {
         lastContentFocus[section] ?? firstContentFocusID(section)
     }
 
+    /// Single focus owner: claiming one pane explicitly
+    /// clears the other in the same deferred update, so
+    /// sideFocus and contentFocus are never both non-nil
+    /// (the competing-owners entry-crash pattern).
+    @MainActor
+    private func claimSideFocus(_ target: SettingsSection?) {
+        sideFocus = target
+        if target != nil { contentFocus = nil }
+    }
+
+    @MainActor
+    private func claimContentFocus(_ target: String?) {
+        contentFocus = target
+        if target != nil { sideFocus = nil }
+    }
+
     @MainActor
     private func enterContent(_ section: SettingsSection) {
         guard let target = entryFocusID(section) else { return }
@@ -525,7 +541,7 @@ struct SettingsView: View {
         // user already moved to another section meanwhile.
         DispatchQueue.main.async {
             guard selectedSection == section else { return }
-            contentFocus = target
+            claimContentFocus(target)
         }
     }
 
@@ -804,7 +820,7 @@ struct SettingsView: View {
                     newProfileName = ""
                     // OK disables itself once the field clears;
                     // keep focus in the section, on the field.
-                    contentFocus = "profiles.newProfileName"
+                    claimContentFocus("profiles.newProfileName")
                 }
                 .disabled(newProfileName
                     .trimmingCharacters(in: .whitespaces).isEmpty)
@@ -812,7 +828,7 @@ struct SettingsView: View {
                     Button(store.tr("حذف الملف الحالي", "Delete Current Profile"),
                            role: .destructive) {
                         store.deleteProfile(id: store.activeProfileID)
-                        contentFocus = "profiles.firstProfile"
+                        claimContentFocus("profiles.firstProfile")
                     }
                 }
             }
@@ -976,9 +992,9 @@ struct SettingsView: View {
                         setTextSizePercent(
                             store.settings.textSizePercent + 5)
                     case .up:
-                        contentFocus = "appearance.popup.uiFont"
+                        claimContentFocus("appearance.popup.uiFont")
                     case .down:
-                        contentFocus = "appearance.row.OLED Extra Black"
+                        claimContentFocus("appearance.row.OLED Extra Black")
                     @unknown default:
                         break
                     }
@@ -1181,8 +1197,7 @@ struct SettingsView: View {
                     Button {
                         moveRow(from: index, by: -1)
                         if index - 1 == 0 {
-                            contentFocus =
-                                "home.homeRow.\(rowConfig.id).down"
+                            claimContentFocus("home.homeRow.\(rowConfig.id).down")
                         }
                     } label: { Image(systemName: "chevron.up") }
                         .disabled(index == 0)
@@ -1192,8 +1207,7 @@ struct SettingsView: View {
                         moveRow(from: index, by: 1)
                         if index + 1
                             == store.settings.homeRows.count - 1 {
-                            contentFocus =
-                                "home.homeRow.\(rowConfig.id).up"
+                            claimContentFocus("home.homeRow.\(rowConfig.id).up")
                         }
                     } label: { Image(systemName: "chevron.down") }
                         .disabled(index == store.settings.homeRows.count - 1)
@@ -1346,9 +1360,9 @@ struct SettingsView: View {
                         setSubtitleSizePercent(
                             store.settings.subtitleSizePercent + 5)
                     case .up:
-                        contentFocus = "detail.row.Hide Spoilers"
+                        claimContentFocus("detail.row.Hide Spoilers")
                     case .down:
-                        contentFocus = "detail.popup.subtitleFont"
+                        claimContentFocus("detail.popup.subtitleFont")
                     @unknown default:
                         break
                     }
@@ -1569,8 +1583,7 @@ struct SettingsView: View {
                         Task {
                             await StremioAccountService().logout()
                             accountRefreshTick += 1
-                            contentFocus =
-                                "accounts.popup.activeProvider"
+                            claimContentFocus("accounts.popup.activeProvider")
                             statusMessage = store.tr(
                                 "تم فصل حساب Stremio",
                                 "Stremio account disconnected")
@@ -1627,7 +1640,7 @@ struct SettingsView: View {
                 email: stremioEmailInput, password: stremioPasswordInput)
             stremioPasswordInput = ""
             accountRefreshTick += 1
-            contentFocus = "accounts.popup.activeProvider"
+            claimContentFocus("accounts.popup.activeProvider")
             statusMessage = store.tr(
                 "تم ربط Stremio: \(label) — جارٍ استيراد إضافاتك…",
                 "Stremio connected: \(label) — importing your add-ons…")
@@ -1733,8 +1746,7 @@ struct SettingsView: View {
                         "Key saved to Keychain — testing the real connection with \(provider.label)…")
                     // OK disables itself once the field clears;
                     // hand focus to Test (now enabled) first.
-                    contentFocus =
-                        "accounts.debrid.\(provider.rawValue).test"
+                    claimContentFocus("accounts.debrid.\(provider.rawValue).test")
                     // Become the active service only after the
                     // real API test passes: a bad key used to
                     // activate anyway and every playback failed
@@ -1765,8 +1777,7 @@ struct SettingsView: View {
                         debridStatus[provider.rawValue] = store.tr(
                             "تم حذف المفتاح", "Key deleted")
                         accountRefreshTick += 1
-                        contentFocus =
-                            "accounts.debrid.\(provider.rawValue).field"
+                        claimContentFocus("accounts.debrid.\(provider.rawValue).field")
                     }
                 }
             }
@@ -1848,7 +1859,7 @@ struct SettingsView: View {
                                   "OK — Import Add-on")) {
                     // Import disables OK while busy; park focus
                     // on the field so it never drops.
-                    contentFocus = "addons.manifestField"
+                    claimContentFocus("addons.manifestField")
                     Task { await importAddon() }
                 }
                 .disabled(isImportingAddon
@@ -2010,7 +2021,7 @@ struct SettingsView: View {
                             clientSecret: traktClientSecretInput)
                         traktClientIDInput = ""
                         traktClientSecretInput = ""
-                        contentFocus = "sync.traktClientID"
+                        claimContentFocus("sync.traktClientID")
                         statusMessage = store.tr(
                             "تم حفظ Client ID بأمان في Keychain — اضغط «ربط Trakt» للاختبار والربط",
                             "Client ID saved securely in the Keychain — tap Connect Trakt to test and link")
@@ -2083,7 +2094,7 @@ struct SettingsView: View {
                     guard !token.isEmpty else { return }
                     KeychainStore.save(token, for: KeychainStore.Keys.tmdbToken)
                     tmdbTokenInput = ""
-                    contentFocus = "sync.tmdbField"
+                    claimContentFocus("sync.tmdbField")
                     RatingsService.clearCache()
                     ratingStatusTick += 1
                     statusMessage = store.tr(
@@ -2381,7 +2392,7 @@ struct SettingsView: View {
                         ProfileSecurity.removePIN(
                             profileID: store.activeProfileID)
                         currentPinInput = ""
-                        contentFocus = "extras.pinField"
+                        claimContentFocus("extras.pinField")
                         statusMessage = store.tr(
                             "تمت إزالة الرقم السري",
                             "PIN removed")
@@ -2455,7 +2466,7 @@ struct SettingsView: View {
                             KeychainStore.Keys.omdbAPIKey)
                         RatingsService.clearCache()
                         ratingStatusTick += 1
-                        contentFocus = "\(prefix).omdbField"
+                        claimContentFocus("\(prefix).omdbField")
                     }
                 }
               }
@@ -2483,7 +2494,7 @@ struct SettingsView: View {
                             KeychainStore.Keys.tmdbToken)
                         RatingsService.clearCache()
                         ratingStatusTick += 1
-                        contentFocus = "\(prefix).tmdbField"
+                        claimContentFocus("\(prefix).tmdbField")
                     }
                 }
               }
@@ -2602,7 +2613,7 @@ struct SettingsView: View {
                   target.hasPrefix(
                     selectedSection.rawValue + ".")
             else { return }
-            contentFocus = target
+            claimContentFocus(target)
         }
     }
 
