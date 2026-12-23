@@ -708,17 +708,47 @@ struct AddonClient {
     }
 
     func streams(addon: InstalledAddon, type: String, videoID: String) async throws -> [AddonStream] {
+        try await streamsDetailed(
+            addon: addon, type: type, videoID: videoID).streams
+    }
+
+    /// Streams plus the raw row count, so an empty page can
+    /// distinguish "add-on returned nothing" from "rows came
+    /// back but none had a playable/debrid/YouTube target".
+    func streamsDetailed(
+        addon: InstalledAddon, type: String, videoID: String
+    ) async throws -> (streams: [AddonStream], rawCount: Int) {
         let url = resourceURL(addon: addon, resource: "stream", type: type, id: videoID)
         let response: StreamResponse = try await get(
             url, timeout: 25, maxBytes: 8_000_000)
-        // Cap runaway answers: parsing/rendering thousands of
-        // streams blocked the detail page; add-ons order best
-        // first, so the tail is never the useful part. Filter
-        // target-less rows first so they cannot eat the cap.
-        return Array(response.streams.lazy.filter { stream in
+        let playable = Array(response.streams.lazy.filter { stream in
             stream.isPlayable || stream.isDebridResolvable
                 || !(stream.ytId?.isEmpty ?? true)
         }.prefix(600))
+        return (playable, response.streams.count)
+    }
+
+    /// Short, secret-free failure category for diagnostics.
+    /// ClientError descriptions embed the full manifest-derived
+    /// URL (which can carry the user's add-on key), so they
+    /// must never reach the UI/breadcrumb verbatim.
+    static func streamFailureReason(_ error: Error) -> String {
+        if let client = error as? ClientError {
+            switch client {
+            case .badURL: return "bad-url"
+            case .httpStatus(let code, _): return "http-\(code)"
+            case .emptyResponse: return "empty-response"
+            case .invalidManifest: return "invalid-manifest"
+            case .badResponse: return "bad-json"
+            case .tooLarge: return "too-large"
+            case .timedOut: return "timeout"
+            }
+        }
+        if let urlError = error as? URLError {
+            return "network-\(urlError.code.rawValue)"
+        }
+        if error is CancellationError { return "cancelled" }
+        return "error"
     }
 
     func subtitles(
@@ -773,20 +803,14 @@ struct AddonClient {
         addons: [InstalledAddon],
         type: String,
         videoID: String,
+        alternateVideoID: String? = nil,
         onPartial: (@MainActor (
             [(addon: InstalledAddon, streams: [AddonStream])]
         ) -> Void)? = nil
     ) async -> (groups: [(addon: InstalledAddon,
                           streams: [AddonStream])],
-                failures: Int, candidates: Int) {
-        // Parallel across add-ons (item 17), result order kept as
-        // installed order, and each add-on's own stream order
-        // (its filter/sort configuration) kept exactly as
-        // returned — nothing here re-ranks. Cancellation
-        // propagates to the group. The same add-on identity
-        // (manifest URL) is queried once even if installed
-        // twice; two add-ons that merely share a NAME are
-        // distinct and both queried.
+                failures: Int, candidates: Int,
+                diagnostics: String) {
         var seenAddonIDs: Set<String> = []
         let enabled = addons.enumerated().filter { _, addon in
             addon.isEnabled
@@ -796,65 +820,119 @@ struct AddonClient {
             addon.manifest.resource(named: "stream")?
                 .matches(type: type, id: videoID) ?? false
         }
-        // Sources must appear even when a stored manifest's
-        // declared types/idPrefixes do not match this title
-        // (stale/partial manifest): if nothing declares a
-        // match, ask every enabled add-on directly instead
-        // of silently showing no sources. Add-ons without a
-        // stream resource simply error/empty and are skipped.
-        let candidates = declared.isEmpty ? enabled : declared
-        let candidateCount = candidates.count
-        return await withTaskGroup(
-            of: (Int, InstalledAddon, [AddonStream], Bool).self
-        ) { group in
-            var pending = candidates.makeIterator()
-            for _ in 0..<min(8, candidates.count) {
-                guard let (index, addon) = pending.next() else {
-                    break
+        let declaredIDs = Set(declared.map { $0.1.id })
+        let undeclared = enabled.filter {
+            !declaredIDs.contains($0.1.id)
+        }
+        typealias Collected = (Int, InstalledAddon,
+                               [AddonStream], Bool, String)
+        var collected: [Collected] = []
+        var diagnostics: [String] = []
+
+        func snapshot()
+            -> [(addon: InstalledAddon,
+                 streams: [AddonStream])] {
+            var byAddon: [String: Collected] = [:]
+            for entry in collected where !entry.2.isEmpty {
+                if let existing = byAddon[entry.1.id],
+                   existing.2.count >= entry.2.count {
+                    continue
                 }
-                group.addTask {
-                    do {
-                        let streams = try await self.streams(
-                            addon: addon, type: type,
-                            videoID: videoID)
-                        return (index, addon, streams, false)
-                    } catch {
-                        return (index, addon, [], true)
-                    }
-                }
+                byAddon[entry.1.id] = entry
             }
-            var collected: [(Int, InstalledAddon,
-                             [AddonStream], Bool)] = []
-            func snapshot()
-                -> [(addon: InstalledAddon,
-                     streams: [AddonStream])] {
-                collected.sorted { $0.0 < $1.0 }
-                    .map { (addon: $0.1,
-                            streams: Self.deduplicated($0.2)) }
-                    .filter { !$0.streams.isEmpty }
-            }
-            for await result in group {
-                collected.append(result)
-                if let (index, addon) = pending.next() {
-                    group.addTask {
-                        do {
-                            let streams = try await self.streams(
-                                addon: addon, type: type,
-                                videoID: videoID)
-                            return (index, addon, streams, false)
-                        } catch {
-                            return (index, addon, [], true)
+            return byAddon.values.sorted { $0.0 < $1.0 }
+                .map { (addon: $0.1,
+                        streams: Self.deduplicated($0.2)) }
+                .filter { !$0.streams.isEmpty }
+        }
+
+        func fetch(
+            _ candidates: [(Int, InstalledAddon)],
+            id: String, phase: String
+        ) async {
+            guard !candidates.isEmpty, !Task.isCancelled
+            else { return }
+            // Batches of 8: bounded fan-out, progressive
+            // delivery between batches.
+            var offset = 0
+            while offset < candidates.count,
+                  !Task.isCancelled {
+                let batch = Array(candidates[
+                    offset..<min(offset + 8,
+                                  candidates.count)])
+                offset += batch.count
+                await withTaskGroup(
+                    of: Collected.self
+                ) { group in
+                    for (index, addon) in batch {
+                        group.addTask {
+                            let name = addon.manifest.name
+                            do {
+                                let answer = try await self
+                                    .streamsDetailed(
+                                        addon: addon,
+                                        type: type,
+                                        videoID: id)
+                                let reason: String
+                                if !answer.streams.isEmpty {
+                                    reason = "\(name): \(answer.streams.count)"
+                                } else if answer.rawCount > 0 {
+                                    reason = "\(name): filtered \(answer.rawCount)"
+                                } else {
+                                    reason = "\(name): empty"
+                                }
+                                return (index, addon,
+                                        answer.streams,
+                                        false, reason)
+                            } catch {
+                                return (index, addon, [],
+                                        true,
+                                        "\(name): \(Self.streamFailureReason(error))")
+                            }
                         }
+                    }
+                    for await result in group {
+                        collected.append(result)
+                        diagnostics.append(
+                            "[\(phase)] " + result.4)
                     }
                 }
                 if let onPartial {
                     await onPartial(snapshot())
                 }
             }
-            return (groups: snapshot(),
-                    failures: collected.filter { $0.3 }.count,
-                    candidates: candidateCount)
         }
+
+        // Phase 1: add-ons declaring this type/id (or every
+        // enabled add-on when none declare it — stale/partial
+        // manifests must not silently hide sources).
+        await fetch(declared.isEmpty ? enabled : declared,
+                    id: videoID, phase: "id")
+        // Phase 2: a declaring add-on answering empty used to
+        // block every undeclared add-on from ever being asked,
+        // even when the real source add-on's stored manifest
+        // did not match. Ask the rest before giving up.
+        if snapshot().isEmpty, !declared.isEmpty {
+            await fetch(undeclared, id: videoID,
+                        phase: "fallback")
+        }
+        // Phase 3: metadata add-ons key titles by tmdb:/etc.
+        // while stream add-ons key by tt… (and vice versa).
+        // If the primary ID produced nothing, retry every
+        // enabled add-on with the alternate ID form.
+        if snapshot().isEmpty,
+           let alternateVideoID,
+           !alternateVideoID.isEmpty,
+           alternateVideoID != videoID {
+            await fetch(enabled, id: alternateVideoID,
+                        phase: "alt-id")
+        }
+        let groups = snapshot()
+        return (groups: groups,
+                failures: collected.filter { $0.3 }.count,
+                candidates: enabled.count,
+                diagnostics: diagnostics.joined(
+                    separator: " • "))
     }
 
     /// Drops exact duplicate streams within one add-on's answer

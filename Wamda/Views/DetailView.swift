@@ -55,6 +55,7 @@ struct DetailView: View {
     @State private var detailFailed = false
     @State private var detailRetryToken = 0
     @State private var streamsFailed = false
+    @State private var streamDiagnostics = ""
     @State private var streamsRetryToken = 0
     /// Cached default episode (in-progress / first unwatched):
     /// computing it scans progress aliases for every episode,
@@ -623,7 +624,20 @@ struct DetailView: View {
         }
         let isEpisodic = preview.type == "series"
             || detail?.type == "series" || !videos.isEmpty
-        return isEpisodic ? nil : preview.id
+        if isEpisodic { return nil }
+        // Movies: stream add-ons key by IMDb tt… even when
+        // the catalog/meta ID is tmdb:/etc. Episodes already
+        // converted above; movies used to send the raw
+        // catalog ID and every tt-only add-on answered empty.
+        return detail?.resolvedIMDbID
+            ?? preview.resolvedIMDbID ?? preview.id
+    }
+
+    /// The other ID form (catalog/meta ID vs IMDb ID), tried
+    /// only when the primary form returns no streams at all.
+    private var alternateStreamRequestID: String? {
+        let alternate = activeVideo?.id ?? preview.id
+        return alternate == streamRequestID ? nil : alternate
     }
 
     /// Episode after the active one, for تخطي النهاية والحلقة التالية.
@@ -2269,6 +2283,17 @@ struct DetailView: View {
                                 store.palette.secondaryText)
                             .fixedSize(horizontal: false,
                                        vertical: true)
+                        if !streamDiagnostics.isEmpty {
+                            Text(streamDiagnostics)
+                                .font(.system(size: 23))
+                                .foregroundColor(
+                                    store.palette
+                                        .secondaryText)
+                                .lineLimit(6)
+                                .fixedSize(
+                                    horizontal: false,
+                                    vertical: true)
+                        }
                         Button {
                             streamsFailed = false
                             streamsRetryToken += 1
@@ -3524,6 +3549,8 @@ struct DetailView: View {
                 && !Task.isCancelled
         }
         guard let requestedID = streamRequestID else {
+            streamDiagnostics =
+                "no-episode-id type=\(preview.type)"
             // Series with no episode selected/known yet: issue
             // no series-level request (see streamRequestID).
             streamGroups = []
@@ -3536,6 +3563,8 @@ struct DetailView: View {
             return
         }
         guard !store.enabledAddons.isEmpty else {
+            streamDiagnostics =
+                "no-enabled-addons id=\(requestedID)"
             pendingAutoPlayNext = false
             pendingStreamFocus = false
             streamGroups = []
@@ -3549,6 +3578,9 @@ struct DetailView: View {
         }
         isLoadingStreams = true
         streamsFailed = false
+        streamDiagnostics = ""
+        CrashBreadcrumb.mark(
+            "streams:start id=\(requestedID) type=\(detail?.type ?? preview.type) addons=\(store.enabledAddons.count)")
         // Previous episode's streams/subtitles must not stay
         // playable while this episode loads.
         streamGroups = []
@@ -3597,8 +3629,10 @@ struct DetailView: View {
         // Streams arrive progressively per add-on; the list and
         // Play work on the first answers.
         let result = await client.allStreamsResult(
-            addons: store.enabledAddons, type: preview.type,
+            addons: store.enabledAddons,
+            type: detail?.type ?? preview.type,
             videoID: requestedID,
+            alternateVideoID: alternateStreamRequestID,
             onPartial: { groups in
                 guard stillCurrent(requestedID) else { return }
                 streamGroups = groups
@@ -3609,7 +3643,12 @@ struct DetailView: View {
         refreshRankedCache(force: true)
         streamsFailed = result.groups.isEmpty
             && result.candidates > 0
-            && result.failures == result.candidates
+            && result.failures >= result.candidates
+        streamDiagnostics =
+            "id=\(requestedID) addons=\(result.candidates) failures=\(result.failures) — "
+            + result.diagnostics
+        CrashBreadcrumb.mark(
+            "streams:done id=\(requestedID) groups=\(result.groups.count) total=\(result.groups.reduce(0) { $0 + $1.streams.count }) failures=\(result.failures)/\(result.candidates)")
         isLoadingStreams = false
         // Consume the pending intents exactly once: a flag left
         // set after this load would steal focus on the next
