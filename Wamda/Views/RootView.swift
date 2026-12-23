@@ -358,7 +358,11 @@ struct RootView: View {
     /// 360 = 90 leading safe margin + nav column + 36 trailing.
     private var sidebarWidth: CGFloat { 360 }
 
-    var body: some View {
+    // Split into layered computed views: one 500-line modifier
+    // chain made Swift's type-checker time out (line ~846).
+    // Each layer type-checks as its own expression; behaviour
+    // and modifier order are unchanged.
+    private var navigationRoot: some View {
         NavigationStack(path: $navPath) {
             ZStack {
                 // Theme background, actually applied: the
@@ -530,6 +534,10 @@ struct RootView: View {
                     .environmentObject(store)
             }
         }
+    }
+
+    private var rootWithOverlays: some View {
+        navigationRoot
         // While the launch picker is up it is the ONLY focus
         // owner: the whole stack behind it is disabled (still
         // fully visible), so arrows can never wander into
@@ -639,6 +647,10 @@ struct RootView: View {
                     .transition(.opacity)
             }
         }
+    }
+
+    private var rootWithLifecycle: some View {
+        rootWithOverlays
         .onAppear {
             // Splash off: the picker still shows once, at
             // launch, over Home. Guarded so a later re-appear
@@ -780,6 +792,10 @@ struct RootView: View {
                 }
             }
         }
+    }
+
+    var body: some View {
+        rootWithLifecycle
         .onChange(of: chromeFocus) { _, newValue in
             idle.note()
             // Stale-claim guard: chrome focus must never be
