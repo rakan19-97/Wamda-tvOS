@@ -845,11 +845,11 @@ struct RootView: View {
             // on an invisible pill item.
             guard section != .settings else { return }
             homeChromeFaded = false
+            let targetSection = section
             DispatchQueue.main.async {
-                // Re-check: Settings may have been entered
+                // claimChromeFocus re-checks Settings entry
                 // between the notification and this runloop.
-                guard section != .settings else { return }
-                claimChromeFocus(section.rawValue)
+                claimChromeFocus(targetSection.rawValue)
             }
         }
         .environment(\.layoutDirection, store.settings.language.layoutDirection)
