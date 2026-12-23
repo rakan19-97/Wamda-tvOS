@@ -1508,7 +1508,7 @@ extension MetaDetail {
 extension MetaVideo {
     private enum CodingKeys: String, CodingKey {
         case id, title, name, season, episode, number, released
-        case overview, description, thumbnail
+        case overview, description, thumbnail, synopsis, plot
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1520,6 +1520,8 @@ extension MetaVideo {
         number = c.tolerantOptional(Int.self, forKey: .number)
         released = c.tolerantOptional(String.self, forKey: .released)
         overview = c.tolerantOptional(String.self, forKey: .overview)
+            ?? c.tolerantOptional(String.self, forKey: .synopsis)
+            ?? c.tolerantOptional(String.self, forKey: .plot)
         description = c.tolerantOptional(String.self,
                                          forKey: .description)
         thumbnail = c.tolerantOptional(String.self, forKey: .thumbnail)

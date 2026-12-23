@@ -788,12 +788,21 @@ struct AddonClient {
         // twice; two add-ons that merely share a NAME are
         // distinct and both queried.
         var seenAddonIDs: Set<String> = []
-        let candidates = addons.enumerated().filter { _, addon in
+        let enabled = addons.enumerated().filter { _, addon in
             addon.isEnabled
                 && seenAddonIDs.insert(addon.id).inserted
-                && (addon.manifest.resource(named: "stream")?
-                    .matches(type: type, id: videoID) ?? false)
         }
+        let declared = enabled.filter { _, addon in
+            addon.manifest.resource(named: "stream")?
+                .matches(type: type, id: videoID) ?? false
+        }
+        // Sources must appear even when a stored manifest's
+        // declared types/idPrefixes do not match this title
+        // (stale/partial manifest): if nothing declares a
+        // match, ask every enabled add-on directly instead
+        // of silently showing no sources. Add-ons without a
+        // stream resource simply error/empty and are skipped.
+        let candidates = declared.isEmpty ? enabled : declared
         let candidateCount = candidates.count
         return await withTaskGroup(
             of: (Int, InstalledAddon, [AddonStream], Bool).self

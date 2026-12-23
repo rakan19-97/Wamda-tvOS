@@ -616,7 +616,12 @@ struct SettingsView: View {
                     case .home: homeSection
                     case .detail: detailAndSubtitlesSection
                     case .playback: playbackSection
-                    case .extras: extrasSection
+                    case .extras:
+                        extrasSection
+                            .onAppear {
+                                CrashBreadcrumb.mark(
+                                    "settings:extras:appear")
+                            }
                     case .sync: syncSection
                     case .accounts: accountsSection
                     case .addons: addonsSection
@@ -2354,7 +2359,10 @@ struct SettingsView: View {
 
     @MainActor
     private var extrasSection: some View {
-        VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
+        // Lazy: this is the largest section; mounting every
+        // row/material/focusable in the press update exited
+        // the app on entry. Rows now mount as they scroll in.
+        LazyVStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             // Group chunks: ViewBuilder buildBlock caps at 10
             // children; grouping also bounds type-check time.
             Group {

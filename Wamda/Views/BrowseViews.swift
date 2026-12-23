@@ -18,6 +18,19 @@ import SwiftUI
 // the filter pickers / RTL rows).
 
 /// Every catalog from every enabled add-on, as rows.
+
+/// Side-by-side poster columns for Search / My List.
+/// posterGridColumns returns ONE fixed column, so those
+/// grids stacked posters vertically; adaptive repeats the
+/// same card width across the available width.
+@MainActor
+private func sideBySidePosterColumns(
+    _ store: AppStore) -> [GridItem] {
+    let width = WamdaMetrics.posterWidth(store.settings)
+    return [GridItem(.adaptive(minimum: width, maximum: width),
+                     spacing: WamdaMetrics.itemSpacing)]
+}
+
 struct DiscoverView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.wamdaLeadingChromeInset)
@@ -1576,7 +1589,7 @@ struct SearchView: View {
             } else {
                 ScrollView {
                     LazyVGrid(
-                        columns: WamdaMetrics.posterGridColumns(store.settings),
+                        columns: sideBySidePosterColumns(store),
                         spacing: WamdaMetrics.rowSpacing
                     ) {
                         ForEach(cachedFiltered,
@@ -1984,7 +1997,7 @@ struct MyListView: View {
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                         LazyVGrid(
-                            columns: WamdaMetrics.posterGridColumns(store.settings),
+                            columns: sideBySidePosterColumns(store),
                             spacing: WamdaMetrics.rowSpacing) {
                             ForEach(items,
                                     id: \.typeScopedID) { meta in

@@ -286,6 +286,7 @@ struct RootView: View {
     @State private var homeChromeFaded = false
     @State private var crashReport: String?
     @State private var crashChecked = false
+    @State private var detailPageVisible = false
 
     private var chromeOpacity: Double {
         section == .home && homeChromeFaded
@@ -422,6 +423,8 @@ struct RootView: View {
             }
             .navigationDestination(for: MetaPreview.self) { meta in
                 DetailView(preview: meta)
+                    .onAppear { detailPageVisible = true }
+                    .onDisappear { detailPageVisible = false }
             }
             .navigationDestination(for: PersonRef.self) { person in
                 PersonWorksView(person: person)
@@ -547,7 +550,7 @@ struct RootView: View {
             Text(crashReport ?? "")
         }
         .overlay(alignment: clockAlignment) {
-            if store.settings.showClock,
+            if store.settings.showClock, !detailPageVisible,
                !(store.cinemaModeActive && store.isPlaybackActive) {
                 // minuteTick read: recompute effective theme hourly
                 let _ = minuteTick

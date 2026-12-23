@@ -777,6 +777,9 @@ struct DetailView: View {
                     // first 8 circles; this section existed but
                     // was never placed on the page).
                     if !castMembers.isEmpty { castSection }
+                    // Manual quality filter restored directly
+                    // under cast, in the app's glass theme.
+                    streamControls
                     similarSection
                     streamsSection
                         .id("streams")
@@ -2337,7 +2340,6 @@ struct DetailView: View {
                         .foregroundColor(store.palette.secondaryText)
                         .frame(maxWidth: 1500, alignment: .leading)
                 }
-                streamControls
                 if displayed.isEmpty {
                     Text(store.tr(
                         "ما في روابط تطابق الفلترة الحالية.",
@@ -2737,8 +2739,7 @@ struct DetailView: View {
             }
         }
         .padding(24)
-        .background(store.palette.surface.opacity(0.55))
-        .cornerRadius(20)
+        .frostedGlass(cornerRadius: 20)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 

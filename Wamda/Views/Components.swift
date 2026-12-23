@@ -1329,6 +1329,25 @@ struct RatingsChipsRow: View {
                             .font(.system(size: 24, weight: .bold))
                             .foregroundColor(
                                 IMDbStarRating.imdbYellow)
+                    } else if rating.source == .rottenTomatoes {
+                        // Tomato mark instead of the red dot:
+                        // red fruit with a green leaf on top.
+                        ZStack(alignment: .top) {
+                            Circle()
+                                .fill(Color(red: 0.98, green: 0.20,
+                                            blue: 0.16))
+                                .frame(width: 26, height: 26)
+                                .offset(y: 5)
+                            Image(systemName: "leaf.fill")
+                                .font(.system(size: 15,
+                                              weight: .bold))
+                                .foregroundColor(
+                                    Color(red: 0.20, green: 0.75,
+                                          blue: 0.30))
+                                .rotationEffect(.degrees(-25))
+                        }
+                        .frame(width: 30, height: 32)
+                        .accessibilityHidden(true)
                     } else {
                         Circle()
                             .fill(dotColor(rating.source))
