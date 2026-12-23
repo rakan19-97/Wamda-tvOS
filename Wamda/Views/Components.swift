@@ -1,6 +1,32 @@
 import SwiftUI
 import UIKit
 
+extension MetaPreview {
+    /// Identity that cannot collide across types: add-ons
+    /// routinely reuse one id for a movie and a series, and
+    /// bare-id ForEach/focus/restore keys made those cells
+    /// disappear or steal each other's focus.
+    var typeScopedID: String {
+        type.lowercased() + "|" + id
+    }
+}
+
+extension Array where Element == MetaPreview {
+    /// First copy of each type-scoped title, capped.
+    func deduplicatedByTypeScopedID(
+        limit: Int = 60) -> [MetaPreview] {
+        var seen = Set<String>()
+        var result: [MetaPreview] = []
+        result.reserveCapacity(min(count, limit))
+        for item in self
+        where seen.insert(item.typeScopedID).inserted {
+            result.append(item)
+            if result.count >= limit { break }
+        }
+        return result
+    }
+}
+
 // MARK: - Typography (text-size percent + chosen font, app-wide)
 //
 // Single helper every view in Root/Home/Browse/Components uses so
@@ -187,6 +213,9 @@ struct FrostedGlassBackground: View {
     var tint: Color? = nil
     var strokeColor: Color? = nil
     var strokeWidth: CGFloat = 1.5
+    /// Dense grids of glass (search keyboard/chips) opt out:
+    /// a shadow per key is pure focus-move cost there.
+    var showsShadow: Bool = true
 
     var body: some View {
         RoundedRectangle(cornerRadius: cornerRadius,
@@ -203,7 +232,9 @@ struct FrostedGlassBackground: View {
                 RoundedRectangle(cornerRadius: cornerRadius,
                                  style: .continuous)
                     .stroke(strokeStyle, lineWidth: strokeWidth))
-            .shadow(color: .black.opacity(0.35), radius: 18, y: 6)
+            .shadow(color: showsShadow
+                    ? .black.opacity(0.35) : .clear,
+                    radius: 18, y: 6)
     }
 
     private var strokeStyle: AnyShapeStyle {
@@ -467,6 +498,33 @@ struct ThemedBackgroundView: View {
 /// `fallbackURLString` is tried next (episode still -> backdrop ->
 /// poster); if that also fails, a dark gradient + title placeholder
 /// shows — never a blank/white tile.
+/// Memoised ArtworkURL.upgraded (see PosterImage.candidates).
+private enum ArtworkURLMemo {
+    private static let lock = NSLock()
+    private static var cache: [String: String] = [:]
+
+    static func upgraded(_ urlString: String?,
+                         quality: PosterQuality,
+                         kind: ArtworkKind) -> String? {
+        guard let urlString, !urlString.isEmpty else {
+            return urlString
+        }
+        let key = urlString + "|" + quality.rawValue
+            + "|" + (kind == .backdrop ? "b" : "p")
+        lock.lock()
+        let hit = cache[key]
+        lock.unlock()
+        if let hit { return hit.isEmpty ? nil : hit }
+        let upgraded = ArtworkURL.upgraded(
+            urlString, quality: quality, kind: kind)
+        lock.lock()
+        if cache.count > 3000 { cache.removeAll() }
+        cache[key] = upgraded ?? ""
+        lock.unlock()
+        return upgraded
+    }
+}
+
 struct PosterImage: View {
     @EnvironmentObject private var store: AppStore
     let urlString: String?
@@ -503,19 +561,26 @@ struct PosterImage: View {
     }
 
     /// Upgraded candidate URLs, primary first, de-duplicated.
+    /// The upgrade is regex work; memoised because every
+    /// visible poster's body re-runs on each focus move and
+    /// re-running six regex replacements per poster was
+    /// left/right-arrow lag.
     private var candidates: [String] {
         var seen = Set<String>()
         return [urlString, fallbackURLString]
-            .compactMap { ArtworkURL.upgraded($0, quality: quality,
-                                              kind: kind) }
+            .compactMap {
+                ArtworkURLMemo.upgraded($0, quality: quality,
+                                        kind: kind)
+            }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
     private var taskKey: String {
-        // Coarse bucket (200px steps): near-identical tile sizes
-        // share one load/decode.
+        // Same coarse bucket ArtworkImageCache uses (round UP
+        // to 200px): truncating here split one cached bitmap
+        // across two task keys and reloaded it for nothing.
         candidates.joined(separator: "|")
-            + "#\(Int(maxPixelSize / 200))"
+            + "#\(max(1, Int((maxPixelSize / 200).rounded(.up))))"
     }
 
     var body: some View {
@@ -554,33 +619,76 @@ struct PosterImage: View {
         let key = taskKey
         let urls = candidates
         guard !urls.isEmpty else {
-            image = nil
-            loadedKey = nil
+            if taskKey == key {
+                image = nil
+                loadedKey = nil
+            }
             return
         }
         let cap = min(max(maxPixelSize, 200), 3840)
-        for url in urls {
-            if let cached = ArtworkImageCache.shared.cachedImage(
-                urlString: url, maxPixelSize: cap) {
-                image = cached
-                loadedKey = key
-                return
-            }
+        func publish(_ loaded: UIImage) -> Bool {
+            guard !Task.isCancelled, taskKey == key
+            else { return false }
+            image = loaded
+            loadedKey = key
+            return true
         }
-        for url in urls {
-            let loaded = await ArtworkImageCache.shared.image(
-                urlString: url, maxPixelSize: cap)
-            guard !Task.isCancelled else { return }
-            if let loaded {
-                // Only publish if this cell still wants the same art.
-                if taskKey == key {
-                    image = loaded
-                    loadedKey = key
+        // Cached primary: done. A cached FALLBACK is only an
+        // interim picture — the old code returned it as final
+        // and never fetched the primary, so a poster that once
+        // fell back stayed on the wrong/low artwork for the
+        // whole mount.
+        if let cached = ArtworkImageCache.shared.cachedImage(
+            urlString: urls[0], maxPixelSize: cap) {
+            _ = publish(cached)
+            return
+        }
+        var showingFallback = false
+        if urls.count > 1,
+           let cached = ArtworkImageCache.shared.cachedImage(
+               urlString: urls[1], maxPixelSize: cap) {
+            showingFallback = publish(cached)
+        }
+        // Primary first, then fallback; then bounded retries
+        // of the primary (or of both when nothing showed) so
+        // a transient failure / negative-cache window does
+        // not pin the placeholder or the fallback forever
+        // while the cell stays on screen. Lazy cells cancel
+        // this task when they scroll away.
+        let retryDelays: [UInt64] = [
+            0, 15_000_000_000, 45_000_000_000,
+            120_000_000_000, 180_000_000_000,
+        ]
+        for (attempt, delay) in retryDelays.enumerated() {
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: delay)
+                guard !Task.isCancelled, taskKey == key
+                else { return }
+            }
+            // Nothing on screen: retry both candidates.
+            // Fallback showing: retry only the primary.
+            let order = showingFallback ? [urls[0]] : urls
+            for url in order {
+                let loaded = await ArtworkImageCache.shared
+                    .image(urlString: url, maxPixelSize: cap)
+                guard !Task.isCancelled, taskKey == key
+                else { return }
+                if let loaded {
+                    if url == urls[0] {
+                        _ = publish(loaded)
+                        return
+                    }
+                    showingFallback = publish(loaded)
                 }
-                return
+            }
+            if showingFallback, attempt == 0 {
+                // Fallback is on screen; keep retrying only
+                // the primary on the schedule above.
+                continue
             }
         }
-        if taskKey == key {
+        if !showingFallback, taskKey == key,
+           !Task.isCancelled {
             image = nil
             loadedKey = nil
         }
@@ -872,25 +980,36 @@ struct PosterRow: View {
     var firstItemFocus: FocusState<Bool>.Binding? = nil
     /// Item to refocus when the row reappears (returning from a
     /// detail page restores scroll/focus instead of jumping to
-    /// the banner — Rakan 2026-12-22).
+    /// the banner — Rakan 2026-12-22). Type-scoped
+    /// (`MetaPreview.typeScopedID`); a bare id from older call
+    /// sites still matches its first title.
     var restoreFocusID: String? = nil
+    /// This row's identity + the row the restore target was
+    /// focused in. The same title appears in several rows;
+    /// without the row scope every matching row claimed
+    /// restore focus on appear and the last one won.
+    var rowID: String? = nil
+    var restoreRowID: String? = nil
     @FocusState private var focusedID: String?
 
     init(title: String, items: [MetaPreview],
          onFocusItem: ((MetaPreview?) -> Void)? = nil,
          firstItemFocus: FocusState<Bool>.Binding? = nil,
-         restoreFocusID: String? = nil) {
+         restoreFocusID: String? = nil,
+         rowID: String? = nil,
+         restoreRowID: String? = nil) {
         self.title = title
         // Stable, unique IDs: add-on catalogs sometimes repeat a
         // title; duplicate ForEach IDs cause disappearing cells and
         // focus jumps, so de-duplicate once here (not in body).
-        var seen = Set<String>()
-        self.items = Array(items.filter {
-            seen.insert($0.id).inserted
-        }.prefix(60))
+        // Type-scoped: a movie and series sharing an id are two
+        // titles, not duplicates.
+        self.items = items.deduplicatedByTypeScopedID()
         self.onFocusItem = onFocusItem
         self.firstItemFocus = firstItemFocus
         self.restoreFocusID = restoreFocusID
+        self.rowID = rowID
+        self.restoreRowID = restoreRowID
     }
 
     var body: some View {
@@ -950,8 +1069,10 @@ struct PosterRow: View {
                 // PosterCard stay in the UI language direction.
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: WamdaMetrics.itemSpacing) {
-                        ForEach(items) { meta in
-                            if meta.id == items.first?.id,
+                        ForEach(items,
+                                id: \.typeScopedID) { meta in
+                            if meta.typeScopedID
+                                == items.first?.typeScopedID,
                                let firstItemFocus {
                                 NavigationLink(value: meta) {
                                     PosterCard(meta: meta)
@@ -965,7 +1086,8 @@ struct PosterRow: View {
                                 }
                                 .buttonStyle(
                                     WamdaPosterFocusButtonStyle())
-                                .focused($focusedID, equals: meta.id)
+                                .focused($focusedID,
+                                         equals: meta.typeScopedID)
                             }
                         }
                     }
@@ -990,7 +1112,9 @@ struct PosterRow: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onChange(of: focusedID) { _, newValue in
-            onFocusItem?(items.first { $0.id == newValue })
+            onFocusItem?(items.first {
+                $0.typeScopedID == newValue
+            })
             prefetchArtwork(around: newValue)
         }
         .onChange(of: firstItemFocus?.wrappedValue) { _, focused in
@@ -1001,20 +1125,26 @@ struct PosterRow: View {
             // from its detail page lost restoration.
             if focused == true, let first = items.first {
                 onFocusItem?(first)
-                prefetchArtwork(around: first.id)
+                prefetchArtwork(around: first.typeScopedID)
             }
         }
         .onAppear {
-            // Restore: only the row containing the last focused
-            // title claims focus, and tvOS scrolls it into view.
-            if let restoreFocusID,
-               items.contains(where: { $0.id == restoreFocusID }) {
-                if restoreFocusID == items.first?.id,
-                   let firstItemFocus {
-                    firstItemFocus.wrappedValue = true
-                } else {
-                    focusedID = restoreFocusID
-                }
+            // Restore: only the row the title was focused in
+            // claims focus (row scope above), and tvOS scrolls
+            // it into view.
+            guard restoreRowID == nil
+                    || restoreRowID == rowID,
+                  let restoreFocusID,
+                  let target = items.first(where: {
+                      $0.typeScopedID == restoreFocusID
+                          || $0.id == restoreFocusID
+                  }) else { return }
+            if target.typeScopedID
+                == items.first?.typeScopedID,
+               let firstItemFocus {
+                firstItemFocus.wrappedValue = true
+            } else {
+                focusedID = target.typeScopedID
             }
         }
     }
@@ -1029,8 +1159,9 @@ struct PosterRow: View {
     /// requests and caps its size, so this is fire-and-forget.
     private func prefetchArtwork(around focusedID: String?) {
         guard let focusedID,
-              let index = items.firstIndex(
-                where: { $0.id == focusedID }) else { return }
+              let index = items.firstIndex(where: {
+                  $0.typeScopedID == focusedID
+              }) else { return }
         let quality = store.settings.posterQuality
         let landscape = store.settings.posterShape == .landscape
         let cap = max(WamdaMetrics.posterWidth(store.settings),
@@ -1057,6 +1188,14 @@ struct EmptyStateView: View {
     var symbol: String = "film"
     let title: String
     let message: String
+    /// Optional call to action. An empty screen with nothing
+    /// focusable strands the remote (focus falls to nil and
+    /// arrows do nothing), so screens that can offer a way
+    /// out pass one; it claims focus on appear like the
+    /// first poster of a non-empty screen does.
+    var actionTitle: String? = nil
+    var action: (() -> Void)? = nil
+    @FocusState private var actionFocused: Bool
 
     var body: some View {
         VStack(spacing: 28) {
@@ -1074,6 +1213,29 @@ struct EmptyStateView: View {
                 .multilineTextAlignment(.center)
                 .foregroundColor(store.palette.secondaryText)
                 .frame(maxWidth: 900)
+            if let actionTitle, let action {
+                Button(action: action) {
+                    Text(actionTitle)
+                        .font(WamdaTypography.font(
+                            store.settings, size: 28,
+                            weight: .bold))
+                        .foregroundColor(
+                            store.palette.primaryText)
+                        .lineLimit(1)
+                        .padding(.horizontal, 38)
+                        .padding(.vertical, 16)
+                        .background(store.palette.surface)
+                        .cornerRadius(16)
+                }
+                .buttonStyle(WamdaFocusButtonStyle(
+                    cornerRadius: 16, scale: 1.06))
+                .focused($actionFocused)
+            }
+        }
+        .onAppear {
+            if action != nil {
+                Task { @MainActor in actionFocused = true }
+            }
         }
         .padding(60)
         .background(
@@ -1148,6 +1310,15 @@ struct ClockCapsuleView: View {
 struct RatingsChipsRow: View {
     @EnvironmentObject private var store: AppStore
     let ratings: [TitleRating]
+
+    init(ratings: [TitleRating]) {
+        // Duplicate sources collided in ForEach (id = source)
+        // and drew the same chip twice.
+        var seen = Set<TitleRating.Source>()
+        self.ratings = ratings.filter {
+            seen.insert($0.source).inserted
+        }
+    }
 
     var body: some View {
         HStack(spacing: 16) {
@@ -1228,6 +1399,9 @@ struct ScreensaverPostersView: View {
     /// incoming slide has fully faded in.
     @State private var previousIndex: Int?
     @FocusState private var focused: Bool
+    /// Cached: rebuilding slides scanned the catalog pool +
+    /// My List on every body pass and every advance tick.
+    @State private var slides: [Slide] = []
 
     private struct Slide: Identifiable {
         var id: String
@@ -1236,25 +1410,34 @@ struct ScreensaverPostersView: View {
         var artwork: String?
     }
 
-    private var slides: [Slide] {
+    private func refreshSlides() {
         var seen = Set<String>()
         var result: [Slide] = []
         for item in store.homeCatalogItems
         where (item.background ?? item.poster) != nil {
-            guard seen.insert(item.id).inserted else { continue }
+            guard seen.insert(item.typeScopedID).inserted
+            else { continue }
             result.append(Slide(
-                id: item.id, name: item.name, year: item.displayYear,
+                id: item.typeScopedID, name: item.name,
+                year: item.displayYear,
                 artwork: item.background ?? item.poster))
         }
         for item in store.myListItems
         where (item.background ?? item.poster) != nil {
-            guard seen.insert(item.metaID).inserted else { continue }
+            let key = item.type.lowercased()
+                + "|" + item.metaID
+            guard seen.insert(key).inserted else { continue }
             result.append(Slide(
-                id: item.metaID, name: item.name,
+                id: key, name: item.name,
                 year: item.year.map(String.init),
                 artwork: item.background ?? item.poster))
         }
-        return Array(result.prefix(30))
+        let fresh = Array(result.prefix(30))
+        if fresh.map(\.id) != slides.map(\.id) {
+            slides = fresh
+            if index >= fresh.count { index = 0 }
+            previousIndex = nil
+        }
     }
 
     private func slideAt(_ position: Int) -> Slide? {
@@ -1340,7 +1523,17 @@ struct ScreensaverPostersView: View {
                    ? .easeInOut(duration: 0.3)
                    : .easeInOut(duration: 1.8),
                    value: index)
-        .onAppear { focused = true }
+        .onAppear {
+            refreshSlides()
+            focused = true
+        }
+        .onChange(of: store.homeCatalogItems
+            .map(\.typeScopedID)) { _, _ in
+            refreshSlides()
+        }
+        .onChange(of: store.activeProfileID) { _, _ in
+            refreshSlides()
+        }
         .onExitCommand { onExit() }
         .onMoveCommand { _ in onExit() }
         .onPlayPauseCommand { onExit() }
@@ -1416,21 +1609,37 @@ struct ScreensaverPostersView: View {
 struct PosterFrameReporter: View {
     @EnvironmentObject private var store: AppStore
     let metaID: String
+    /// Last reported frame: the global frame changes on every
+    /// scroll frame, and writing the store each time was
+    /// per-frame work for a value only read at toggle time.
+    @State private var lastReported: CGRect?
 
     var body: some View {
         GeometryReader { proxy in
             Color.clear
                 .onAppear {
-                    store.notePosterFrame(
-                        metaID: metaID,
-                        frame: proxy.frame(in: .global))
+                    report(proxy.frame(in: .global),
+                           force: true)
                 }
-                .onChange(of: proxy.frame(in: .global)) { _, frame in
-                    store.notePosterFrame(metaID: metaID, frame: frame)
+                .onChange(of: proxy.frame(in: .global)) {
+                    _, frame in
+                    report(frame, force: false)
                 }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+
+    private func report(_ frame: CGRect, force: Bool) {
+        guard frame.width > 0, frame.height > 0 else { return }
+        if !force, let lastReported,
+           abs(frame.minX - lastReported.minX) < 6,
+           abs(frame.minY - lastReported.minY) < 6,
+           abs(frame.width - lastReported.width) < 2 {
+            return
+        }
+        lastReported = frame
+        store.notePosterFrame(metaID: metaID, frame: frame)
     }
 }
 
@@ -1439,20 +1648,34 @@ struct PosterFrameReporter: View {
 /// `.background(...)` on that one nav button in RootView.
 struct MyListNavFrameReporter: View {
     @EnvironmentObject private var store: AppStore
+    @State private var lastReported: CGRect?
 
     var body: some View {
         GeometryReader { proxy in
             Color.clear
                 .onAppear {
-                    store.noteMyListNavFrame(
-                        proxy.frame(in: .global))
+                    report(proxy.frame(in: .global),
+                           force: true)
                 }
-                .onChange(of: proxy.frame(in: .global)) { _, frame in
-                    store.noteMyListNavFrame(frame)
+                .onChange(of: proxy.frame(in: .global)) {
+                    _, frame in
+                    report(frame, force: false)
                 }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+
+    private func report(_ frame: CGRect, force: Bool) {
+        guard frame.width > 0, frame.height > 0 else { return }
+        if !force, let lastReported,
+           abs(frame.minX - lastReported.minX) < 6,
+           abs(frame.minY - lastReported.minY) < 6,
+           abs(frame.width - lastReported.width) < 2 {
+            return
+        }
+        lastReported = frame
+        store.noteMyListNavFrame(frame)
     }
 }
 
@@ -1462,13 +1685,21 @@ struct MyListFlightOverlay: View {
     @EnvironmentObject private var store: AppStore
 
     var body: some View {
-        GeometryReader { geo in
+        // GeometryReader only while a flight is playing: the
+        // always-mounted full-screen reader re-laid-out with
+        // every root update for an overlay that is almost
+        // always empty.
+        Group {
             if let event = store.myListFlight {
-                MyListFlightThumbnail(
-                    event: event,
-                    screenSize: geo.size,
-                    target: targetPoint(in: geo.size))
-                    .id(event.id)
+                GeometryReader { geo in
+                    MyListFlightThumbnail(
+                        event: event,
+                        screenSize: geo.size,
+                        target: targetPoint(in: geo.size))
+                        .id(event.id)
+                }
+            } else {
+                Color.clear
             }
         }
         .ignoresSafeArea()
@@ -1561,8 +1792,9 @@ private struct MyListFlightThumbnail: View {
                     opacity = 0
                 }
                 try? await Task.sleep(nanoseconds: 450_000_000)
-                guard !Task.isCancelled else { return }
-                await pulse()
+                if !Task.isCancelled {
+                    await pulse()
+                }
             }
         } else {
             // Removal: subtle fade/shrink where the poster is.
@@ -1575,8 +1807,17 @@ private struct MyListFlightThumbnail: View {
             }
             try? await Task.sleep(
                 nanoseconds: UInt64(duration * 1_000_000_000))
-            guard !Task.isCancelled else { return }
         }
+        finish()
+    }
+
+    /// Clear the event on EVERY exit, cancellation included:
+    /// a cancelled flight used to leave the stale event in
+    /// the store, mounted invisibly and replaying whenever
+    /// the overlay remounted. A newer event (rapid second
+    /// toggle) is never cleared by the older flight.
+    @MainActor
+    private func finish() {
         if store.myListFlight?.id == event.id {
             store.myListFlight = nil
         }

@@ -95,6 +95,9 @@ enum DebridService {
         else { return false }
         let trimmed = key.trimmingCharacters(
             in: .whitespacesAndNewlines)
+        guard trimmed.count <= 512,
+              !trimmed.contains(where: { $0.isWhitespace })
+        else { return false }
         if trimmed.isEmpty {
             return KeychainStore.delete(storageKey)
         }
@@ -142,6 +145,13 @@ enum DebridService {
         return false
     }
 
+    /// Concurrent resolves of the same stream (manual tap +
+    /// Smart Play + Infuse hand-off racing) used to add the
+    /// same torrent to the provider several times. Identical
+    /// in-flight resolves share one task.
+    private static let inFlightLock = NSLock()
+    private static var inFlight: [String: Task<URL, Error>] = [:]
+
     static func resolve(provider: DebridProvider,
                         infoHash: String,
                         fileIdx: Int?,
@@ -151,22 +161,65 @@ enum DebridService {
         guard !hash.isEmpty else {
             throw DebridError.server("رابط بدون infoHash صالح")
         }
-        // A negative file index is corrupt add-on data; treat
-        // it as "no index" (largest-video fallback) instead of
-        // letting it alias some provider file id.
-        let fileIdx = fileIdx.flatMap { $0 >= 0 ? $0 : nil }
-        switch provider {
-        case .realDebrid:
-            return try await RealDebrid.resolve(
-                infoHash: hash, fileIdx: fileIdx,
-                allowUncachedAdd: allowUncachedAdd)
-        case .torBox:
-            return try await TorBox.resolve(
-                infoHash: hash, fileIdx: fileIdx,
-                allowUncachedAdd: allowUncachedAdd)
-        case .none:
+        // A negative/absurd file index is corrupt add-on data;
+        // treat it as "no index" instead of letting it alias
+        // some provider file id.
+        let fileIdx = fileIdx.flatMap {
+            (0...10_000).contains($0) ? $0 : nil
+        }
+        guard provider != .none else {
             throw DebridError.noProvider
         }
+        // Key fingerprint in the dedupe key: swapping the API
+        // key mid-flight must not serve the old account's URL.
+        let keyFingerprint = (try? apiKey(for: provider))
+            .map { String($0.hashValue) } ?? "-"
+        let dedupeKey = "\(provider.rawValue)|\(hash)"
+            + "|\(fileIdx.map(String.init) ?? "-")"
+            + "|\(allowUncachedAdd)|\(keyFingerprint)"
+        inFlightLock.lock()
+        if let existing = inFlight[dedupeKey] {
+            inFlightLock.unlock()
+            return try await existing.value
+        }
+        let task = Task<URL, Error> {
+            switch provider {
+            case .realDebrid:
+                return try await RealDebrid.resolve(
+                    infoHash: hash, fileIdx: fileIdx,
+                    allowUncachedAdd: allowUncachedAdd)
+            case .torBox:
+                return try await TorBox.resolve(
+                    infoHash: hash, fileIdx: fileIdx,
+                    allowUncachedAdd: allowUncachedAdd)
+            case .none:
+                throw DebridError.noProvider
+            }
+        }
+        inFlight[dedupeKey] = task
+        inFlightLock.unlock()
+        defer {
+            inFlightLock.lock()
+            if inFlight[dedupeKey] == task {
+                inFlight.removeValue(forKey: dedupeKey)
+            }
+            inFlightLock.unlock()
+        }
+        return try await task.value
+    }
+
+    /// A provider-returned playable URL: https only, real
+    /// host, no embedded credentials. (The path/query may
+    /// carry the provider's own download token — that is the
+    /// point of the link — but it is never logged or put in
+    /// an error.)
+    fileprivate static func validatedDownloadURL(
+        _ raw: String?) -> URL? {
+        guard let raw, raw.count <= 8_192,
+              SecretRedactor.isAcceptableWebURL(
+                raw, requireHTTPS: true),
+              let url = URL(string: raw) else { return nil }
+        return url
     }
 
     /// Convenience using the user's settings (provider + auto flag
@@ -267,9 +320,19 @@ enum DebridService {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(for: req)
+            (data, response) = try await BoundedHTTP.data(
+                for: req, limit: 2_000_000)
+        } catch BoundedHTTP.Failure.tooLarge {
+            throw DebridError.server(
+                "استجابة خدمة Debrid كبيرة بشكل غير معتاد")
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
-            throw DebridError.network(error.localizedDescription)
+            // URLError text can embed the request URL — for
+            // TorBox requestdl that URL carries the API key.
+            throw DebridError.network(SecretRedactor.scrub(
+                error.localizedDescription,
+                secrets: [bearer ?? ""]))
         }
         let json = (try? JSONSerialization.jsonObject(with: data))
             as? [String: Any] ?? [:]
@@ -291,7 +354,8 @@ enum DebridService {
                     || lowered.contains("api key") {
                     throw DebridError.invalidKey(provider)
                 }
-                throw DebridError.server(detail)
+                throw DebridError.server(SecretRedactor.scrub(
+                    detail, secrets: [bearer ?? ""]))
             }
         }
         return json
@@ -330,6 +394,7 @@ private enum RealDebrid {
             throw DebridError.invalidKey(.realDebrid)
         }
         let type = (json["type"] as? String) ?? ""
+        let username = String(username.prefix(80))
         let premium = DebridService.intValue(json["premium"]) ?? 0
         if type == "premium" || premium > 0 {
             let days = premium / 86400
@@ -349,9 +414,15 @@ private enum RealDebrid {
             "\(base)/torrents/addMagnet", method: "POST", bearer: key,
             form: ["magnet": DebridService.magnet(infoHash: infoHash)],
             provider: .realDebrid)
-        guard let torrentID = added["id"] as? String else {
-            throw DebridError.server(
-                (added["error"] as? String) ?? "تعذر إضافة التورنت")
+        guard let torrentID = added["id"] as? String,
+              !torrentID.isEmpty, torrentID.count <= 64,
+              torrentID.allSatisfy({
+                  $0.isLetter || $0.isNumber
+                      || $0 == "-" || $0 == "_"
+              }) else {
+            throw DebridError.server(SecretRedactor.scrub(
+                (added["error"] as? String) ?? "تعذر إضافة التورنت",
+                secrets: [key]))
         }
         // Select all files; the wanted one is picked from links
         // after. Re-adding an already-downloaded torrent makes
@@ -374,6 +445,7 @@ private enum RealDebrid {
         var info: [String: Any] = [:]
         var status = ""
         for _ in 0..<15 {
+            try Task.checkCancellation()
             info = try await DebridService.request(
                 "\(base)/torrents/info/\(torrentID)",
                 bearer: key, provider: .realDebrid)
@@ -430,8 +502,19 @@ private enum RealDebrid {
             return selectedIndex
         }
         var chosenLinkIndex: Int? = nil
-        if let fileIdx, orderedFiles.indices.contains(fileIdx) {
-            chosenLinkIndex = linkIndex(forFilePosition: fileIdx)
+        if let fileIdx {
+            if orderedFiles.indices.contains(fileIdx) {
+                chosenLinkIndex = linkIndex(
+                    forFilePosition: fileIdx)
+            }
+            // The add-on named a specific file (an episode).
+            // If it cannot be mapped, playing the largest
+            // file instead silently plays the WRONG episode —
+            // fail honestly so another stream can be picked.
+            guard chosenLinkIndex != nil else {
+                throw DebridError.notCached(
+                    "الملف المطلوب غير جاهز عند Real-Debrid")
+            }
         }
         if chosenLinkIndex == nil {
             // Fallback: largest selected VIDEO file (the old
@@ -461,10 +544,12 @@ private enum RealDebrid {
         let unrestricted = try await DebridService.request(
             "\(base)/unrestrict/link", method: "POST", bearer: key,
             form: ["link": links[chosenLinkIndex]], provider: .realDebrid)
-        guard let download = unrestricted["download"] as? String,
-              let url = URL(string: download) else {
-            throw DebridError.server(
-                (unrestricted["error"] as? String) ?? "تعذر فتح الرابط")
+        guard let url = DebridService.validatedDownloadURL(
+                unrestricted["download"] as? String) else {
+            throw DebridError.server(SecretRedactor.scrub(
+                (unrestricted["error"] as? String)
+                    ?? "تعذر فتح الرابط",
+                secrets: [key]))
         }
         return url
     }
@@ -542,7 +627,8 @@ private enum TorBox {
                 || lowered.contains("api key") {
                 throw DebridError.invalidKey(.torBox)
             }
-            throw DebridError.server(detail)
+            throw DebridError.server(
+                SecretRedactor.scrub(detail))
         }
         return json["data"]
     }
@@ -555,7 +641,8 @@ private enum TorBox {
               data["email"] != nil || data["plan"] != nil else {
             throw DebridError.invalidKey(.torBox)
         }
-        let email = (data["email"] as? String) ?? "TorBox"
+        let email = String(
+            ((data["email"] as? String) ?? "TorBox").prefix(120))
         let plan = DebridService.intValue(data["plan"]) ?? 0
         var status = plan > 0
             ? "متصل فعليًا بـ TorBox: \(email) — خطة مدفوعة"
@@ -607,6 +694,7 @@ private enum TorBox {
         var torrent: [String: Any] = [:]
         var ready = false
         for _ in 0..<15 {
+            try Task.checkCancellation()
             let list = try await DebridService.request(
                 "\(base)/torrents/mylist?id=\(torrentID)",
                 bearer: key, provider: .torBox)
@@ -657,6 +745,12 @@ private enum TorBox {
                     return id == fileIdx || id == fileIdx + 1
                 }
             }
+            // Named file not found: never substitute the
+            // largest file (wrong episode) silently.
+            guard chosen != nil else {
+                throw DebridError.notCached(
+                    "الملف المطلوب غير جاهز عند TorBox")
+            }
         }
         if chosen == nil {
             let videos = orderedFiles.filter {
@@ -687,8 +781,8 @@ private enum TorBox {
                 + "&torrent_id=\(torrentID)&file_id=\(fileID)"
                 + "&zip_link=false&redirect=false",
             bearer: key, provider: .torBox)
-        guard let link = try unwrap(dl) as? String,
-              let url = URL(string: link) else {
+        guard let url = DebridService.validatedDownloadURL(
+                try unwrap(dl) as? String) else {
             throw DebridError.server("تعذر جلب رابط التحميل من TorBox")
         }
         return url

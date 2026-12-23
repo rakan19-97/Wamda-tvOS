@@ -134,6 +134,24 @@ struct HomeView: View {
     /// fetches/language/profile change — never per body pass.
     @State private var cachedDisplayRows: [DisplayRow] = []
     @State private var cachedPlatforms: [PlatformCollection] = []
+    /// Cached row configuration + Continue Watching row +
+    /// progress. visibleRows scans settings/add-ons and
+    /// synthesizes catalog rows; continueRow/progress scanned
+    /// the profile — all three ran on every body pass, i.e.
+    /// on every arrow press (left-arrow lag). They refresh
+    /// when their inputs change, never per focus move.
+    @State private var cachedVisibleRows: [HomeRowConfig] = []
+    @State private var visibleRowsCacheReady = false
+    @State private var cachedContinueRow: DisplayRow?
+    @State private var cachedContinueProgress:
+        [String: Double] = [:]
+    /// Debounce for catalog-driven recompute: each catalog
+    /// arrival used to rebuild the whole pool/hero/curated
+    /// rows immediately (O(catalogs x items) per load).
+    @State private var curatedRefreshTask: Task<Void, Never>?
+    /// Recommendations generation (profile/language switch
+    /// supersedes an in-flight Trakt load).
+    @State private var recommendationsGeneration = 0
     /// Platform items fetched via manifest-declared extras
     /// (e.g. a catalog whose genre/provider options include
     /// "Netflix"), keyed by platform id. Catalogs NAMED for a
@@ -161,6 +179,10 @@ struct HomeView: View {
         case tonight
         case onboarding
         case retry
+        /// Empty-state «قسم الإضافات» button. It had no focus
+        /// binding, so focusing it read as focus == nil and
+        /// the watchdog yanked focus back to Retry.
+        case emptyAddons
         case poster(rowID: String, itemID: String)
         case platform(id: String)
     }
@@ -188,31 +210,76 @@ struct HomeView: View {
     /// progress, newest first, de-duplicated. Omitted when
     /// empty or when the user hid the row in settings.
     private var continueRow: DisplayRow? {
+        cachedContinueRow
+    }
+
+    /// Saved progress per continue item (type-scoped key),
+    /// for the bar under each poster.
+    private var continueProgress: [String: Double] {
+        cachedContinueProgress
+    }
+
+    /// Rebuild the Continue Watching cache from local rows.
+    /// Called when local rows/curated rows refresh — never
+    /// from body.
+    private func refreshContinueCache() {
         guard let config = visibleRows.first(
                 where: { $0.kind == .continueWatching }),
-              let items = rowItems[config.id],
-              !items.isEmpty else { return nil }
-        return DisplayRow(
+              let rawItems = rowItems[config.id],
+              !rawItems.isEmpty else {
+            cachedContinueRow = nil
+            cachedContinueProgress = [:]
+            return
+        }
+        let items = rawItems.deduplicatedByTypeScopedID()
+        cachedContinueRow = DisplayRow(
             id: config.id,
             title: store.tr("أكمل المشاهدة",
                             "Continue Watching"),
             items: items)
-    }
-
-    /// Saved progress per continue item, for the bar under
-    /// each poster (continueItems first, legacy library
-    /// progress as the fallback loadLocalRows merged in).
-    private var continueProgress: [String: Double] {
         var progress: [String: Double] = [:]
         for item in store.activeProfile.continueItems
         where item.progress > 0 && item.progress < 0.95 {
-            progress[item.metaID] = item.progress
+            let key = item.type.lowercased()
+                + "|" + item.metaID
+            progress[key] = item.progress
         }
-        for (metaID, value) in store.activeProfile.progress
-        where value > 0 && progress[metaID] == nil {
-            progress[metaID] = value
+        for item in items
+        where progress[item.typeScopedID] == nil {
+            if let value = store.activeProfile
+                .progress[item.id], value > 0 {
+                progress[item.typeScopedID] = value
+            }
         }
-        return progress
+        cachedContinueProgress = progress
+    }
+
+    private func refreshVisibleRows() {
+        cachedVisibleRows = computeVisibleRows()
+        visibleRowsCacheReady = true
+    }
+
+    /// Immediate hero + curated rebuild (profile/language/
+    /// kids changes must refilter now, not after a debounce).
+    private func refreshRowsNow() {
+        curatedRefreshTask?.cancel()
+        curatedRefreshTask = nil
+        refreshVisibleRows()
+        refreshHeroCandidates()
+        refreshCuratedRows()
+    }
+
+    /// Coalesced rebuild for catalog arrivals: progressive
+    /// publishing stays, but the pool/hero/curated recompute
+    /// runs once the arrivals settle (~120ms), not per row.
+    private func scheduleCuratedRefresh() {
+        curatedRefreshTask?.cancel()
+        curatedRefreshTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+            refreshHeroCandidates()
+            refreshCuratedRows()
+        }
     }
 
     /// Every poster row in render order: Continue Watching
@@ -263,6 +330,7 @@ struct HomeView: View {
         let pool = catalogPool()
         cachedDisplayRows = curatedRows(from: pool)
         cachedPlatforms = platformCollections(from: pool)
+        refreshContinueCache()
     }
 
     private func catalogPool() -> [PoolItem] {
@@ -557,10 +625,11 @@ struct HomeView: View {
         func add(_ id: String, _ arabic: String,
                  _ english: String, _ items: [MetaPreview],
                  minimum: Int, ranked: Bool = false) {
-            guard items.count >= minimum else { return }
+            let unique = items.deduplicatedByTypeScopedID()
+            guard unique.count >= minimum else { return }
             rows.append(DisplayRow(
                 id: id, title: store.tr(arabic, english),
-                items: items, ranked: ranked))
+                items: unique, ranked: ranked))
         }
         // The fixed order. Empty/short rows are omitted;
         // the relative order never changes.
@@ -744,6 +813,14 @@ struct HomeView: View {
     }
 
     private var visibleRows: [HomeRowConfig] {
+        // Cached (see cachedVisibleRows); compute directly
+        // only before the first refresh so early callers
+        // (first body/task) still see real rows.
+        visibleRowsCacheReady
+            ? cachedVisibleRows : computeVisibleRows()
+    }
+
+    private func computeVisibleRows() -> [HomeRowConfig] {
         var rows = store.settings.homeRows.filter { !$0.isHidden }
         // Existing installs may lack the smart rows; append missing
         // ones when their toggles are on. `existing` must be
@@ -821,19 +898,23 @@ struct HomeView: View {
 
     private func refreshHeroCandidates() {
         let fresh = computeHeroCandidates()
-        guard fresh.map(\.id)
-                != cachedHeroCandidates.map(\.id)
-        else { return }
+        // Full compare, not ids only: same ids with richer
+        // artwork/synopsis (or a type change under one id)
+        // must reach the banner instead of staying stale.
+        guard fresh != cachedHeroCandidates else { return }
         // Keep showing the same title across a catalog
         // refresh: swapping the banner (and its focusable
         // link identity) under the cursor dropped focus to
         // nil intermittently while rows were still loading.
-        let currentID = displayedHero?.id
+        let currentID = displayedHero?.typeScopedID
         cachedHeroCandidates = fresh
         if let currentID,
-           let index = fresh.firstIndex(
-               where: { $0.id == currentID }) {
+           let index = fresh.firstIndex(where: {
+               $0.typeScopedID == currentID
+           }) {
             heroIndex = index
+        } else if heroIndex >= fresh.count {
+            heroIndex = 0
         }
     }
 
@@ -849,7 +930,7 @@ struct HomeView: View {
                       depth < items.count else { continue }
                 let item = items[depth]
                 guard Self.isBannerWorthy(item),
-                      seen.insert(item.id).inserted
+                      seen.insert(item.typeScopedID).inserted
                 else { continue }
                 picked.append(item)
                 if picked.count >= 16 { break }
@@ -858,7 +939,7 @@ struct HomeView: View {
         }
         for item in recommendations
         where Self.isBannerWorthy(item)
-            && seen.insert(item.id).inserted {
+            && seen.insert(item.typeScopedID).inserted {
             picked.append(item)
         }
         let wantsArabic =
@@ -945,51 +1026,105 @@ struct HomeView: View {
             || !store.settings.showHeroBanner
     }
 
-    /// Changes whenever My List / continue-watching / profile change,
-    /// so local rows refresh without refetching catalogs.
+    /// Changes whenever My List / continue-watching / profile
+    /// change, so local rows refresh without refetching
+    /// catalogs. Identity + progress, not just counts: the
+    /// old count-only signature missed a swapped title, a
+    /// progress update at the same count (Trakt/Infuse pull),
+    /// and collection contents changing in place.
     private var localRowsSignature: String {
         let profile = store.activeProfile
-        return "\(store.activeProfileID)|\(profile.library.count)"
-            + "|\(profile.watchlist.count)"
-            + "|\(profile.continueItems.count)"
-            + "|\(profile.collections.count)"
+        var hasher = Hasher()
+        hasher.combine(store.activeProfileID)
+        hasher.combine(profile.isKidsProfile)
+        for item in profile.continueItems {
+            hasher.combine(item.type)
+            hasher.combine(item.metaID)
+            hasher.combine(Int(item.progress * 1000))
+            hasher.combine(Int(item.updatedAt))
+        }
+        for item in profile.library {
+            hasher.combine(item.type)
+            hasher.combine(item.metaID)
+            hasher.combine(Int(
+                (profile.progress[item.metaID] ?? 0) * 1000))
+        }
+        for item in profile.watchlist {
+            hasher.combine(item.type)
+            hasher.combine(item.metaID)
+        }
+        for collection in profile.collections {
+            hasher.combine(collection.id)
+            hasher.combine(collection.name)
+            for item in collection.items {
+                hasher.combine(item.type)
+                hasher.combine(item.metaID)
+            }
+        }
+        return String(hasher.finalize())
     }
 
     /// Reload catalogs when add-ons are added/removed/ENABLED
     /// or DISABLED (the old signature only watched manifest
     /// URLs, so toggling an add-on never regenerated Home
     /// rows), when the row configuration changes, on profile
-    /// switch, and on explicit retry.
+    /// switch, and on explicit retry. Catalog descriptors and
+    /// row targets are included: a manifest refresh changing
+    /// catalog ids/extras at the same count, or a row retargeted
+    /// to another catalog under the same row id, used to leave
+    /// stale rows loaded.
     private var catalogLoadSignature: String {
-        // Manifest identity included: a placeholder manifest
-        // restored by re-fetch (same URL, same enabled flag)
-        // must reload catalogs, or Home stayed empty after
-        // persistence recovery until the next launch.
-        store.addons.map {
-            "\($0.manifestURL):\($0.isEnabled ? 1 : 0)"
-                + ":\($0.manifest.id)"
-                + ":\($0.manifest.catalogs?.count ?? 0)"
-        }.joined(separator: ",")
-            + "|\(store.activeProfileID)|\(reloadToken)|"
-            // Language: catalogs are fetched in the UI
-            // language, so switching it must refetch (row
-            // titles alone changing left English posters/
-            // synopses on an Arabic Home and vice versa).
-            // Kids flag/limit: toggling kids on the same
-            // profile must refilter, not just profile switch.
-            + "\(store.settings.language.rawValue)|"
-            + "\(store.activeProfile.isKidsProfile ? 1 : 0)|"
-            + "\(store.settings.kidsMaxCertification.rawValue)|"
-            + "\(deferHeavyLoad ? 1 : 0)|"
-            + store.settings.homeRows.map {
-                "\($0.id):\($0.isHidden ? 1 : 0)"
-            }.joined(separator: ",")
+        var hasher = Hasher()
+        for addon in store.addons {
+            hasher.combine(addon.manifestURL)
+            hasher.combine(addon.isEnabled)
+            hasher.combine(addon.manifest.id)
+            hasher.combine(addon.manifest.name)
+            for catalog in addon.manifest.catalogs ?? [] {
+                hasher.combine(catalog.type)
+                hasher.combine(catalog.id)
+                hasher.combine(catalog.name ?? "")
+                for extra in catalog.extra ?? [] {
+                    hasher.combine(extra.name)
+                    hasher.combine(extra.isRequired ?? false)
+                    for option in extra.options ?? [] {
+                        hasher.combine(option)
+                    }
+                }
+            }
+        }
+        hasher.combine(store.activeProfileID)
+        hasher.combine(reloadToken)
+        // Language: catalogs are fetched in the UI language,
+        // so switching it must refetch. Kids flag/limit:
+        // toggling kids on the same profile must refilter.
+        hasher.combine(store.settings.language.rawValue)
+        hasher.combine(store.activeProfile.isKidsProfile)
+        hasher.combine(store.settings.kidsMaxCertification.rawValue)
+        hasher.combine(deferHeavyLoad)
+        hasher.combine(store.settings.showSmartTopRatedRow)
+        hasher.combine(store.settings.showSmartUnwatchedRow)
+        hasher.combine(store.settings.showSmartNewThisWeekRow)
+        for row in store.settings.homeRows {
+            hasher.combine(row.id)
+            hasher.combine(row.isHidden)
+            hasher.combine(row.kind.rawValue)
+            hasher.combine(row.title)
+            hasher.combine(row.addonManifestURL ?? "")
+            hasher.combine(row.catalogType ?? "")
+            hasher.combine(row.catalogID ?? "")
+            hasher.combine(row.collectionID ?? "")
+        }
+        return String(hasher.finalize())
     }
 
     var body: some View {
-        // Resolve once per body pass (visibleRows scan);
-        // the references below use this local.
+        // Resolve once per body pass from caches; body runs
+        // on every focus move, so nothing here may scan.
         let continueRow = self.continueRow
+        let displayRows = self.displayRows
+        let platformCollections = self.platformCollections
+        let hero = displayedHero
         return Group {
             if store.enabledAddons.isEmpty {
                 onboardingCard
@@ -1000,7 +1135,7 @@ struct HomeView: View {
                 ScrollViewReader { scrollProxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 36) {
-                        if let hero = displayedHero {
+                        if let hero {
                             heroBanner(hero)
                                 .zIndex(0)
                         }
@@ -1094,7 +1229,7 @@ struct HomeView: View {
                     // rows clear of the top chrome (60 margin
                     // + 76 bar + 32 gap; beside the sidebar
                     // only the 60 top margin applies).
-                    .padding(.top, displayedHero == nil
+                    .padding(.top, hero == nil
                              ? noHeroTopPadding : 0)
                     .padding(.bottom, 60)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1102,11 +1237,16 @@ struct HomeView: View {
                     // content minY goes negative as Home
                     // scrolls past the banner.
                     .background(GeometryReader { geo in
+                        // Quantized to the fade thresholds:
+                        // the raw offset changed the
+                        // preference (and re-ran the chrome
+                        // update) on every scroll frame.
+                        let minY = geo.frame(
+                            in: .named("wamdaHomeScroll")).minY
                         Color.clear.preference(
                             key: HomeScrollOffsetKey.self,
-                            value: geo.frame(
-                                in: .named("wamdaHomeScroll"))
-                                .minY)
+                            value: minY < -520 ? -521
+                                : (minY > -300 ? 0 : -400))
                     })
                 }
                 .coordinateSpace(name: "wamdaHomeScroll")
@@ -1130,6 +1270,7 @@ struct HomeView: View {
             }
         }
         .task(id: catalogLoadSignature) {
+            refreshVisibleRows()
             loadLocalRows()
             guard !deferHeavyLoad else { return }
             await loadCatalogRows()
@@ -1160,7 +1301,7 @@ struct HomeView: View {
         }
         .onAppear {
             homeVisible = true
-            refreshCuratedRows()
+            refreshRowsNow()
             // Detail-return restore: land back on the exact
             // poster/banner that was opened (focus scrolls
             // the page and the row back to it). Once only —
@@ -1175,7 +1316,11 @@ struct HomeView: View {
                     // never if the user already moved it.
                     DispatchQueue.main.asyncAfter(
                         deadline: .now() + 0.3) {
-                        if focus == nil {
+                        // Never yank focus back from chrome
+                        // or the launch picker if they claimed
+                        // it during the pop transition.
+                        if focus == nil, homeVisible,
+                           !chromeOwnsFocus, !focusBlocked {
                             focus = validatedRestoreTarget()
                                 ?? target
                         }
@@ -1195,23 +1340,53 @@ struct HomeView: View {
                Date().timeIntervalSince(lastCatalogAttempt) > 30 {
                 reloadToken += 1
             }
-            refreshHeroCandidates()
             claimInitialFocusIfNeeded()
         }
-        .onChange(of: rowItems) { _, _ in
-            refreshHeroCandidates()
-            refreshCuratedRows()
+        .onChange(of: rowItems) { oldItems, newItems in
+            // Local-row writes (Continue/My List) do not
+            // change the catalog pool; only catalog arrivals
+            // schedule the (debounced) recompute.
+            let catalogIDs = Set(visibleRows
+                .filter { $0.kind == .catalog }.map(\.id))
+            let catalogChanged = catalogIDs.contains {
+                oldItems[$0] != newItems[$0]
+            }
+            if catalogChanged {
+                scheduleCuratedRefresh()
+            } else {
+                refreshContinueCache()
+            }
         }
         .onChange(of: recommendations) { _, _ in
-            refreshHeroCandidates()
-            refreshCuratedRows()
+            scheduleCuratedRefresh()
         }
         .onChange(of: platformExtraItems) { _, _ in
-            refreshCuratedRows()
+            scheduleCuratedRefresh()
         }
         .onChange(of: store.settings.language) { _, _ in
-            refreshHeroCandidates()
-            refreshCuratedRows()
+            refreshRowsNow()
+            // Recommendations are language-resolved too.
+            recommendations = []
+            recommendationsLoaded = false
+            recommendationsGeneration += 1
+            Task { await loadRecommendations() }
+        }
+        .onChange(of: store.enabledAddons.isEmpty) { _, empty in
+            refreshVisibleRows()
+            if empty {
+                // Last add-on disabled/removed: onboarding is
+                // the only focusable stop; claim it instead
+                // of leaving focus on a vanished poster.
+                curatedRefreshTask?.cancel()
+                cachedDisplayRows = []
+                cachedPlatforms = []
+                cachedHeroCandidates = []
+                refreshContinueCache()
+                if homeVisible, !focusBlocked,
+                   !chromeOwnsFocus {
+                    focus = .onboarding
+                }
+            }
         }
         .onChange(of: store.activeProfileID) { _, _ in
             // Refilter NOW, not when refetches land: banner,
@@ -1222,23 +1397,26 @@ struct HomeView: View {
             heroIndex = 0
             recommendations = []
             recommendationsLoaded = false
+            recommendationsGeneration += 1
             platformExtraItems = [:]
+            selectedPlatform = nil
+            showTonight = false
             loadLocalRows()
-            refreshHeroCandidates()
-            refreshCuratedRows()
+            refreshRowsNow()
             if let lastHomeFocus,
                validatedRestoreTarget() == nil {
                 self.lastHomeFocus = nil
             }
+            // New profile gets its own recommendations; the
+            // old in-flight load is generation-superseded.
+            Task { await loadRecommendations() }
         }
         .onChange(of: store.activeProfile.isKidsProfile) { _, _ in
             loadLocalRows()
-            refreshHeroCandidates()
-            refreshCuratedRows()
+            refreshRowsNow()
         }
         .onChange(of: store.settings.kidsMaxCertification) { _, _ in
-            refreshHeroCandidates()
-            refreshCuratedRows()
+            refreshRowsNow()
         }
         .onDisappear {
             // Pushed page (or section switch, which destroys
@@ -1275,7 +1453,7 @@ struct HomeView: View {
                 stopPreview()
             }
         }
-        .onChange(of: displayedHero?.id) { _, _ in
+        .onChange(of: displayedHero?.typeScopedID) { _, _ in
             claimInitialFocusIfNeeded()
         }
         .onChange(of: catalogsLoadedOnce) { _, _ in
@@ -1316,7 +1494,8 @@ struct HomeView: View {
                !chromeOwnsFocus {
                 DispatchQueue.main.asyncAfter(
                     deadline: .now() + 0.25) {
-                    if focus == nil, homeVisible {
+                    if focus == nil, homeVisible,
+                       !chromeOwnsFocus, !focusBlocked {
                         focus = .tonight
                     }
                 }
@@ -1334,8 +1513,10 @@ struct HomeView: View {
                 let target = lastHomeFocus
                 DispatchQueue.main.asyncAfter(
                     deadline: .now() + 0.25) {
-                    if focus == nil, homeVisible {
-                        focus = target
+                    if focus == nil, homeVisible,
+                       !chromeOwnsFocus, !focusBlocked {
+                        focus = validatedRestoreTarget()
+                            ?? target
                     }
                 }
             }
@@ -1398,6 +1579,7 @@ struct HomeView: View {
                 }
                 .buttonStyle(WamdaScaleFocusButtonStyle(
                     scale: 1.06))
+                .focused($focus, equals: .emptyAddons)
                 Spacer(minLength: 0)
             }
         }
@@ -1535,9 +1717,10 @@ struct HomeView: View {
                             maxPixelSize: 2560)
                     .frame(maxWidth: .infinity)
                     .frame(height: 1320)
-                    .id(meta.id)
+                    .id(meta.typeScopedID)
                     .transition(.opacity)
-                if previewItem?.id == meta.id,
+                if previewItem?.typeScopedID
+                    == meta.typeScopedID,
                    let trailer = previewTrailer,
                    let url = trailer.url.flatMap(URL.init(string:)) {
                     TrailerPreviewView(url: url,
@@ -1587,7 +1770,8 @@ struct HomeView: View {
                     ],
                     startPoint: .top, endPoint: .bottom))
             .allowsHitTesting(false)
-            .animation(.easeInOut(duration: 0.8), value: meta.id)
+            .animation(.easeInOut(duration: 0.8),
+                       value: meta.typeScopedID)
             // Artwork is 1320 tall inside a 704-tall stack
             // slot: it overflows, unclipped, behind the
             // first poster row(s) (which therefore sit at
@@ -1759,12 +1943,13 @@ struct HomeView: View {
         .padding(.trailing, 90)
         .padding(.bottom, 36)
         .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
-        .id(meta.id)
+        .id(meta.typeScopedID)
         .transition(.opacity)
         .scaleEffect(focus == .banner ? 1.02 : 1.0,
                      anchor: .bottomLeading)
         .animation(.easeOut(duration: 0.2), value: focus)
-        .animation(.easeInOut(duration: 0.8), value: meta.id)
+        .animation(.easeInOut(duration: 0.8),
+                   value: meta.typeScopedID)
     }
 
     /// Banner position indicator (choice 2): a small frosted
@@ -1838,7 +2023,7 @@ struct HomeView: View {
     /// first row keep the chrome, anything deeper fades it.
     private func updateChromeFaded(for target: HomeFocus) {
         switch target {
-        case .banner, .onboarding, .retry:
+        case .banner, .onboarding, .retry, .emptyAddons:
             chromeFaded = false
         case .tonight, .platform:
             chromeFaded = true
@@ -1871,9 +2056,14 @@ struct HomeView: View {
                   focus == nil, homeVisible,
                   !chromeOwnsFocus, !focusBlocked,
                   !showTonight, selectedPlatform == nil,
-                  !awaitingReturn,
-                  store.enabledAddons.isEmpty == false
+                  !awaitingReturn
             else { return }
+            // Empty-addons onboarding included: excluding it
+            // left a dropped onboarding claim stranded.
+            if store.enabledAddons.isEmpty {
+                focus = .onboarding
+                return
+            }
             focus = validatedRestoreTarget()
                 ?? (displayedHero != nil
                     ? .banner
@@ -1887,7 +2077,7 @@ struct HomeView: View {
     /// per launch (RootView's flag) or once per splash, and
     /// never over a restored detail-return position.
     private func claimInitialFocusIfNeeded() {
-        guard !focusBlocked,
+        guard !focusBlocked, !chromeOwnsFocus,
               pendingForcedFocus || !initialFocusClaimed,
               !awaitingReturn else { return }
         // The system may park focus on Tonight/a local-row
@@ -1915,7 +2105,11 @@ struct HomeView: View {
                   let platform = platformCollections.first {
             target = .platform(id: platform.id)
         } else if catalogsLoadedOnce {
-            target = .retry
+            // Retry exists only in the empty state; with
+            // recommendations but no rows, Tonight is the
+            // stop actually on screen.
+            target = emptyCatalogStateVisible
+                ? .retry : .tonight
         } else {
             target = nil
         }
@@ -1940,7 +2134,8 @@ struct HomeView: View {
                 initialFocusClaimed = true
                 pendingForcedFocus = false
                 focusClaimAttempts = 0
-            } else if attempt < 10, !focusBlocked {
+            } else if attempt < 10, !focusBlocked,
+                      !chromeOwnsFocus {
                 claimInitialFocusIfNeeded()
             } else {
                 // Give up cleanly: system focus stands, and a
@@ -1952,31 +2147,63 @@ struct HomeView: View {
         }
     }
 
+    /// The empty-catalog state (Retry/Add-ons) is on screen.
+    private var emptyCatalogStateVisible: Bool {
+        catalogsLoadedOnce
+            && !store.enabledAddons.isEmpty
+            && displayRows.isEmpty
+            && continueRow == nil
+            && platformCollections.isEmpty
+            && recommendations.isEmpty
+    }
+
     /// The restore target, validated against what is actually
     /// on screen now (a title removed from قائمتي on its
     /// detail page must not strand focus on a missing poster).
     private func validatedRestoreTarget() -> HomeFocus? {
+        // Fallback chain shared by vanished targets.
+        func fallback() -> HomeFocus? {
+            if store.enabledAddons.isEmpty {
+                return .onboarding
+            }
+            if displayedHero != nil { return .banner }
+            if let first = firstPosterFocus() { return first }
+            if let platform = platformCollections.first {
+                return .platform(id: platform.id)
+            }
+            return emptyCatalogStateVisible ? .retry : .tonight
+        }
         switch lastHomeFocus {
         case .banner:
             return displayedHero != nil
-                ? .banner : firstPosterFocus()
+                ? .banner : fallback()
         case .poster(let rowID, let itemID):
+            // itemID is type-scoped; a bare id still matches
+            // its first title (older restore state).
             let exists = posterRows.contains { row in
                 row.id == rowID
-                    && row.items.contains { $0.id == itemID }
+                    && row.items.contains {
+                        $0.typeScopedID == itemID
+                            || $0.id == itemID
+                    }
             }
             return exists
                 ? .poster(rowID: rowID, itemID: itemID)
-                : (displayedHero != nil
-                   ? .banner : firstPosterFocus())
+                : fallback()
         case .platform(let platformID):
             return platformCollections.contains {
                 $0.id == platformID
-            } ? lastHomeFocus
-              : (displayedHero != nil
-                 ? .banner : firstPosterFocus())
-        case .tonight, .onboarding, .retry:
-            return lastHomeFocus
+            } ? lastHomeFocus : fallback()
+        case .tonight:
+            // Tonight renders only in the add-ons branch.
+            return store.enabledAddons.isEmpty
+                ? .onboarding : .tonight
+        case .onboarding:
+            return store.enabledAddons.isEmpty
+                ? .onboarding : fallback()
+        case .retry, .emptyAddons:
+            return emptyCatalogStateVisible
+                ? lastHomeFocus : fallback()
         case nil:
             return nil
         }
@@ -1988,7 +2215,8 @@ struct HomeView: View {
         guard let firstRow = posterRows.first,
               let firstItem = firstRow.items.first
         else { return nil }
-        return .poster(rowID: firstRow.id, itemID: firstItem.id)
+        return .poster(rowID: firstRow.id,
+                       itemID: firstItem.typeScopedID)
     }
 
     /// Remote control of the banner while it holds focus —
@@ -2183,7 +2411,8 @@ struct HomeView: View {
             stopPreview()
             return
         }
-        if previewItem?.id == item.id, previewTrailer != nil {
+        if previewItem?.typeScopedID == item.typeScopedID,
+           previewTrailer != nil {
             return
         }
         stopPreview()
@@ -2194,7 +2423,12 @@ struct HomeView: View {
                 nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled,
                   let trailer = await fetchedTrailer else { return }
-            guard !Task.isCancelled else { return }
+            // Still resting on this exact banner title?
+            // A focus/hero/profile change during the dwell
+            // must not start a trailer over another title.
+            guard !Task.isCancelled, focus == .banner,
+                  displayedHero?.typeScopedID
+                    == item.typeScopedID else { return }
             withAnimation {
                 previewItem = item
                 previewTrailer = trailer
@@ -2220,13 +2454,30 @@ struct HomeView: View {
             return
         }
         recommendationsLoaded = true
+        recommendationsGeneration += 1
+        let generation = recommendationsGeneration
+        let profileID = store.activeProfileID
+        let language = store.settings.language
+        func isCurrent() -> Bool {
+            generation == recommendationsGeneration
+                && profileID == store.activeProfileID
+                && language == store.settings.language
+                && !Task.isCancelled
+        }
         let recs = await store.trakt.fetchRecommendations(limit: 14)
+        guard isCurrent() else {
+            // Superseded (profile/language switch): the new
+            // load owns recommendationsLoaded; do not publish
+            // the previous profile's picks.
+            return
+        }
         guard !recs.isEmpty else { return }
         let client = AddonClient(
             preferredLanguage:
                 store.settings.language == .arabic
                     ? "ar" : "en")
         var resolved: [MetaPreview] = []
+        var seen = Set<String>()
         for rec in recs.prefix(14) {
             var preview = MetaPreview(
                 id: rec.metaID, type: rec.type, name: rec.name,
@@ -2246,9 +2497,13 @@ struct HomeView: View {
                     break
                 }
             }
-            resolved.append(preview)
+            guard isCurrent() else { return }
+            if seen.insert(preview.typeScopedID).inserted {
+                resolved.append(preview)
+            }
         }
-        recommendations = resolved
+        guard isCurrent() else { return }
+        recommendations = store.kidsFiltered(resolved)
     }
 
     /// Local rows (Continue / My List / smart / collections) from
@@ -2256,6 +2511,10 @@ struct HomeView: View {
     /// every My List change. Catalog rows are untouched here, so
     /// adding a movie can never blank them (bug 33).
     private func loadLocalRows() {
+        // Build into a copy and publish once: assigning each
+        // row separately fired onChange(rowItems) (and the
+        // curated recompute) once per local row.
+        var updated = rowItems
         for row in visibleRows {
             switch row.kind {
             case .continueWatching:
@@ -2268,27 +2527,27 @@ struct HomeView: View {
                     .sorted { $0.updatedAt > $1.updatedAt }
                 for item in sortedContinue
                 where item.progress > 0 && item.progress < 0.95 {
-                    guard seen.insert(item.metaID).inserted else { continue }
+                    guard seen.insert(item.type.lowercased() + "|" + item.metaID).inserted else { continue }
                     items.append(MetaPreview(
                         id: item.metaID, type: item.type,
                         name: item.name, poster: item.poster))
                 }
                 for item in store.activeProfile.library
                 where (store.activeProfile.progress[item.metaID] ?? 0) > 0 {
-                    guard seen.insert(item.metaID).inserted else { continue }
+                    guard seen.insert(item.type.lowercased() + "|" + item.metaID).inserted else { continue }
                     items.append(MetaPreview(
                         id: item.metaID, type: item.type,
                         name: item.name, poster: item.poster))
                 }
-                rowItems[row.id] = store.kidsFiltered(items)
+                updated[row.id] = store.kidsFiltered(items)
             case .library:
-                rowItems[row.id] = store.myListItems.map {
+                updated[row.id] = store.myListItems.map {
                     MetaPreview(id: $0.metaID, type: $0.type,
                                 name: $0.name, poster: $0.poster,
                                 background: $0.background)
                 }
             case .smartTopRated:
-                rowItems[row.id] = store.myListItems
+                updated[row.id] = store.myListItems
                     .filter { ($0.rating ?? 0) > 0 }
                     .sorted { ($0.rating ?? 0) > ($1.rating ?? 0) }
                     .prefix(20)
@@ -2298,7 +2557,7 @@ struct HomeView: View {
                                     background: $0.background)
                     }
             case .smartUnwatched:
-                rowItems[row.id] = store.myListItems.filter { item in
+                updated[row.id] = store.myListItems.filter { item in
                     !store.isWatched(videoID: item.metaID)
                         && (store.activeProfile
                             .progress[item.metaID] ?? 0) < 0.05
@@ -2312,7 +2571,7 @@ struct HomeView: View {
             case .smartNewThisWeek:
                 let cutoff = Date().addingTimeInterval(-7 * 86400)
                     .timeIntervalSince1970
-                rowItems[row.id] = store.myListItems
+                updated[row.id] = store.myListItems
                     .filter { ($0.addedAt ?? 0) >= cutoff }
                     .sorted { ($0.addedAt ?? 0) > ($1.addedAt ?? 0) }
                     .map {
@@ -2323,7 +2582,7 @@ struct HomeView: View {
             case .collection:
                 let collection = store.activeProfile.collections
                     .first { $0.id == row.collectionID }
-                rowItems[row.id] = (collection?.items ?? []).map {
+                updated[row.id] = (collection?.items ?? []).map {
                     MetaPreview(id: $0.metaID, type: $0.type,
                                 name: $0.name, poster: $0.poster)
                 }
@@ -2331,6 +2590,10 @@ struct HomeView: View {
                 break // fetched in loadCatalogRows
             }
         }
+        if updated != rowItems {
+            rowItems = updated
+        }
+        refreshContinueCache()
     }
 
     /// One catalog fetch: a configured/synthesized/fallback row
@@ -2380,8 +2643,37 @@ struct HomeView: View {
         }
         loadError = nil
 
+        // Prune stale state from removed/disabled add-ons and
+        // deleted/hidden rows: their old items stayed in the
+        // pool (and on the banner) because nothing ever
+        // removed rowItems for rows that no longer exist.
+        refreshVisibleRows()
+        let enabledURLs = Set(
+            store.enabledAddons.map(\.manifestURL))
+        let configuredIDs = Set(
+            store.settings.homeRows.map(\.id))
+        fallbackCatalogRows = fallbackCatalogRows.filter {
+            guard let url = $0.addonManifestURL else {
+                return false
+            }
+            return enabledURLs.contains(url)
+                && !configuredIDs.contains($0.id)
+        }
+        refreshVisibleRows()
+        let visibleIDs = Set(visibleRows.map(\.id))
+        rowItems = rowItems.filter {
+            visibleIDs.contains($0.key)
+        }
+
+        // Fallback rows are not configured rows: excluding
+        // them here is what lets an empty configured load be
+        // detected (and a recovered one clear the fallback).
+        let fallbackIDs = Set(fallbackCatalogRows.map(\.id))
         let configuredJobs = catalogJobs(
-            for: visibleRows.filter { $0.kind == .catalog })
+            for: visibleRows.filter {
+                $0.kind == .catalog
+                    && !fallbackIDs.contains($0.id)
+            })
         await fetchCatalogJobs(configuredJobs,
                                generation: generation)
         guard !Task.isCancelled,
@@ -2389,14 +2681,23 @@ struct HomeView: View {
             return
         }
 
-        let catalogItemsEmpty = visibleRows
-            .filter { $0.kind == .catalog }
-            .allSatisfy { (rowItems[$0.id] ?? []).isEmpty }
+        // Only configured/synthesized rows count here: old
+        // fallback items must not mask an empty configured
+        // load (or keep stale fallback rows alive forever).
+        let configuredRowIDs = Set(configuredJobs.map(\.row.id))
+        let catalogItemsEmpty = configuredRowIDs
+            .allSatisfy { (rowItems[$0] ?? []).isEmpty }
+        if !catalogItemsEmpty, !fallbackCatalogRows.isEmpty {
+            fallbackCatalogRows = []
+            refreshVisibleRows()
+            scheduleCuratedRefresh()
+        }
         if catalogItemsEmpty {
             let directRows = directCatalogRows()
             let directJobs = catalogJobs(for: directRows)
             if !directJobs.isEmpty {
                 fallbackCatalogRows = directRows
+                refreshVisibleRows()
                 await fetchCatalogJobs(directJobs,
                                        generation: generation)
                 guard !Task.isCancelled,
@@ -2410,6 +2711,12 @@ struct HomeView: View {
               generation == catalogLoadGeneration else {
             return
         }
+        // Final rows now (not after the debounce), so the
+        // loaded-once focus claim targets what is on screen.
+        curatedRefreshTask?.cancel()
+        curatedRefreshTask = nil
+        refreshHeroCandidates()
+        refreshCuratedRows()
         publishCatalogItems()
     }
 
@@ -2544,6 +2851,7 @@ struct HomeView: View {
         // then emptying the rest resurrected it here.
         let configuredIDs = Set(
             store.settings.homeRows.map(\.id))
+        var seenRowIDs = Set<String>()
         for addon in store.enabledAddons {
             for catalog in addon.manifest.catalogs ?? [] {
                 let requiresExtra = catalog.extra?.contains {
@@ -2553,9 +2861,10 @@ struct HomeView: View {
                 let rowID = "catalog|\(addon.manifestURL)"
                     + "|\(catalog.type)|\(catalog.id)"
                 if configuredIDs.contains(rowID) { continue }
+                guard seenRowIDs.insert(rowID).inserted
+                else { continue }
                 rows.append(HomeRowConfig(
-                    id: "catalog|\(addon.manifestURL)"
-                        + "|\(catalog.type)|\(catalog.id)",
+                    id: rowID,
                     kind: .catalog,
                     title: catalog.name ?? addon.manifest.name,
                     addonManifestURL: addon.manifestURL,
@@ -2568,7 +2877,10 @@ struct HomeView: View {
 
     private func catalogJobs(
         for rows: [HomeRowConfig]) -> [CatalogJob] {
-        rows.compactMap { row in
+        var seenRowIDs = Set<String>()
+        return rows.compactMap { row in
+            guard seenRowIDs.insert(row.id).inserted
+            else { return nil }
             guard let manifestURL = row.addonManifestURL,
                   let type = row.catalogType,
                   let catalogID = row.catalogID,
@@ -2604,7 +2916,9 @@ struct HomeView: View {
                         // Cap per-row items: huge catalogs cost
                         // memory and focus time.
                         return (job.row.id,
-                                Array(items.prefix(60)), nil)
+                                items
+                                    .deduplicatedByTypeScopedID(
+                                        limit: 60), nil)
                     } catch {
                         return (job.row.id, nil,
                                 error.localizedDescription)
@@ -2619,8 +2933,9 @@ struct HomeView: View {
                     break
                 }
                 if let items {
-                    if !items.isEmpty
-                        || (rowItems[rowID] ?? []).isEmpty {
+                    if (!items.isEmpty
+                        || (rowItems[rowID] ?? []).isEmpty),
+                       rowItems[rowID] != items {
                         rowItems[rowID] = items
                     }
                 } else {
@@ -2629,7 +2944,9 @@ struct HomeView: View {
                     }
                     if firstError == nil { firstError = error }
                 }
-                publishCatalogItems()
+                // Screensaver pool publishes once at the end
+                // of the load; per-arrival publishing rescanned
+                // every row/item for each catalog that landed.
                 enqueueNext()
             }
         }
@@ -2648,7 +2965,8 @@ struct HomeView: View {
         // Screensaver pool: kids-filtered at publish time,
         // so adult posters never play over a kids profile.
         store.publishHomeCatalogItems(
-            store.kidsFiltered(items))
+            store.kidsFiltered(items)
+                .deduplicatedByTypeScopedID(limit: 80))
     }
 }
 
@@ -2689,13 +3007,10 @@ private struct HomePosterRow: View {
         self.title = title
         self.ranked = ranked
         self.progressByItemID = progressByItemID
-        // Stable, unique IDs: add-on catalogs sometimes repeat
-        // a title; duplicate ForEach IDs cause disappearing
-        // cells and focus jumps, so de-duplicate once here.
-        var seen = Set<String>()
-        self.items = Array(items.filter {
-            seen.insert($0.id).inserted
-        }.prefix(60))
+        // Items arrive de-duplicated (type-scoped) from the
+        // cached row builders; re-deduping here ran a Set
+        // pass per row on every focus move.
+        self.items = Array(items.prefix(60))
         self._focus = focus
     }
 
@@ -2720,7 +3035,8 @@ private struct HomePosterRow: View {
                 LazyHStack(alignment: .top,
                            spacing: WamdaMetrics.itemSpacing) {
                     ForEach(Array(items.enumerated()),
-                            id: \.element.id) { index, meta in
+                            id: \.element.typeScopedID) {
+                        index, meta in
                         NavigationLink(value: meta) {
                             // No morph (item 3): the focused
                             // poster stays a full portrait
@@ -2728,27 +3044,37 @@ private struct HomePosterRow: View {
                             PosterCard(meta: meta)
                                 .overlay(alignment: .bottom) {
                                     if let progress =
-                                        progressByItemID[meta.id],
+                                        progressByItemID[
+                                            meta.typeScopedID],
                                        progress > 0 {
                                         // Continue-watching
                                         // progress bar, inset
                                         // inside the poster.
-                                        GeometryReader { geo in
-                                            ZStack(
-                                                alignment: .leading) {
-                                                Capsule()
-                                                    .fill(Color.white
-                                                        .opacity(0.35))
-                                                Capsule()
-                                                    .fill(Color.white)
-                                                    .frame(width:
-                                                        geo.size.width
-                                                        * min(max(
-                                                            progress,
-                                                            0), 1))
-                                            }
+                                        // Fixed poster geometry,
+                                        // no GeometryReader per
+                                        // continue poster.
+                                        let barWidth = max(
+                                            WamdaMetrics
+                                                .posterWidth(
+                                                    store.settings)
+                                                - 28, 0)
+                                        ZStack(
+                                            alignment: .leading) {
+                                            Capsule()
+                                                .fill(Color.white
+                                                    .opacity(0.35))
+                                                .frame(
+                                                    width: barWidth)
+                                            Capsule()
+                                                .fill(Color.white)
+                                                .frame(width:
+                                                    barWidth
+                                                    * min(max(
+                                                        progress,
+                                                        0), 1))
                                         }
-                                        .frame(height: 7)
+                                        .frame(width: barWidth,
+                                               height: 7)
                                         .padding(.horizontal, 14)
                                         // Sit on the poster,
                                         // above the optional
@@ -2789,7 +3115,8 @@ private struct HomePosterRow: View {
                         .buttonStyle(
                             WamdaPosterFocusButtonStyle())
                         .focused($focus, equals: .poster(
-                            rowID: rowID, itemID: meta.id))
+                            rowID: rowID,
+                            itemID: meta.typeScopedID))
                     }
                 }
                 // Row scrolls LTR; the overlay sidebar sits on
@@ -2979,12 +3306,27 @@ private struct PlatformTile: View {
                 : Color.black.opacity(0.35),
                 radius: isFocused ? 20 : 12, y: 5)
         .animation(.easeOut(duration: 0.2), value: isFocused)
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 7)
-                .repeatForever(autoreverses: true)) {
-                drifting = true
+        .onAppear { startDrift() }
+        .onDisappear {
+            // Stop the repeat-forever drift when the tile
+            // leaves the hierarchy (row scrolled away / Home
+            // covered): off-screen tiles kept animating.
+            drifting = false
+        }
+        .onChange(of: reduceMotion) { _, reduced in
+            if reduced {
+                drifting = false
+            } else {
+                startDrift()
             }
+        }
+    }
+
+    private func startDrift() {
+        guard !reduceMotion, !drifting else { return }
+        withAnimation(.easeInOut(duration: 7)
+            .repeatForever(autoreverses: true)) {
+            drifting = true
         }
     }
 }
@@ -2996,7 +3338,11 @@ private struct PlatformTile: View {
 /// open the normal detail page; Menu dismisses the sheet.
 private struct PlatformSeriesSheet: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
     let platform: HomeView.PlatformCollection
+    @FocusState private var focusedItemID: String?
+    @FocusState private var closeFocused: Bool
+    @State private var lastFocusedItemID: String?
 
     private var columns: [GridItem] {
         WamdaMetrics.posterGridColumns(store.settings)
@@ -3006,6 +3352,7 @@ private struct PlatformSeriesSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 36) {
+                    HStack(alignment: .top, spacing: 28) {
                     VStack(alignment: .leading, spacing: 12) {
                         Text(platform.name)
                             .font(WamdaTypography.displayFont(
@@ -3022,6 +3369,28 @@ private struct PlatformSeriesSheet: View {
                             .lineLimit(4)
                             .fixedSize(horizontal: false,
                                        vertical: true)
+                    }
+                    Spacer()
+                    // Focusable way out, incl. fallback tiles
+                    // with no posters at all.
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text(store.tr("إغلاق", "Close"))
+                            .font(WamdaTypography.font(
+                                store.settings, size: 27,
+                                weight: .semibold))
+                            .foregroundColor(
+                                store.palette.primaryText)
+                            .lineLimit(1)
+                            .padding(.horizontal, 32)
+                            .frame(minHeight:
+                                WamdaMetrics.chipMinHeight)
+                            .frostedGlass(cornerRadius: 14)
+                    }
+                    .buttonStyle(WamdaFocusButtonStyle(
+                        cornerRadius: 14, scale: 1.06))
+                    .focused($closeFocused)
                     }
                     if !platform.series.isEmpty {
                         grid(platform.series)
@@ -3050,6 +3419,28 @@ private struct PlatformSeriesSheet: View {
                 meta in
                 DetailView(preview: meta)
             }
+            .onChange(of: focusedItemID) { _, newValue in
+                if let newValue {
+                    lastFocusedItemID = newValue
+                }
+            }
+            .onAppear {
+                // Default focus: last poster (detail return),
+                // else first poster, else Close.
+                Task { @MainActor in
+                    let all = platform.series + platform.movies
+                    if let lastFocusedItemID,
+                       all.contains(where: {
+                           $0.typeScopedID == lastFocusedItemID
+                       }) {
+                        focusedItemID = lastFocusedItemID
+                    } else if let first = all.first {
+                        focusedItemID = first.typeScopedID
+                    } else {
+                        closeFocused = true
+                    }
+                }
+            }
         }
     }
 
@@ -3071,11 +3462,13 @@ private struct PlatformSeriesSheet: View {
     private func grid(_ items: [MetaPreview]) -> some View {
         LazyVGrid(columns: columns, alignment: .leading,
                   spacing: 36) {
-            ForEach(items) { meta in
+            ForEach(items, id: \.typeScopedID) { meta in
                 NavigationLink(value: meta) {
                     PosterCard(meta: meta)
                 }
                 .buttonStyle(WamdaPosterFocusButtonStyle())
+                .focused($focusedItemID,
+                         equals: meta.typeScopedID)
             }
         }
         .focusSection()

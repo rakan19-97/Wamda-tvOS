@@ -367,6 +367,14 @@ struct RootView: View {
                     chrome
                         .opacity(chromeOpacity)
                         .allowsHitTesting(chromeOpacity > 0)
+                        // Invisible chrome must not be a focus
+                        // stop: opacity/hit-testing alone left
+                        // the faded pill focusable, so arrows
+                        // landed on an unseen item. Opacity is
+                        // 0 only while chromeFocus is nil, so
+                        // disabling never drops live focus.
+                        .disabled(chromeOpacity == 0)
+                        .accessibilityHidden(chromeOpacity == 0)
                         .animation(.easeInOut(duration: 0.35),
                                    value: chromeOpacity)
                 }
@@ -385,8 +393,10 @@ struct RootView: View {
                             store.externalPlaybackMessage = nil
                             // The OK button is about to vanish;
                             // land focus on the current section's
-                            // chrome item instead of dropping it.
-                            chromeFocus = section.rawValue
+                            // chrome item instead of dropping it
+                            // (never in Settings, whose sidebar
+                            // owns focus, or under the picker).
+                            claimChromeFocus(section.rawValue)
                         } label: {
                             Text(store.tr("حسنًا", "OK"))
                                 .font(WamdaTypography.font(
@@ -458,8 +468,10 @@ struct RootView: View {
                         // Resign chrome focus so Settings'
                         // sidebar is the single focus owner.
                         chromeFocus = nil
+                        CrashBreadcrumb.mark(
+                            "root:enter-settings")
                     } else {
-                        chromeFocus = target.rawValue
+                        claimChromeFocus(target.rawValue)
                     }
                 }
             }
@@ -506,13 +518,30 @@ struct RootView: View {
                         "The app exited suddenly last time"),
                isPresented: Binding(
                 get: {
+                    // Never over the launch profile picker:
+                    // alert + picker both claimed focus and
+                    // the stack behind is disabled while the
+                    // picker is up. The report waits until the
+                    // picker has been shown and dismissed.
                     crashReport != nil
                         && (!store.settings.splashEnabled
                             || splashDone)
+                        && launchProfilePickerShown
+                        && !showLaunchProfilePicker
                 },
                 set: { if !$0 { crashReport = nil } })) {
             Button(store.tr("حسنًا", "OK"), role: .cancel) {
                 crashReport = nil
+                // Alert dismissal drops focus; hand it back
+                // to Home/chrome once the alert is gone.
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.2) {
+                    if section == .home {
+                        focusHomeAfterLaunchPicker()
+                    } else {
+                        claimChromeFocus(section.rawValue)
+                    }
+                }
             }
         } message: {
             Text(crashReport ?? "")
@@ -604,7 +633,7 @@ struct RootView: View {
                 // have no such owner, so land on their chrome
                 // item (never the default first item).
                 if section != .home {
-                    chromeFocus = section.rawValue
+                    claimChromeFocus(section.rawValue)
                 }
             }
             .environmentObject(store)
@@ -677,7 +706,7 @@ struct RootView: View {
                 // on الرئيسية there), so it lands on the
                 // current section's pill item instead of
                 // dropping focus.
-                chromeFocus = profileFocusTarget
+                claimChromeFocus(profileFocusTarget)
             }
         }
         .onChange(of: store.pinChallenge?.id) { _, challengeID in
@@ -694,15 +723,30 @@ struct RootView: View {
                 // focus; restore it to the current section's
                 // chrome item. Settings keeps its own focus
                 // owner, so it is excluded.
-                DispatchQueue.main.async {
-                    if store.pinChallenge == nil {
-                        chromeFocus = section.rawValue
-                    }
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.2) {
+                    // Re-check everything that may have
+                    // changed during dismissal: a stale claim
+                    // into Settings/the picker/a new PIN
+                    // sheet steals its focus.
+                    guard store.pinChallenge == nil,
+                          section != .settings,
+                          !showLaunchProfilePicker,
+                          navPath.isEmpty else { return }
+                    claimChromeFocus(section.rawValue)
                 }
             }
         }
         .onChange(of: chromeFocus) { _, newValue in
             idle.note()
+            // Stale-claim guard: chrome focus must never be
+            // non-nil while Settings (sidebar owns focus) or
+            // the launch picker is up, however it got set.
+            if newValue != nil,
+               section == .settings || showLaunchProfilePicker {
+                chromeFocus = nil
+                return
+            }
             // Single focus owner: chrome took focus, Home
             // must resign its state (and vice versa below),
             // or the stale state snaps focus back.
@@ -762,7 +806,7 @@ struct RootView: View {
                 // Re-check: Settings may have been entered
                 // between the notification and this runloop.
                 guard section != .settings else { return }
-                chromeFocus = section.rawValue
+                claimChromeFocus(section.rawValue)
             }
         }
         .environment(\.layoutDirection, store.settings.language.layoutDirection)
@@ -786,7 +830,20 @@ struct RootView: View {
 
     private func handleSectionExit() {
         section = .home
-        chromeFocus = "home"
+        claimChromeFocus("home")
+    }
+
+    /// The only way chrome focus is claimed: refuses while
+    /// Settings' sidebar or the launch picker owns focus, or
+    /// while the splash is still up, so a deferred/stale
+    /// claim can never fight the real owner.
+    private func claimChromeFocus(_ target: String) {
+        guard section != .settings,
+              !showLaunchProfilePicker,
+              navPath.isEmpty,
+              !store.settings.splashEnabled || splashDone
+        else { return }
+        chromeFocus = target
     }
 
     /// Where focus lands after profile/guest surfaces close:
@@ -1273,7 +1330,10 @@ struct RootView: View {
             return
         }
         if launchProfileFocus == nil {
-            launchProfileFocus = store.activeProfileID
+            launchProfileFocus = uniqueLaunchProfiles.contains(
+                where: { $0.id == store.activeProfileID })
+                ? store.activeProfileID
+                : (uniqueLaunchProfiles.first?.id ?? "cancel")
         }
         DispatchQueue.main.asyncAfter(
             deadline: .now() + 0.12) {
@@ -1302,7 +1362,7 @@ struct RootView: View {
                 // Centred row when it fits; scrolls only
                 // when there are too many profiles.
                 Group {
-                    if store.profiles.count <= 5 {
+                    if uniqueLaunchProfiles.count <= 5 {
                         launchProfileRow
                     } else {
                         ScrollView(.horizontal,
@@ -1342,7 +1402,9 @@ struct RootView: View {
 
     private var launchProfileRow: some View {
         HStack(alignment: .top, spacing: 36) {
-                ForEach(store.profiles) { profile in
+                // Unique ids only: duplicate saved profiles
+                // would duplicate focus ids in the picker.
+                ForEach(uniqueLaunchProfiles) { profile in
                     Button {
                         selectLaunchProfile(profile)
                     } label: {
@@ -1382,6 +1444,13 @@ struct RootView: View {
             }
         .padding(.horizontal, 24)
         .padding(.vertical, 24)
+    }
+
+    private var uniqueLaunchProfiles: [Profile] {
+        var seen = Set<String>()
+        return store.profiles.filter {
+            seen.insert($0.id).inserted
+        }
     }
 
     private func selectLaunchProfile(_ profile: Profile) {
@@ -1446,6 +1515,7 @@ struct RootView: View {
     /// Dismissal lands on the Home banner (Home claims it
     /// now or as soon as one loads), never in the nav pill.
     private func focusHomeAfterLaunchPicker() {
+        guard !showLaunchProfilePicker else { return }
         if section == .home {
             // After the picker fade + disabled-flip settle;
             // claiming during the transition was dropped
@@ -1456,7 +1526,7 @@ struct RootView: View {
                     name: .wamdaFocusHomeBanner, object: nil)
             }
         } else {
-            chromeFocus = section.rawValue
+            claimChromeFocus(section.rawValue)
         }
     }
 }
@@ -1799,14 +1869,85 @@ struct CatalogTypeView: View {
                  : ["movie", "film"]
     }
 
+    /// Everything that can change the rows: add-on identity,
+    /// enabled state, manifest name/version, and each
+    /// catalog's type/id/name/extra (name/required/options).
+    /// The old signature counted catalogs only, so a manifest
+    /// refresh that renamed/retyped a catalog (or changed
+    /// genre options) never reloaded. Kids filter state is
+    /// included because rows are kids-filtered at load.
     private var loadSignature: String {
-        store.addons.map {
-            "\($0.manifestURL):\($0.isEnabled ? 1 : 0)"
-                + ":\($0.manifest.catalogs?.count ?? 0)"
-        }.joined(separator: ",")
-            + "|\(catalogType)|\(reloadToken)"
-            + "|\(store.activeProfileID)"
-            + "|\(store.settings.language.rawValue)"
+        var parts: [String] = [
+            catalogType, String(reloadToken),
+            store.activeProfileID,
+            store.settings.language.rawValue,
+            store.activeProfile.isKidsProfile ? "kids" : "adult",
+            String(store.settings.kidsMaxCertification.rank)
+        ]
+        for addon in store.addons {
+            parts.append(addon.manifestURL)
+            parts.append(addon.isEnabled ? "1" : "0")
+            parts.append(addon.manifest.id)
+            parts.append(addon.manifest.name)
+            parts.append(addon.manifest.version ?? "")
+            for catalog in addon.manifest.catalogs ?? [] {
+                parts.append(catalog.type)
+                parts.append(catalog.id)
+                parts.append(catalog.name ?? "")
+                for extra in catalog.extra ?? [] {
+                    parts.append(extra.name)
+                    parts.append(
+                        extra.isRequired == true ? "1" : "0")
+                    parts.append(
+                        (extra.options ?? [])
+                            .joined(separator: "\u{1e}"))
+                }
+            }
+        }
+        return parts.joined(separator: "\u{1f}")
+    }
+
+    /// Arabic-script letter count, incl. Supplement /
+    /// Extended-A / presentation forms (the old 0600-06FF
+    /// only check missed those). Used to prefer the Arabic
+    /// copy when a catalog repeats a title id.
+    private static func arabicScore(_ text: String) -> Int {
+        var count = 0
+        for scalar in text.unicodeScalars {
+            let v = Int(scalar.value)
+            if (0x0620...0x064A).contains(v)
+                || (0x066E...0x06D3).contains(v)
+                || (0x0750...0x077F).contains(v)
+                || (0x08A0...0x08FF).contains(v)
+                || (0xFB50...0xFDFF).contains(v)
+                || (0xFE70...0xFEFF).contains(v) {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    /// Dedupe by id (duplicate poster/focus ids in a row),
+    /// preferring the copy with more Arabic name/description.
+    private static func dedupedItems(
+        _ items: [MetaPreview]) -> [MetaPreview] {
+        var order: [String] = []
+        var byID: [String: MetaPreview] = [:]
+        for item in items {
+            if let existing = byID[item.id] {
+                let oldScore = arabicScore(existing.name)
+                    + arabicScore(existing.description ?? "")
+                let newScore = arabicScore(item.name)
+                    + arabicScore(item.description ?? "")
+                if newScore > oldScore {
+                    byID[item.id] = item
+                }
+            } else {
+                order.append(item.id)
+                byID[item.id] = item
+            }
+        }
+        return order.compactMap { byID[$0] }
     }
 
     var body: some View {
@@ -2011,7 +2152,13 @@ struct CatalogTypeView: View {
                 }
             }
         }
-        return bare.isEmpty ? genreFallback : bare
+        // Duplicate row ids (same add-on installed twice, or
+        // a manifest repeating a catalog) collapsed in the
+        // collected dict and duplicated ForEach ids; first
+        // declaration wins.
+        var seen = Set<String>()
+        let chosen = bare.isEmpty ? genreFallback : bare
+        return chosen.filter { seen.insert($0.rowID).inserted }
     }
 
     /// Concurrent fetches (4 at a time), each row publishes
@@ -2027,7 +2174,9 @@ struct CatalogTypeView: View {
         }
         isLoading = true
         loadError = nil
-        defer { isLoading = false }
+        // A superseded load must not clear the new load's
+        // spinner or publish stale rows (task-id restart).
+        defer { if !Task.isCancelled { isLoading = false } }
         let client = AddonClient(
             preferredLanguage:
                 store.settings.language == .arabic
@@ -2068,8 +2217,9 @@ struct CatalogTypeView: View {
                         acceptedTypes.contains(
                             $0.type.lowercased())
                     }
-                    let kept = store.kidsFiltered(
-                        typed.isEmpty ? items : typed)
+                    let kept = Self.dedupedItems(
+                        store.kidsFiltered(
+                            typed.isEmpty ? items : typed))
                     if !kept.isEmpty {
                         collected[job.rowID] = Row(
                             id: job.rowID, title: job.title,
@@ -2078,6 +2228,10 @@ struct CatalogTypeView: View {
                 } else if firstError == nil {
                     firstError = error
                 }
+                guard !Task.isCancelled else {
+                    group.cancelAll()
+                    break
+                }
                 // Manifest order, stable row identity.
                 rows = jobs.compactMap {
                     collected[$0.rowID]
@@ -2085,7 +2239,7 @@ struct CatalogTypeView: View {
                 enqueueNext()
             }
         }
-        if rows.isEmpty, let firstError {
+        if !Task.isCancelled, rows.isEmpty, let firstError {
             loadError = firstError
         }
     }
@@ -2108,6 +2262,11 @@ private struct AttemptLimitedPINView: View {
     @State private var pin = ""
     @State private var showError = false
     @State private var lockSecondsRemaining = 0
+    /// Bumped on each failure to restart the ONE countdown
+    /// task (task(id:) cancels the previous run). Spawning a
+    /// fresh Task per failure stacked concurrent countdown
+    /// loops all writing lockSecondsRemaining.
+    @State private var countdownToken = 0
     @FocusState private var focusedDigit: String?
 
     private static let attemptsKey = "wamda.pinFailedAttempts"
@@ -2116,6 +2275,31 @@ private struct AttemptLimitedPINView: View {
     private static let lockDuration: TimeInterval = 60
 
     private var isLocked: Bool { lockSecondsRemaining > 0 }
+
+    /// Attempts are per profile: failures record against
+    /// every profile whose PIN this challenge accepts, and
+    /// the lock reads the latest of theirs. One profile's
+    /// failures never lock another profile's PIN (the old
+    /// single global counter did). Keys match SettingsView's
+    /// current-PIN gate ("<base>.<profileID>").
+    private var profileIDs: [String] {
+        var seen = Set<String>()
+        return challenge.acceptedProfileIDs.filter {
+            seen.insert($0).inserted
+        }
+    }
+
+    private func cancel() {
+        focusedDigit = nil
+        // Only clear our own challenge: a stale sheet must
+        // not cancel a newer challenge presented meanwhile.
+        // RootView's pinChallenge onChange restores focus to
+        // the chrome/Home after dismissal.
+        if store.pinChallenge?.id == challenge.id {
+            store.pinChallenge = nil
+        }
+        dismiss()
+    }
 
     var body: some View {
         VStack(spacing: 36) {
@@ -2169,24 +2353,27 @@ private struct AttemptLimitedPINView: View {
                             .frostedGlass(cornerRadius: 18,
                                           opacity: 0.55)
                     }
+                    .disabled(isLocked)
+                    .opacity(isLocked ? 0.45 : 1)
                     digitButton("0")
+                    // Cancel stays enabled while locked: the
+                    // whole pad used to disable, trapping the
+                    // user on a locked sheet for 60 s.
                     Button {
-                        store.pinChallenge = nil
-                        dismiss()
+                        cancel()
                     } label: {
                         Text(store.tr("إلغاء", "Cancel"))
                             .frame(width: 150, height: 96)
                             .frostedGlass(cornerRadius: 18,
                                           opacity: 0.55)
                     }
+                    .focused($focusedDigit, equals: "cancel")
                 }
             }
             .font(.system(size: 34, weight: .semibold))
             .foregroundColor(store.palette.primaryText)
             .buttonStyle(WamdaScaleFocusButtonStyle(
                 scale: 1.06, cornerRadius: 18))
-            .disabled(isLocked)
-            .opacity(isLocked ? 0.45 : 1)
         }
         .padding(.horizontal, 72)
         .padding(.vertical, 56)
@@ -2196,7 +2383,16 @@ private struct AttemptLimitedPINView: View {
         .defaultFocus($focusedDigit, "5")
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .presentationBackground(.clear)
-        .task { await refreshLockCountdown() }
+        .onExitCommand { cancel() }
+        .onChange(of: isLocked) { _, locked in
+            // Locking disables the focused digit, which would
+            // drop focus entirely; park it on Cancel, and
+            // return to the pad centre when the lock expires.
+            focusedDigit = locked ? "cancel" : "5"
+        }
+        .task(id: countdownToken) {
+            await refreshLockCountdown()
+        }
     }
 
     private func digitButton(_ digit: String) -> some View {
@@ -2206,13 +2402,15 @@ private struct AttemptLimitedPINView: View {
             showError = false
             guard pin.count == 4 else { return }
             if store.verifyPINChallenge(pin) {
-                Self.clearAttempts()
+                Self.clearAttempts(profileIDs: profileIDs)
+                focusedDigit = nil
                 dismiss()
             } else {
                 pin = ""
                 showError = true
-                Self.recordFailure()
-                Task { await refreshLockCountdown() }
+                Self.recordFailure(profileIDs: profileIDs)
+                // Restart the single countdown task.
+                countdownToken += 1
             }
         } label: {
             Text(digit)
@@ -2220,31 +2418,45 @@ private struct AttemptLimitedPINView: View {
                 .frostedGlass(cornerRadius: 18, opacity: 0.55)
         }
         .focused($focusedDigit, equals: digit)
+        .disabled(isLocked)
+        .opacity(isLocked ? 0.45 : 1)
     }
 
-    private static func recordFailure() {
+    private static func recordFailure(profileIDs: [String]) {
         let defaults = UserDefaults.standard
-        let attempts = defaults.integer(forKey: attemptsKey) + 1
-        if attempts >= maxAttempts {
-            defaults.set(Date().addingTimeInterval(lockDuration)
-                            .timeIntervalSince1970,
-                         forKey: lockUntilKey)
-            defaults.set(0, forKey: attemptsKey)
-        } else {
-            defaults.set(attempts, forKey: attemptsKey)
+        for profileID in profileIDs {
+            let suffix = "." + profileID
+            let attempts = defaults.integer(
+                forKey: attemptsKey + suffix) + 1
+            if attempts >= maxAttempts {
+                defaults.set(
+                    Date().addingTimeInterval(lockDuration)
+                        .timeIntervalSince1970,
+                    forKey: lockUntilKey + suffix)
+                defaults.set(0, forKey: attemptsKey + suffix)
+            } else {
+                defaults.set(attempts,
+                             forKey: attemptsKey + suffix)
+            }
         }
     }
 
-    private static func clearAttempts() {
-        UserDefaults.standard.removeObject(forKey: attemptsKey)
-        UserDefaults.standard.removeObject(forKey: lockUntilKey)
+    private static func clearAttempts(profileIDs: [String]) {
+        for profileID in profileIDs {
+            UserDefaults.standard.removeObject(
+                forKey: attemptsKey + "." + profileID)
+            UserDefaults.standard.removeObject(
+                forKey: lockUntilKey + "." + profileID)
+        }
     }
 
     @MainActor
     private func refreshLockCountdown() async {
         while !Task.isCancelled {
-            let until = UserDefaults.standard
-                .double(forKey: Self.lockUntilKey)
+            let until = profileIDs.map {
+                UserDefaults.standard.double(
+                    forKey: Self.lockUntilKey + "." + $0)
+            }.max() ?? 0
             let remaining = Int(
                 (until - Date().timeIntervalSince1970)
                     .rounded(.up))

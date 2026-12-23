@@ -112,7 +112,8 @@ struct TraktIdentity: Equatable {
         let digits = id.dropFirst(5)
         guard !digits.isEmpty, digits.count <= 10,
               digits.allSatisfy({ $0.isNumber }),
-              let value = Int(digits), value > 0 else { return nil }
+              let value = Int(digits),
+              (1...999_999_999).contains(value) else { return nil }
         return value
     }
 
@@ -196,7 +197,9 @@ struct TraktIdentity: Equatable {
         // whole title, and a malformed id must never be stored
         // locally or pushed back.
         let validIMDb = imdb.flatMap { normalizedIMDb($0) }
-        let validTMDB = tmdb.flatMap { $0 > 0 ? $0 : nil }
+        let validTMDB = tmdb.flatMap {
+            (1...999_999_999).contains($0) ? $0 : nil
+        }
         guard validIMDb != nil || validTMDB != nil else {
             return nil
         }
@@ -238,6 +241,10 @@ enum TraktError: LocalizedError {
     case deviceCodeDenied
     case keychainWriteFailed
     case malformedRequest
+    /// A 2xx response whose body is not the JSON shape the
+    /// endpoint promises. Treating it as "empty" once made a
+    /// malformed watchlist response delete every synced item.
+    case malformedResponse
 
     var errorDescription: String? {
         switch self {
@@ -259,6 +266,8 @@ enum TraktError: LocalizedError {
             return "تعذر حفظ بيانات Trakt في Keychain على هذا الجهاز، فما اعتبرنا الحساب مرتبطًا."
         case .malformedRequest:
             return "تعذر تجهيز طلب Trakt — ما تم إرسال شيء."
+        case .malformedResponse:
+            return "رد Trakt بصيغة غير مفهومة — ما غيّرنا شيء وبنعيد المحاولة."
         }
     }
 }
@@ -308,6 +317,11 @@ final class TraktService: ObservableObject {
     /// A forced pull requested while one was already running
     /// (e.g. return from Infuse) is queued, not dropped.
     private var pendingForcePull = false
+    /// Bumped on every connect attempt/cancel: a stale
+    /// device-code poll from a cancelled or superseded
+    /// attempt must never store tokens.
+    private var connectGeneration = 0
+    private var outboxDraining = false
 
     private static let lastSyncKey = "wamda.trakt.lastSync"
     private let baseURL = "https://api.trakt.tv"
@@ -317,6 +331,7 @@ final class TraktService: ObservableObject {
     /// PKCE verifier for an in-flight authorization-code flow.
     /// Memory only, one sign-in, discarded after exchange.
     private var pkceVerifier: String?
+    private var pkceState: String?
 
     private init() {
         isConnected = KeychainStore.load(
@@ -382,6 +397,13 @@ final class TraktService: ObservableObject {
         // whose every call Trakt rejects.
         let previousID = KeychainStore.load(
             KeychainStore.Keys.traktClientID)
+        guard id.count <= 512, secret.count <= 512 else {
+            lastError = TraktError.missingCredentials
+                .localizedDescription
+            return false
+        }
+        let previousSecret = KeychainStore.load(
+            KeychainStore.Keys.traktClientSecret)
         guard KeychainStore.save(
                 id, for: KeychainStore.Keys.traktClientID)
         else {
@@ -395,6 +417,22 @@ final class TraktService: ObservableObject {
             : KeychainStore.save(
                 secret, for: KeychainStore.Keys.traktClientSecret)
         guard secretStored else {
+            // Roll the ID back: a new ID paired with the old
+            // secret (or a deleted one) is a broken credential
+            // set that looks saved.
+            if let previousID {
+                KeychainStore.save(
+                    previousID,
+                    for: KeychainStore.Keys.traktClientID)
+            } else {
+                KeychainStore.delete(
+                    KeychainStore.Keys.traktClientID)
+            }
+            if let previousSecret {
+                KeychainStore.save(
+                    previousSecret,
+                    for: KeychainStore.Keys.traktClientSecret)
+            }
             lastError = TraktError.keychainWriteFailed
                 .localizedDescription
             return false
@@ -411,7 +449,16 @@ final class TraktService: ObservableObject {
     /// while a live token is still stored.
     @discardableResult
     func disconnect() -> Bool {
+        // Capture the token for server-side revocation before
+        // deleting it locally; a disconnected-but-not-revoked
+        // token stays valid on Trakt until expiry.
+        let tokenToRevoke = KeychainStore.load(
+            KeychainStore.Keys.traktAccessToken)
+        let clientID = KeychainStore.load(
+            KeychainStore.Keys.traktClientID)
         sessionGeneration += 1
+        connectGeneration += 1
+        clearOutbox()
         pollTask?.cancel()
         pollTask = nil
         refreshTask?.cancel()
@@ -435,17 +482,43 @@ final class TraktService: ObservableObject {
             lastError = TraktError.keychainWriteFailed
                 .localizedDescription
         }
+        if let tokenToRevoke, let clientID {
+            Task { [weak self] in
+                await self?.revokeToken(tokenToRevoke,
+                                        clientID: clientID)
+            }
+        }
         return removed
+    }
+
+    /// Best-effort POST /oauth/revoke on the auth host.
+    private func revokeToken(_ token: String,
+                             clientID: String) async {
+        var body: [String: Any] = [
+            "token": token, "client_id": clientID]
+        if let secret = KeychainStore.load(
+            KeychainStore.Keys.traktClientSecret) {
+            body["client_secret"] = secret
+        }
+        _ = try? await rawRequest(
+            method: "POST", path: "/oauth/revoke", body: body,
+            authorized: false)
     }
 
     // MARK: Device-code OAuth
 
     func beginConnect() async {
+        // Double-link guard: a second tap (or a tap while
+        // already connected) must not start a competing
+        // device flow whose poll races the first.
+        guard !isConnecting, !isConnected else { return }
         guard let clientID = KeychainStore.load(
             KeychainStore.Keys.traktClientID) else {
             lastError = TraktError.missingCredentials.localizedDescription
             return
         }
+        connectGeneration += 1
+        let attempt = connectGeneration
         isConnecting = true
         lastError = nil
         connectingProfileID = store?.activeProfileID
@@ -453,33 +526,59 @@ final class TraktService: ObservableObject {
             let (data, status) = try await rawRequest(
                 method: "POST", path: "/oauth/device/code",
                 body: ["client_id": clientID], authorized: false)
+            guard attempt == connectGeneration else { return }
             guard status == 200,
                   let json = try? JSONSerialization.jsonObject(
                     with: data) as? [String: Any],
                   let code = json["device_code"] as? String,
-                  let shown = json["user_code"] as? String else {
+                  !code.isEmpty, code.count <= 512,
+                  let shown = json["user_code"] as? String,
+                  !shown.isEmpty, shown.count <= 64 else {
                 throw TraktError.http(status)
             }
             deviceCode = code
             userCode = shown
-            verificationURL = (json["verification_url"] as? String)
+            // Only ever show a Trakt activation URL, whatever
+            // the response claims.
+            let claimedURL = json["verification_url"] as? String
+            verificationURL = Self.validatedActivationURL(claimedURL)
                 ?? "https://auth.trakt.tv/activate"
-            let interval = (json["interval"] as? NSNumber)?.doubleValue ?? 5
-            let expiresIn = (json["expires_in"] as? NSNumber)?.doubleValue
-                ?? 600
+            // Clamp server-supplied timing: absurd values
+            // overflowed the sleep conversion / polled forever.
+            let rawInterval = (json["interval"] as? NSNumber)?
+                .doubleValue ?? 5
+            let interval = rawInterval.isFinite
+                ? min(max(rawInterval, 1), 60) : 5
+            let rawExpires = (json["expires_in"] as? NSNumber)?
+                .doubleValue ?? 600
+            let expiresIn = rawExpires.isFinite
+                ? min(max(rawExpires, 30), 3_600) : 600
             pollTask?.cancel()
             pollTask = Task { [weak self] in
-                await self?.pollForToken(interval: interval,
-                                         expiresIn: expiresIn)
+                await self?.pollForToken(
+                    interval: interval, expiresIn: expiresIn,
+                    attempt: attempt)
             }
         } catch {
             isConnecting = false
             lastError = (error as? LocalizedError)?.errorDescription
-                ?? error.localizedDescription
+                ?? SecretRedactor.scrub(error.localizedDescription)
         }
     }
 
+    private static func validatedActivationURL(
+        _ raw: String?) -> String? {
+        guard let raw,
+              let components = URLComponents(string: raw),
+              components.scheme?.lowercased() == "https",
+              let host = components.host?.lowercased(),
+              host == "trakt.tv" || host.hasSuffix(".trakt.tv")
+        else { return nil }
+        return raw
+    }
+
     func cancelConnect() {
+        connectGeneration += 1
         pollTask?.cancel()
         pollTask = nil
         isConnecting = false
@@ -511,8 +610,11 @@ final class TraktService: ObservableObject {
                 .localizedDescription
             return nil
         }
+        guard !isConnecting, !isConnected else { return nil }
         let verifier = Self.makeCodeVerifier()
         pkceVerifier = verifier
+        let state = Self.makeCodeVerifier()
+        pkceState = state
         var components = URLComponents(
             string: authBaseURL + "/oauth/authorize")
         components?.queryItems = [
@@ -522,7 +624,8 @@ final class TraktService: ObservableObject {
             URLQueryItem(name: "code_challenge",
                          value: Self.codeChallenge(for: verifier)),
             URLQueryItem(name: "code_challenge_method",
-                         value: "S256")
+                         value: "S256"),
+            URLQueryItem(name: "state", value: state)
         ]
         return components?.url
     }
@@ -530,7 +633,17 @@ final class TraktService: ObservableObject {
     /// Exchange an authorization code for tokens with the
     /// stored PKCE verifier. No client_secret is sent.
     func exchangeAuthorizationCode(_ code: String,
-                                   redirectURI: String) async {
+                                   redirectURI: String,
+                                   state: String? = nil) async {
+        // CSRF: when the redirect carries a state, it must be
+        // the one this sign-in generated.
+        if let state, state != pkceState {
+            lastError = TraktError.malformedResponse
+                .localizedDescription
+            return
+        }
+        guard !isConnecting, !isConnected,
+              !code.isEmpty, code.count <= 2_048 else { return }
         guard let clientID = KeychainStore.load(
             KeychainStore.Keys.traktClientID),
               let verifier = pkceVerifier else {
@@ -544,6 +657,7 @@ final class TraktService: ObservableObject {
         defer {
             isConnecting = false
             pkceVerifier = nil
+            pkceState = nil
         }
         do {
             let (data, status) = try await rawRequest(
@@ -564,7 +678,8 @@ final class TraktService: ObservableObject {
             await pullSync(force: true)
         } catch {
             lastError = (error as? LocalizedError)?
-                .errorDescription ?? error.localizedDescription
+                .errorDescription
+                ?? SecretRedactor.scrub(error.localizedDescription)
         }
     }
 
@@ -604,7 +719,8 @@ final class TraktService: ObservableObject {
             .replacingOccurrences(of: "=", with: "")
     }
 
-    private func pollForToken(interval: Double, expiresIn: Double) async {
+    private func pollForToken(interval: Double, expiresIn: Double,
+                              attempt: Int) async {
         guard let code = deviceCode,
               let clientID = KeychainStore.load(
                 KeychainStore.Keys.traktClientID) else { return }
@@ -613,7 +729,8 @@ final class TraktService: ObservableObject {
             KeychainStore.Keys.traktClientSecret)
         var wait = max(interval, 1)
         let deadline = Date().addingTimeInterval(expiresIn)
-        while !Task.isCancelled, Date() < deadline {
+        while !Task.isCancelled, attempt == connectGeneration,
+              Date() < deadline {
             try? await Task.sleep(
                 nanoseconds: UInt64(wait * 1_000_000_000))
             if Task.isCancelled { return }
@@ -629,6 +746,9 @@ final class TraktService: ObservableObject {
                     authorized: false, surfaceRateLimit: true)
                 switch status {
                 case 200:
+                    guard attempt == connectGeneration else {
+                        return
+                    }
                     try storeTokens(from: data)
                     sessionGeneration += 1
                     isConnected = true
@@ -646,7 +766,7 @@ final class TraktService: ObservableObject {
                 case 418:
                     throw TraktError.deviceCodeDenied
                 case 429:
-                    wait += 5           // slow down, per Trakt docs
+                    wait = min(wait + 5, 60)
                     continue
                 default:
                     throw TraktError.http(status)
@@ -658,7 +778,8 @@ final class TraktService: ObservableObject {
                 verificationURL = nil
                 deviceCode = nil
                 lastError = (error as? LocalizedError)?.errorDescription
-                    ?? error.localizedDescription
+                    ?? SecretRedactor.scrub(
+                        error.localizedDescription)
                 return
             }
         }
@@ -671,36 +792,75 @@ final class TraktService: ObservableObject {
         }
     }
 
+    /// Atomic-ish token swap: the previous trio is captured
+    /// and restored on any failure, so a half-written pair
+    /// (new access + old refresh, which Trakt rejects and
+    /// which strands the account) can never persist.
     private func storeTokens(from data: Data) throws {
         guard let json = try? JSONSerialization.jsonObject(with: data)
                 as? [String: Any],
-              let access = json["access_token"] as? String else {
-            throw TraktError.http(200)
+              let access = json["access_token"] as? String,
+              !access.isEmpty, access.count <= 4_096 else {
+            throw TraktError.malformedResponse
         }
-        guard KeychainStore.save(
-                access, for: KeychainStore.Keys.traktAccessToken)
-        else { throw TraktError.keychainWriteFailed }
-        if let refresh = json["refresh_token"] as? String {
+        let refresh = json["refresh_token"] as? String
+        if let refresh,
+           refresh.isEmpty || refresh.count > 4_096 {
+            throw TraktError.malformedResponse
+        }
+        let now = Date().timeIntervalSince1970
+        let rawCreated = (json["created_at"] as? NSNumber)?
+            .doubleValue ?? now
+        // Sanity-clamp timestamps: absurd created_at /
+        // expires_in overflowed into an infinite expiry.
+        let created = rawCreated.isFinite
+            && rawCreated > now - 86_400
+            && rawCreated < now + 3_600 ? rawCreated : now
+        let rawExpires = (json["expires_in"] as? NSNumber)?
+            .doubleValue ?? 7_776_000
+        let expiresIn = rawExpires.isFinite
+            ? min(max(rawExpires, 60), 31_536_000) : 7_776_000
+        let expiry = String(created + expiresIn)
+
+        let previousAccess = KeychainStore.load(
+            KeychainStore.Keys.traktAccessToken)
+        let previousRefresh = KeychainStore.load(
+            KeychainStore.Keys.traktRefreshToken)
+        let previousExpiry = KeychainStore.load(
+            KeychainStore.Keys.traktTokenExpiry)
+        func rollback() {
+            for (value, key) in [
+                (previousAccess, KeychainStore.Keys.traktAccessToken),
+                (previousRefresh, KeychainStore.Keys.traktRefreshToken),
+                (previousExpiry, KeychainStore.Keys.traktTokenExpiry)
+            ] {
+                if let value {
+                    KeychainStore.save(value, for: key)
+                } else {
+                    KeychainStore.delete(key)
+                }
+            }
+        }
+        // Refresh first, then expiry, access last: `isConnected`
+        // keys off the access token, so it flips only when
+        // the whole trio is in place.
+        if let refresh {
             guard KeychainStore.save(
                     refresh,
                     for: KeychainStore.Keys.traktRefreshToken)
             else {
-                // Access without its refresh token strands the
-                // account at expiry; fail the connect instead
-                // of claiming success.
-                KeychainStore.delete(
-                    KeychainStore.Keys.traktAccessToken)
+                rollback()
                 throw TraktError.keychainWriteFailed
             }
         }
-        let created = (json["created_at"] as? NSNumber)?.doubleValue
-            ?? Date().timeIntervalSince1970
-        let expiresIn = (json["expires_in"] as? NSNumber)?.doubleValue
-            ?? 7_776_000
         guard KeychainStore.save(
-                String(created + expiresIn),
-                for: KeychainStore.Keys.traktTokenExpiry)
-        else { throw TraktError.keychainWriteFailed }
+                expiry, for: KeychainStore.Keys.traktTokenExpiry),
+              KeychainStore.save(
+                access, for: KeychainStore.Keys.traktAccessToken)
+        else {
+            rollback()
+            throw TraktError.keychainWriteFailed
+        }
     }
 
     /// Refreshes the access token before expiry (5-minute
@@ -828,8 +988,12 @@ final class TraktService: ObservableObject {
             }
         }
         do {
-            let (data, response) = try await URLSession.shared.data(
-                for: request)
+            // Bounded: watched-history is megabytes, not
+            // gigabytes; a hostile/broken endpoint must not
+            // exhaust memory. Ephemeral session also keeps
+            // authorized responses out of any shared cache.
+            let (data, response) = try await BoundedHTTP.data(
+                for: request, limit: 32_000_000)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             if status == 429 {
                 // Respect the rate limit: stop calling Trakt for a
@@ -849,8 +1013,13 @@ final class TraktService: ObservableObject {
             return (data, status)
         } catch let error as TraktError {
             throw error
+        } catch BoundedHTTP.Failure.tooLarge {
+            throw TraktError.malformedResponse
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
-            throw TraktError.network(error.localizedDescription)
+            throw TraktError.network(SecretRedactor.scrub(
+                error.localizedDescription))
         }
     }
 
@@ -873,23 +1042,243 @@ final class TraktService: ObservableObject {
         if data.isEmpty { return [String: Any]() }
         // Watched-history payloads run to megabytes; parsing
         // them on the main actor froze the UI on every pull.
+        // A body that does not parse is an ERROR, never an
+        // empty result: empty watchlist/playback payloads are
+        // merged as "everything was removed remotely".
         let payload = data
-        return await Task.detached(priority: .userInitiated) {
-            (try? JSONSerialization.jsonObject(with: payload))
-                ?? [String: Any]()
+        let parsed: Any? = await Task.detached(
+            priority: .userInitiated) {
+            try? JSONSerialization.jsonObject(with: payload)
         }.value
+        guard let parsed else {
+            throw TraktError.malformedResponse
+        }
+        return parsed
     }
 
-    /// Run a Trakt mutation after all previously queued ones,
-    /// preserving call order (add-then-remove, start/pause/
-    /// stop) regardless of network timing.
-    private func enqueueMutation(
-        _ operation: @escaping @MainActor () async -> Void) {
-        let previous = mutationTask
-        mutationTask = Task { @MainActor in
-            await previous?.value
-            await operation()
+    /// Confirm a mutation actually landed. Remove endpoints
+    /// answer with deleted/not_found counts; a response
+    /// claiming neither (and not empty) did not confirm the
+    /// delete, so the outbox entry is kept for retry instead
+    /// of being dropped as done.
+    private func confirmMutation(path: String,
+                                 response: Any) throws {
+        guard path.hasSuffix("/remove") else { return }
+        guard let dict = response as? [String: Any] else {
+            throw TraktError.malformedResponse
         }
+        if dict.isEmpty { return }
+        func total(_ key: String) -> Int? {
+            guard let section = dict[key] as? [String: Any]
+            else { return nil }
+            return section.values.reduce(0) { sum, value in
+                if let number = value as? NSNumber {
+                    return sum + number.intValue
+                }
+                if let nested = value as? [String: Any] {
+                    return sum + nested.values.reduce(0) {
+                        $0 + (($1 as? NSNumber)?.intValue ?? 0)
+                    }
+                }
+                if let array = value as? [Any] {
+                    return sum + array.count
+                }
+                return sum
+            }
+        }
+        let deleted = total("deleted")
+        let notFound = total("not_found")
+        if deleted == nil, notFound == nil {
+            // Some remove responses use a different envelope;
+            // only an explicit error shape is a failure.
+            if dict["error"] != nil {
+                throw TraktError.malformedResponse
+            }
+            return
+        }
+        if (deleted ?? 0) + (notFound ?? 0) == 0 {
+            throw TraktError.malformedResponse
+        }
+    }
+
+    // MARK: Persistent mutation outbox
+    //
+    // Scrobble/history/watchlist/rating pushes used to be
+    // fire-and-forget: offline, rate-limited, or killed-app
+    // pushes were simply lost (an unmark that never landed
+    // resurrected on the next pull). Mutations now persist
+    // to a bounded outbox first, drain in order, and are
+    // removed only after Trakt confirms. Bodies contain ids
+    // and ratings only — never credentials. The outbox is
+    // cleared on disconnect so one account's queued pushes
+    // never land on the next account.
+
+    private struct OutboxEntry: Codable {
+        var id: String
+        var path: String
+        var bodyJSON: String
+        var profileID: String
+        var watchlistMetaID: String?
+        var watchlistAdded: Bool?
+        var createdAt: Double
+        var attempts: Int
+        /// Scrobble start/pause checkpoints may be evicted
+        /// under pressure; deletes/history/rating may not.
+        var droppable: Bool
+    }
+
+    private static let outboxKey = "wamda.trakt.outbox"
+    private static let outboxLimit = 200
+
+    private func loadOutbox() -> [OutboxEntry] {
+        guard let data = UserDefaults.standard.data(
+                forKey: Self.outboxKey),
+              data.count <= 512_000,
+              let entries = try? JSONDecoder().decode(
+                [OutboxEntry].self, from: data)
+        else { return [] }
+        return Array(entries.prefix(Self.outboxLimit))
+    }
+
+    private func saveOutbox(_ entries: [OutboxEntry]) {
+        if entries.isEmpty {
+            UserDefaults.standard.removeObject(
+                forKey: Self.outboxKey)
+            return
+        }
+        if let data = try? JSONEncoder().encode(
+                Array(entries.prefix(Self.outboxLimit))),
+           data.count <= 512_000 {
+            UserDefaults.standard.set(data, forKey: Self.outboxKey)
+        }
+    }
+
+    private func clearOutbox() {
+        UserDefaults.standard.removeObject(forKey: Self.outboxKey)
+    }
+
+    private func enqueueTraktMutation(
+        path: String, body: [String: Any], profileID: String,
+        watchlistMetaID: String? = nil,
+        watchlistAdded: Bool? = nil,
+        droppable: Bool = false) {
+        guard let bodyData = try? JSONSerialization.data(
+                withJSONObject: body),
+              let bodyJSON = String(data: bodyData,
+                                    encoding: .utf8),
+              bodyJSON.count <= 8_192 else {
+            lastError = TraktError.malformedRequest
+                .localizedDescription
+            return
+        }
+        var entries = loadOutbox()
+        // Collapse superseded droppable checkpoints for the
+        // same path+body identity is unsafe (progress moves),
+        // so only bound the queue: evict oldest droppable
+        // first, then oldest overall for non-droppable.
+        while entries.count >= Self.outboxLimit {
+            if let index = entries.firstIndex(
+                where: { $0.droppable }) {
+                entries.remove(at: index)
+            } else if droppable {
+                return
+            } else {
+                entries.removeFirst()
+            }
+        }
+        entries.append(OutboxEntry(
+            id: UUID().uuidString, path: path,
+            bodyJSON: bodyJSON, profileID: profileID,
+            watchlistMetaID: watchlistMetaID,
+            watchlistAdded: watchlistAdded,
+            createdAt: Date().timeIntervalSince1970,
+            attempts: 0, droppable: droppable))
+        saveOutbox(entries)
+        drainOutbox()
+    }
+
+    /// Drain queued mutations in order. Stops at the first
+    /// failure (order preserved) and retries on the next
+    /// pull/connect/auto-refresh tick.
+    func drainOutbox() {
+        guard isConnected, !outboxDraining else { return }
+        outboxDraining = true
+        let generation = sessionGeneration
+        mutationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.outboxDraining = false }
+            while generation == self.sessionGeneration {
+                var entries = self.loadOutbox()
+                guard let entry = entries.first else { return }
+                guard let body = (try? JSONSerialization
+                        .jsonObject(with: Data(
+                            entry.bodyJSON.utf8)))
+                        as? [String: Any] else {
+                    entries.removeFirst()
+                    self.saveOutbox(entries)
+                    continue
+                }
+                do {
+                    let response = try await self.authorizedJSON(
+                        method: "POST", path: entry.path,
+                        body: body)
+                    try self.confirmMutation(
+                        path: entry.path, response: response)
+                    guard generation == self.sessionGeneration
+                    else { return }
+                    entries = self.loadOutbox()
+                    entries.removeAll { $0.id == entry.id }
+                    self.saveOutbox(entries)
+                    if let metaID = entry.watchlistMetaID,
+                       let added = entry.watchlistAdded {
+                        self.store?.markWatchlistSynced(
+                            metaID: metaID, synced: added,
+                            profileID: entry.profileID)
+                    }
+                } catch {
+                    guard generation == self.sessionGeneration
+                    else { return }
+                    self.lastError = (error as? LocalizedError)?
+                        .errorDescription
+                        ?? SecretRedactor.scrub(
+                            error.localizedDescription)
+                    entries = self.loadOutbox()
+                    if let index = entries.firstIndex(
+                        where: { $0.id == entry.id }) {
+                        entries[index].attempts += 1
+                        // Poison entries (persistent 4xx /
+                        // unconfirmable deletes) must not
+                        // block every later mutation forever.
+                        let poison: Bool
+                        if case TraktError.http(let code) = error {
+                            poison = (400...499).contains(code)
+                                && code != 401 && code != 429
+                        } else if case TraktError
+                            .malformedResponse = error {
+                            poison = entries[index].attempts >= 5
+                        } else {
+                            poison = false
+                        }
+                        if poison
+                            || entries[index].attempts >= 20 {
+                            entries.remove(at: index)
+                            self.saveOutbox(entries)
+                            continue
+                        }
+                    }
+                    self.saveOutbox(entries)
+                    return
+                }
+            }
+        }
+    }
+
+    /// Kids isolation: the Trakt account belongs to the
+    /// adult; a kids profile neither pushes to nor pulls
+    /// from it.
+    private func isKidsProfile(_ profileID: String) -> Bool {
+        store?.profiles.first { $0.id == profileID }?
+            .isKidsProfile ?? false
     }
 
     // MARK: Scrobbling (internal engines)
@@ -908,6 +1297,8 @@ final class TraktService: ObservableObject {
         // now — a profile switch before the request lands must
         // not change whose playback gets scrobbled.
         guard let store, isConnected, !store.isGuestMode,
+              !isKidsProfile(store.activeProfileID),
+              progressPercent.isFinite,
               let settings = store.profileSettings(
                 id: store.activeProfileID),
               settings.traktSyncEnabled,
@@ -926,19 +1317,10 @@ final class TraktService: ObservableObject {
         formatter.dateFormat = "yyyy-MM-dd"
         formatter.locale = Locale(identifier: "en_US_POSIX")
         body["app_date"] = formatter.string(from: Date())
-        let generation = sessionGeneration
-        enqueueMutation { [weak self] in
-            guard let self,
-                  generation == self.sessionGeneration else { return }
-            do {
-                _ = try await self.authorizedJSON(
-                    method: "POST",
-                    path: "/scrobble/\(action.rawValue)", body: body)
-            } catch {
-                self.lastError = (error as? LocalizedError)?
-                    .errorDescription ?? error.localizedDescription
-            }
-        }
+        enqueueTraktMutation(
+            path: "/scrobble/\(action.rawValue)", body: body,
+            profileID: store.activeProfileID,
+            droppable: action != .stop)
     }
 
     /// Push a local watched mark/unmark to Trakt history.
@@ -949,6 +1331,7 @@ final class TraktService: ObservableObject {
     func pushWatched(identity: TraktIdentity?,
                      watched: Bool = true) {
         guard let store, isConnected, !store.isGuestMode,
+              !isKidsProfile(store.activeProfileID),
               let settings = store.profileSettings(
                 id: store.activeProfileID),
               settings.traktSyncEnabled,
@@ -973,18 +1356,9 @@ final class TraktService: ObservableObject {
             ]]]
         }
         let path = watched ? "/sync/history" : "/sync/history/remove"
-        let generation = sessionGeneration
-        enqueueMutation { [weak self] in
-            guard let self,
-                  generation == self.sessionGeneration else { return }
-            do {
-                _ = try await self.authorizedJSON(
-                    method: "POST", path: path, body: body)
-            } catch {
-                self.lastError = (error as? LocalizedError)?
-                    .errorDescription ?? error.localizedDescription
-            }
-        }
+        enqueueTraktMutation(
+            path: path, body: body,
+            profileID: store.activeProfileID)
     }
 
     private var lastSkippedNoteAt: Date = .distantPast
@@ -1012,6 +1386,7 @@ final class TraktService: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 300_000_000_000)
                 if Task.isCancelled { return }
+                self?.drainOutbox()
                 await self?.pullSync()
             }
         }
@@ -1041,8 +1416,10 @@ final class TraktService: ObservableObject {
         // merged into whichever profile was active on arrival,
         // leaking one profile's Trakt state into another.
         let profileID = store.activeProfileID
-        guard let settings = store.profileSettings(id: profileID)
+        guard !isKidsProfile(profileID),
+              let settings = store.profileSettings(id: profileID)
         else { return }
+        drainOutbox()
         guard settings.traktSyncEnabled,
               settings.traktPullEnabled else {
             if force {
@@ -1068,21 +1445,43 @@ final class TraktService: ObservableObject {
                 method: "GET", path: "/sync/watched/movies")
             let watchedShows = try await authorizedJSON(
                 method: "GET", path: "/sync/watched/shows")
+            // Validate ALL shapes before merging anything: a
+            // malformed payload merged as "empty" deletes
+            // synced state, and a partial merge leaves the
+            // profile half-updated with a fresh sync stamp.
+            guard let playbackList = playback
+                    as? [[String: Any]],
+                  let movieList = watchedMovies
+                    as? [[String: Any]],
+                  let showList = watchedShows
+                    as? [[String: Any]] else {
+                throw TraktError.malformedResponse
+            }
             guard generation == sessionGeneration else {
                 isSyncing = false
                 return
             }
             store.applyTraktPull(
-                playback: playback as? [[String: Any]] ?? [],
-                watchedMovies: watchedMovies as? [[String: Any]] ?? [],
-                watchedShows: watchedShows as? [[String: Any]] ?? [],
+                playback: Array(playbackList.prefix(500)),
+                watchedMovies: Array(movieList.prefix(10_000)),
+                watchedShows: Array(showList.prefix(5_000)),
                 profileID: profileID)
-            await pullWatchlist(profileID: profileID,
-                                generation: generation)
-            await pullRatings(profileID: profileID,
-                              generation: generation)
+            let watchlistOK = await pullWatchlist(
+                profileID: profileID, generation: generation)
+            let ratingsOK = await pullRatings(
+                profileID: profileID, generation: generation)
             guard generation == sessionGeneration else {
                 isSyncing = false
+                return
+            }
+            guard watchlistOK, ratingsOK else {
+                // Partial pull: keep the error visible and do
+                // not stamp a successful sync.
+                isSyncing = false
+                if pendingForcePull {
+                    pendingForcePull = false
+                    await pullSync(force: true)
+                }
                 return
             }
             lastPullAt = Date()
@@ -1095,7 +1494,7 @@ final class TraktService: ObservableObject {
             lastError = nil
         } catch {
             lastError = (error as? LocalizedError)?.errorDescription
-                ?? error.localizedDescription
+                ?? SecretRedactor.scrub(error.localizedDescription)
         }
         isSyncing = false
         if pendingForcePull {
@@ -1183,6 +1582,7 @@ extension TraktService {
         else { return false }
         return settings.traktSyncEnabled
             && settings.traktWatchlistEnabled
+            && !isKidsProfile(profileID)
     }
 
     /// Push one watchlist add/remove immediately (automatic
@@ -1206,42 +1606,38 @@ extension TraktService {
         }
         let path = added
             ? "/sync/watchlist" : "/sync/watchlist/remove"
-        let generation = sessionGeneration
-        enqueueMutation { [weak self] in
-            guard let self,
-                  generation == self.sessionGeneration else { return }
-            do {
-                _ = try await self.authorizedJSON(
-                    method: "POST", path: path,
-                    body: identity.watchlistBody)
-                self.store?.markWatchlistSynced(
-                    metaID: identity.localMetaID, synced: added,
-                    profileID: profileID)
-            } catch {
-                self.lastError = (error as? LocalizedError)?
-                    .errorDescription ?? error.localizedDescription
-            }
-        }
+        enqueueTraktMutation(
+            path: path, body: identity.watchlistBody,
+            profileID: profileID,
+            watchlistMetaID: identity.localMetaID,
+            watchlistAdded: added)
     }
 
     /// Pull the Trakt watchlist and merge both ways. Called from
     /// pullSync so it rides the same automatic triggers.
+    @discardableResult
     func pullWatchlist(profileID: String? = nil,
-                       generation: Int? = nil) async {
-        guard let store else { return }
+                       generation: Int? = nil) async -> Bool {
+        guard let store else { return false }
         let profileID = profileID ?? store.activeProfileID
         let generation = generation ?? sessionGeneration
         guard watchlistSyncAllowed(profileID: profileID) else {
-            return
+            return true
         }
         do {
             let movies = try await authorizedJSON(
                 method: "GET", path: "/sync/watchlist/movies")
             let shows = try await authorizedJSON(
                 method: "GET", path: "/sync/watchlist/shows")
+            // Both must be arrays before merging: merging a
+            // malformed-as-empty watchlist deletes every
+            // previously synced item locally.
+            guard let movieList = movies as? [[String: Any]],
+                  let showList = shows as? [[String: Any]]
+            else { throw TraktError.malformedResponse }
             var remote: [MediaCollection.Item] = []
             var aliases: [String: [String]] = [:]
-            for entry in movies as? [[String: Any]] ?? [] {
+            for entry in movieList.prefix(2_000) {
                 if let item = Self.watchlistItem(
                     entry["movie"] as? [String: Any], type: "movie") {
                     remote.append(item)
@@ -1253,7 +1649,7 @@ extension TraktService {
                     }
                 }
             }
-            for entry in shows as? [[String: Any]] ?? [] {
+            for entry in showList.prefix(2_000) {
                 if let item = Self.watchlistItem(
                     entry["show"] as? [String: Any], type: "series") {
                     remote.append(item)
@@ -1265,20 +1661,24 @@ extension TraktService {
                     }
                 }
             }
-            guard generation == sessionGeneration else { return }
+            guard generation == sessionGeneration else {
+                return false
+            }
             let unsyncedLocal = store.applyTraktWatchlist(
                 remote: remote, aliases: aliases,
                 profileID: profileID)
             // Local additions Trakt has not seen yet go up now,
             // still attributed to the originating profile.
-            for item in unsyncedLocal {
+            for item in unsyncedLocal.prefix(500) {
                 pushWatchlistChange(metaID: item.metaID,
                                     type: item.type, added: true,
                                     profileID: profileID)
             }
+            return true
         } catch {
             lastError = (error as? LocalizedError)?.errorDescription
-                ?? error.localizedDescription
+                ?? SecretRedactor.scrub(error.localizedDescription)
+            return false
         }
     }
 
@@ -1299,13 +1699,24 @@ extension TraktService {
         }
         return MediaCollection.Item(
             metaID: metaID, type: type,
-            name: object["title"] as? String ?? metaID, poster: nil)
+            name: String(
+                (object["title"] as? String ?? metaID).prefix(300)),
+            poster: nil)
     }
 
     /// Upcoming episodes/movies from the user's Trakt calendar
     /// (next `days` days). Empty when not connected.
     func fetchCalendar(days: Int = 14) async -> [TraktCalendarEntry] {
-        guard isConnected else { return [] }
+        await fetchCalendarResult(days: days).entries
+    }
+
+    /// Calendar with the error from THIS load, so callers do
+    /// not have to diff `lastError` (a repeated identical
+    /// error was invisible, and an unrelated error could be
+    /// misattributed to the calendar).
+    func fetchCalendarResult(days: Int = 14) async
+        -> (entries: [TraktCalendarEntry], error: String?) {
+        guard isConnected else { return ([], nil) }
         let days = min(max(days, 1), 33)
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
@@ -1316,7 +1727,9 @@ extension TraktService {
             let shows = try await authorizedJSON(
                 method: "GET",
                 path: "/calendars/my/shows/\(start)/\(days)?extended=full")
-            for entry in shows as? [[String: Any]] ?? [] {
+            guard let showList = shows as? [[String: Any]]
+            else { throw TraktError.malformedResponse }
+            for entry in showList.prefix(500) {
                 guard let show = entry["show"] as? [String: Any],
                       let ids = show["ids"] as? [String: Any],
                       let metaID = Self.metaID(fromIDs: ids),
@@ -1326,20 +1739,27 @@ extension TraktService {
                 let episode = entry["episode"] as? [String: Any] ?? [:]
                 let season = (episode["season"] as? NSNumber)?.intValue
                 let number = (episode["number"] as? NSNumber)?.intValue
-                var label = episode["title"] as? String ?? ""
-                if let season, let number {
+                var label = String(
+                    (episode["title"] as? String ?? "").prefix(160))
+                if let season, let number,
+                   (0...100).contains(season),
+                   (1...10_000).contains(number) {
                     label = "S\(season) E\(number)"
                         + (label.isEmpty ? "" : " — \(label)")
                 }
                 entries.append(TraktCalendarEntry(
                     metaID: metaID, type: "series",
-                    showName: show["title"] as? String ?? metaID,
+                    showName: String(
+                        (show["title"] as? String ?? metaID)
+                            .prefix(200)),
                     episodeLabel: label, airDate: airDate))
             }
             let movies = try await authorizedJSON(
                 method: "GET",
                 path: "/calendars/my/movies/\(start)/\(days)?extended=full")
-            for entry in movies as? [[String: Any]] ?? [] {
+            guard let movieList = movies as? [[String: Any]]
+            else { throw TraktError.malformedResponse }
+            for entry in movieList.prefix(500) {
                 guard let movie = entry["movie"] as? [String: Any],
                       let ids = movie["ids"] as? [String: Any],
                       let metaID = Self.metaID(fromIDs: ids),
@@ -1348,21 +1768,36 @@ extension TraktService {
                 else { continue }
                 entries.append(TraktCalendarEntry(
                     metaID: metaID, type: "movie",
-                    showName: movie["title"] as? String ?? metaID,
+                    showName: String(
+                        (movie["title"] as? String ?? metaID)
+                            .prefix(200)),
                     episodeLabel: "", airDate: airDate))
             }
+            // Dedupe identical entries, soonest first, capped.
+            var seen = Set<String>()
+            let unique = entries.filter {
+                seen.insert($0.id).inserted
+            }
+            return (Array(unique.sorted {
+                $0.airDate < $1.airDate
+            }.prefix(500)), nil)
         } catch {
-            lastError = (error as? LocalizedError)?.errorDescription
-                ?? error.localizedDescription
+            let message = (error as? LocalizedError)?
+                .errorDescription
+                ?? SecretRedactor.scrub(error.localizedDescription)
+            lastError = message
+            return ([], message)
         }
-        return entries.sorted { $0.airDate < $1.airDate }
     }
 
     /// Trakt recommendations (movies + shows). Posters are not part of
     /// the Trakt payload; the UI resolves them via add-on meta lookup.
     func fetchRecommendations(limit: Int = 20)
         async -> [TraktRecommendation] {
-        guard isConnected else { return [] }
+        guard isConnected,
+              let store,
+              !isKidsProfile(store.activeProfileID)
+        else { return [] }
         let limit = min(max(limit, 1), 100)
         var result: [TraktRecommendation] = []
         do {
@@ -1370,7 +1805,9 @@ extension TraktService {
                 method: "GET",
                 path: "/recommendations/movies?limit=\(limit)"
                     + "&ignore_collected=false&extended=full")
-            for object in movies as? [[String: Any]] ?? [] {
+            guard let movieList = movies as? [[String: Any]]
+            else { throw TraktError.malformedResponse }
+            for object in movieList.prefix(limit) {
                 if let rec = Self.recommendation(object, type: "movie") {
                     result.append(rec)
                 }
@@ -1379,16 +1816,19 @@ extension TraktService {
                 method: "GET",
                 path: "/recommendations/shows?limit=\(limit)"
                     + "&ignore_collected=false&extended=full")
-            for object in shows as? [[String: Any]] ?? [] {
+            guard let showList = shows as? [[String: Any]]
+            else { throw TraktError.malformedResponse }
+            for object in showList.prefix(limit) {
                 if let rec = Self.recommendation(object, type: "series") {
                     result.append(rec)
                 }
             }
         } catch {
             lastError = (error as? LocalizedError)?.errorDescription
-                ?? error.localizedDescription
+                ?? SecretRedactor.scrub(error.localizedDescription)
         }
-        return result
+        var seen = Set<String>()
+        return result.filter { seen.insert($0.id).inserted }
     }
 
     private static func recommendation(_ object: [String: Any],
@@ -1396,19 +1836,30 @@ extension TraktService {
         -> TraktRecommendation? {
         guard let ids = object["ids"] as? [String: Any],
               let metaID = metaID(fromIDs: ids) else { return nil }
+        let year = (object["year"] as? NSNumber)?.intValue
+        let runtime = (object["runtime"] as? NSNumber)?.intValue
         return TraktRecommendation(
             metaID: metaID,
             type: type,
-            name: object["title"] as? String ?? metaID,
-            year: (object["year"] as? NSNumber)?.intValue,
-            overview: object["overview"] as? String,
-            genres: object["genres"] as? [String] ?? [],
-            runtimeMinutes: (object["runtime"] as? NSNumber)?.intValue)
+            name: String(
+                (object["title"] as? String ?? metaID).prefix(300)),
+            year: year.flatMap {
+                (1880...2100).contains($0) ? $0 : nil
+            },
+            overview: (object["overview"] as? String)
+                .map { String($0.prefix(2_000)) },
+            genres: Array((object["genres"] as? [String] ?? [])
+                .prefix(12).map { String($0.prefix(60)) }),
+            runtimeMinutes: runtime.flatMap {
+                (1...1_440).contains($0) ? $0 : nil
+            })
     }
 
     /// Lifetime Trakt stats for the signed-in user.
     func fetchStats() async -> TraktStatsSummary? {
-        guard isConnected else { return nil }
+        guard isConnected, let store,
+              !isKidsProfile(store.activeProfileID)
+        else { return nil }
         do {
             let json = try await authorizedJSON(
                 method: "GET", path: "/users/me/stats")
@@ -1417,7 +1868,8 @@ extension TraktService {
                 dict[name] as? [String: Any] ?? [:]
             }
             func int(_ dict: [String: Any], _ key: String) -> Int {
-                (dict[key] as? NSNumber)?.intValue ?? 0
+                min(max((dict[key] as? NSNumber)?.intValue ?? 0,
+                        0), 100_000_000)
             }
             return TraktStatsSummary(
                 moviesWatched: int(section("movies"), "watched"),
@@ -1427,7 +1879,7 @@ extension TraktService {
                 showsWatched: int(section("shows"), "watched"))
         } catch {
             lastError = (error as? LocalizedError)?.errorDescription
-                ?? error.localizedDescription
+                ?? SecretRedactor.scrub(error.localizedDescription)
             return nil
         }
     }
@@ -1442,7 +1894,7 @@ extension TraktService {
             result.append(imdb)
         }
         if let tmdb = (ids["tmdb"] as? NSNumber)?.intValue,
-           tmdb > 0 {
+           (1...999_999_999).contains(tmdb) {
             result.append("tmdb:\(tmdb)")
         }
         return result
@@ -1454,7 +1906,7 @@ extension TraktService {
             return imdb
         }
         if let tmdb = (ids["tmdb"] as? NSNumber)?.intValue,
-           tmdb > 0 {
+           (1...999_999_999).contains(tmdb) {
             return "tmdb:\(tmdb)"
         }
         return nil
@@ -1470,6 +1922,8 @@ extension TraktService {
         let day = DateFormatter()
         day.dateFormat = "yyyy-MM-dd"
         day.locale = Locale(identifier: "en_US_POSIX")
+        // Date-only = local calendar day, not UTC midnight.
+        day.timeZone = TimeZone.current
         return day.date(from: text)
     }
 }
@@ -1494,7 +1948,8 @@ extension TraktService {
                 method: "GET", path: path),
               let dict = json as? [String: Any],
               let rating = (dict["rating"] as? NSNumber)?.doubleValue,
-              rating > 0 else { return nil }
+              rating.isFinite, rating > 0, rating <= 10
+        else { return nil }
         // Trakt rating is 0-10; display as percent.
         return rating * 10
     }
@@ -1510,6 +1965,7 @@ extension TraktService {
                             stars: Int?,
                             profileID: String? = nil) {
         guard let store, isConnected, !store.isGuestMode,
+              !isKidsProfile(profileID ?? store.activeProfileID),
               let settings = store.profileSettings(
                 id: profileID ?? store.activeProfileID),
               settings.traktSyncEnabled else { return }
@@ -1527,30 +1983,23 @@ extension TraktService {
         // endpoint and the rating silently survived.
         let path = stars == nil
             ? "/sync/ratings/remove" : "/sync/ratings"
-        let generation = sessionGeneration
-        enqueueMutation { [weak self] in
-            guard let self,
-                  generation == self.sessionGeneration else { return }
-            do {
-                _ = try await self.authorizedJSON(
-                    method: "POST", path: path, body: body)
-            } catch {
-                self.lastError = (error as? LocalizedError)?
-                    .errorDescription ?? error.localizedDescription
-            }
-        }
+        enqueueTraktMutation(
+            path: path, body: body,
+            profileID: profileID ?? store.activeProfileID)
     }
 
     /// Pull personal ratings; remote wins for known titles, local-
     /// only ratings are pushed up (with type from local collections;
     /// unknown-type ratings stay local until the title is opened).
+    @discardableResult
     func pullRatings(profileID: String? = nil,
-                     generation: Int? = nil) async {
+                     generation: Int? = nil) async -> Bool {
         guard let store, isConnected, !store.isGuestMode else {
-            return
+            return false
         }
         let profileID = profileID ?? store.activeProfileID
         let generation = generation ?? sessionGeneration
+        guard !isKidsProfile(profileID) else { return true }
         do {
             var remote: [(metaID: String, type: String,
                           stars: Int, aliases: [String])] = []
@@ -1559,7 +2008,10 @@ extension TraktService {
                 ("/sync/ratings/shows", "series")] {
                 let raw = try await authorizedJSON(
                     method: "GET", path: path)
-                for entry in raw as? [[String: Any]] ?? [] {
+                guard let list = raw as? [[String: Any]] else {
+                    throw TraktError.malformedResponse
+                }
+                for entry in list.prefix(5_000) {
                     guard let rating = (entry["rating"] as? NSNumber)?
                             .intValue, (1...10).contains(rating)
                     else { continue }
@@ -1577,10 +2029,12 @@ extension TraktService {
                         aliases: Array(spellings.dropFirst())))
                 }
             }
-            guard generation == sessionGeneration else { return }
+            guard generation == sessionGeneration else {
+                return false
+            }
             let localOnly = store.applyTraktRatings(
                 remote: remote, profileID: profileID)
-            for (metaID, stars) in localOnly {
+            for (metaID, stars) in localOnly.prefix(500) {
                 guard let type = store.knownType(
                         metaID: metaID, profileID: profileID)
                 else { continue }
@@ -1588,9 +2042,11 @@ extension TraktService {
                                    stars: stars,
                                    profileID: profileID)
             }
+            return true
         } catch {
             lastError = (error as? LocalizedError)?.errorDescription
-                ?? error.localizedDescription
+                ?? SecretRedactor.scrub(error.localizedDescription)
+            return false
         }
     }
 }

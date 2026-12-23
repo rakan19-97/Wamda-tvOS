@@ -20,17 +20,22 @@ final class TopShelfProvider: TVTopShelfContentProvider {
         // (it drops or mis-renders the whole section), so guard
         // again here in case of an older shared payload.
         var seenIdentifiers = Set<String>()
-        let shelfItems: [TVTopShelfSectionedItem] = items.compactMap {
+        let shelfItems: [TVTopShelfSectionedItem] =
+            items.prefix(TopShelfShared.maxItems).compactMap {
             item in
             guard seenIdentifiers.insert(item.id).inserted,
                   let url = item.deepLinkURL else { return nil }
             let shelfItem = TVTopShelfSectionedItem(identifier: item.id)
-            shelfItem.title = item.name
+            shelfItem.title = String(
+                item.name.prefix(TopShelfShared.maxNameLength))
             shelfItem.imageShape = .poster
             if let poster = item.poster,
+               poster.count <= TopShelfShared.maxPosterLength,
                let imageURL = URL(string: poster),
                imageURL.scheme == "https"
-                    || imageURL.scheme == "http" {
+                    || imageURL.scheme == "http",
+               imageURL.host?.isEmpty == false,
+               imageURL.user == nil, imageURL.password == nil {
                 shelfItem.setImageURL(imageURL, for: .screenScale1x)
                 shelfItem.setImageURL(imageURL, for: .screenScale2x)
             }

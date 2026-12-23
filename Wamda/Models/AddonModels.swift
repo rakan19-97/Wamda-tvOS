@@ -59,12 +59,20 @@ struct AddonResource: Codable, Hashable {
     /// "film") and prefix case varies, so both compare loosely —
     /// an exact match silently skipped add-ons Stremio queries.
     func matches(type: String, id: String) -> Bool {
-        if let types, !types.isEmpty,
-           !types.contains(where: {
+        let declaredTypes = (types ?? []).filter {
+            !$0.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+        if !declaredTypes.isEmpty,
+           !declaredTypes.contains(where: {
                Self.typesMatch($0, type)
            }) { return false }
-        if let idPrefixes, !idPrefixes.isEmpty,
-           !idPrefixes.contains(where: {
+        // An empty prefix matches every id (hasPrefix("") is
+        // always true), silently un-restricting the resource.
+        let declaredPrefixes = (idPrefixes ?? []).filter {
+            !$0.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+        if !declaredPrefixes.isEmpty,
+           !declaredPrefixes.contains(where: {
                id.lowercased().hasPrefix($0.lowercased())
            }) { return false }
         return true
@@ -241,7 +249,11 @@ struct InstalledAddon: Codable, Identifiable, Hashable {
     /// separately (`urlQuery`) and AddonClient re-attaches it
     /// at the END of each resource URL.
     var baseURL: String {
-        var url = manifestURL
+        var url = manifestURL.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if let fragmentStart = url.firstIndex(of: "#") {
+            url = String(url[..<fragmentStart])
+        }
         if let queryStart = url.firstIndex(of: "?") {
             url = String(url[..<queryStart])
         }
@@ -257,10 +269,15 @@ struct InstalledAddon: Codable, Identifiable, Hashable {
     /// Query string carried by the manifest URL, if any
     /// (without the leading "?").
     var urlQuery: String? {
-        guard let queryStart = manifestURL.firstIndex(of: "?")
+        let trimmed = manifestURL.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard let queryStart = trimmed.firstIndex(of: "?")
         else { return nil }
-        let query = String(
-            manifestURL[manifestURL.index(after: queryStart)...])
+        var query = String(
+            trimmed[trimmed.index(after: queryStart)...])
+        if let fragmentStart = query.firstIndex(of: "#") {
+            query = String(query[..<fragmentStart])
+        }
         return query.isEmpty ? nil : query
     }
 }
@@ -534,8 +551,14 @@ struct AddonStream: Codable, Identifiable, Hashable {
     /// Only direct-URL streams play as-is. Hash-only streams need
     /// Debrid resolution first (no torrent engine in Wamda).
     var isPlayable: Bool {
-        guard let url, let parsed = URL(string: url) else { return false }
-        return parsed.scheme == "http" || parsed.scheme == "https"
+        guard let url,
+              let parsed = URL(string: url.trimmingCharacters(
+                  in: .whitespacesAndNewlines)),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = parsed.host, !host.isEmpty
+        else { return false }
+        return true
     }
 
     /// Torrent stream a configured Debrid provider can turn into a
@@ -591,35 +614,80 @@ struct AddonSubtitle: Codable, Identifiable, Hashable {
 
 // MARK: - Response envelopes
 
+// Missing/null result keys decode as empty (never throw): an
+// add-on answering `{}` or `{"metas": null}` for an empty
+// catalog used to surface as a hard "bad response" error.
+// `results`/`items` alternates cover non-spec add-ons.
 struct CatalogResponse: Decodable {
     var metas: [MetaPreview]
-    private enum CodingKeys: String, CodingKey { case metas }
+    private enum CodingKeys: String, CodingKey {
+        case metas, results, items
+    }
     init(from decoder: Decoder) throws {
+        if let list = try? LossyArray<MetaPreview>(from: decoder) {
+            metas = list.elements
+            return
+        }
         let c = try decoder.container(keyedBy: CodingKeys.self)
         metas = c.tolerantLossy([MetaPreview].self, forKey: .metas)
+        if metas.isEmpty {
+            metas = c.tolerantLossy([MetaPreview].self,
+                                    forKey: .results)
+        }
+        if metas.isEmpty {
+            metas = c.tolerantLossy([MetaPreview].self,
+                                    forKey: .items)
+        }
     }
 }
 
-struct MetaResponse: Codable {
+struct MetaResponse: Decodable {
     var meta: MetaDetail
+    private enum CodingKeys: String, CodingKey { case meta, result }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // Missing/null meta -> empty detail; AddonClient treats
+        // id-less+name-less as no answer instead of an error.
+        meta = c.tolerantOptional(MetaDetail.self, forKey: .meta)
+            ?? c.tolerantOptional(MetaDetail.self, forKey: .result)
+            ?? MetaDetail(id: "", type: "movie", name: "")
+    }
 }
 
 struct StreamResponse: Decodable {
     var streams: [AddonStream]
-    private enum CodingKeys: String, CodingKey { case streams }
+    private enum CodingKeys: String, CodingKey { case streams, results }
     init(from decoder: Decoder) throws {
+        if let list = try? LossyArray<AddonStream>(from: decoder) {
+            streams = list.elements
+            return
+        }
         let c = try decoder.container(keyedBy: CodingKeys.self)
         streams = c.tolerantLossy([AddonStream].self, forKey: .streams)
+        if streams.isEmpty {
+            streams = c.tolerantLossy([AddonStream].self,
+                                      forKey: .results)
+        }
     }
 }
 
 struct SubtitlesResponse: Decodable {
     var subtitles: [AddonSubtitle]
-    private enum CodingKeys: String, CodingKey { case subtitles }
+    private enum CodingKeys: String, CodingKey {
+        case subtitles, results
+    }
     init(from decoder: Decoder) throws {
+        if let list = try? LossyArray<AddonSubtitle>(from: decoder) {
+            subtitles = list.elements
+            return
+        }
         let c = try decoder.container(keyedBy: CodingKeys.self)
         subtitles = c.tolerantLossy([AddonSubtitle].self,
                                     forKey: .subtitles)
+        if subtitles.isEmpty {
+            subtitles = c.tolerantLossy([AddonSubtitle].self,
+                                        forKey: .results)
+        }
     }
 }
 
@@ -629,16 +697,50 @@ struct FlexibleStringList: Codable, Hashable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
-        if let strings = try? c.decode([String].self) {
-            values = strings
+        if let single = try? c.decode(String.self) {
+            values = single.isEmpty ? [] : [single]
             return
         }
-        struct Named: Decodable { var name: String? }
-        if let objects = try? c.decode([Named].self) {
-            values = objects.compactMap { $0.name }
+        // Element-wise: one numeric/object element must not
+        // drop the whole list (genres/options/cast). Each
+        // element decodes exactly once into Element, whose
+        // init never throws, so the container always advances
+        // by one (a failed speculative decode might not).
+        if let list = try? LossyArray<Element>(from: decoder) {
+            values = Array(list.elements.compactMap(\.text)
+                .prefix(500))
             return
         }
         values = []
+    }
+
+    private struct Element: Decodable {
+        var text: String?
+        private enum CodingKeys: String, CodingKey { case name }
+        init(from decoder: Decoder) throws {
+            if let single = try? decoder.singleValueContainer() {
+                if let value = try? single.decode(String.self) {
+                    text = value.isEmpty ? nil : value
+                    return
+                }
+                if let number = try? single.decode(Double.self),
+                   number.isFinite {
+                    text = number == number.rounded()
+                        && abs(number) < 9.0e15
+                        ? String(Int(number)) : String(number)
+                    return
+                }
+            }
+            if let keyed = try? decoder.container(
+                    keyedBy: CodingKeys.self),
+               let name = keyed.tolerantOptional(
+                    String.self, forKey: .name),
+               !name.isEmpty {
+                text = name
+                return
+            }
+            text = nil
+        }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -692,6 +794,17 @@ struct MetaCastCredit: Codable, Hashable, Identifiable {
                 case name, profile, image, photo
                 case profilePath = "profile_path"
             }
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(
+                    keyedBy: CodingKeys.self)
+                name = c.tolerantOptional(String.self, forKey: .name)
+                profilePath = c.tolerantOptional(
+                    String.self, forKey: .profilePath)
+                profile = c.tolerantOptional(String.self,
+                                             forKey: .profile)
+                image = c.tolerantOptional(String.self, forKey: .image)
+                photo = c.tolerantOptional(String.self, forKey: .photo)
+            }
         }
 
         enum CodingKeys: String, CodingKey {
@@ -704,6 +817,42 @@ struct MetaCastCredit: Codable, Hashable, Identifiable {
             case imageURL = "image_url"
             case avatarURL = "avatar_url"
             case photoURL = "photo_url"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            name = c.tolerantOptional(String.self, forKey: .name)
+            character = c.tolerantOptional(String.self,
+                                           forKey: .character)
+            characterName = c.tolerantOptional(
+                String.self, forKey: .characterName)
+            role = c.tolerantOptional(String.self, forKey: .role)
+            job = c.tolerantOptional(String.self, forKey: .job)
+            photo = c.tolerantOptional(String.self, forKey: .photo)
+            profilePath = c.tolerantOptional(String.self,
+                                             forKey: .profilePath)
+            profile = c.tolerantOptional(String.self,
+                                         forKey: .profile)
+            profileURL = c.tolerantOptional(String.self,
+                                            forKey: .profileURL)
+            image = c.tolerantOptional(String.self, forKey: .image)
+            imageURL = c.tolerantOptional(String.self,
+                                          forKey: .imageURL)
+            picture = c.tolerantOptional(String.self,
+                                         forKey: .picture)
+            img = c.tolerantOptional(String.self, forKey: .img)
+            thumbnail = c.tolerantOptional(String.self,
+                                           forKey: .thumbnail)
+            headshot = c.tolerantOptional(String.self,
+                                          forKey: .headshot)
+            avatar = c.tolerantOptional(String.self, forKey: .avatar)
+            avatarURL = c.tolerantOptional(String.self,
+                                           forKey: .avatarURL)
+            poster = c.tolerantOptional(String.self, forKey: .poster)
+            photoURL = c.tolerantOptional(String.self,
+                                          forKey: .photoURL)
+            person = c.tolerantOptional(RawPerson.self,
+                                        forKey: .person)
         }
 
         var resolvedName: String? { name ?? person?.name }
@@ -729,13 +878,42 @@ struct MetaCastCredit: Codable, Hashable, Identifiable {
     private struct RawLink: Decodable {
         var name: String?
         var category: String?
+        private enum CodingKeys: String, CodingKey {
+            case name, category
+        }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            name = c.tolerantOptional(String.self, forKey: .name)
+            category = c.tolerantOptional(String.self,
+                                          forKey: .category)
+        }
     }
 
+    // Lossy per list: one bad list (or element) must not drop
+    // the whole credits container and every photo with it.
     private struct RawCredits: Decodable {
         var cast: [RawCredit]?
         var crew: [RawCredit]?
         var actors: [RawCredit]?
         var directors: [RawCredit]?
+        private enum CodingKeys: String, CodingKey {
+            case cast, crew, actors, directors
+        }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            cast = c.contains(.cast)
+                ? c.tolerantLossy([RawCredit].self, forKey: .cast)
+                : nil
+            crew = c.contains(.crew)
+                ? c.tolerantLossy([RawCredit].self, forKey: .crew)
+                : nil
+            actors = c.contains(.actors)
+                ? c.tolerantLossy([RawCredit].self, forKey: .actors)
+                : nil
+            directors = c.contains(.directors)
+                ? c.tolerantLossy([RawCredit].self,
+                                  forKey: .directors) : nil
+        }
     }
 
     private struct RawAppExtras: Decodable {
@@ -743,6 +921,24 @@ struct MetaCastCredit: Codable, Hashable, Identifiable {
         var actors: [RawCredit]?
         var directors: [RawCredit]?
         var director: [RawCredit]?
+        private enum CodingKeys: String, CodingKey {
+            case cast, actors, directors, director
+        }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            cast = c.contains(.cast)
+                ? c.tolerantLossy([RawCredit].self, forKey: .cast)
+                : nil
+            actors = c.contains(.actors)
+                ? c.tolerantLossy([RawCredit].self, forKey: .actors)
+                : nil
+            directors = c.contains(.directors)
+                ? c.tolerantLossy([RawCredit].self,
+                                  forKey: .directors) : nil
+            director = c.contains(.director)
+                ? c.tolerantLossy([RawCredit].self,
+                                  forKey: .director) : nil
+        }
     }
 
     /// Merge every credit container in a meta payload, richest
@@ -779,9 +975,13 @@ struct MetaCastCredit: Codable, Hashable, Identifiable {
                 ordered.append(credit)
             }
         }
-        // Our own persisted form first (round-trip).
+        // Our own persisted form first (round-trip). Every
+        // source is capped: the membership scans below are
+        // O(n^2), so an unbounded credit list (thousands of
+        // crew rows) froze meta decoding.
         for credit in c.tolerantLossy([MetaCastCredit].self,
-                                      forKey: .castCredits) {
+                                      forKey: .castCredits)
+            .prefix(300) {
             if !ordered.contains(where: {
                 $0.name == credit.name
                     && $0.isDirector == credit.isDirector
@@ -791,41 +991,42 @@ struct MetaCastCredit: Codable, Hashable, Identifiable {
         }
         if let extras = c.tolerantOptional(RawAppExtras.self,
                                            forKey: .appExtras) {
-            for raw in extras.directors ?? extras.director ?? [] {
+            for raw in (extras.directors ?? extras.director ?? []).prefix(100) {
                 add(raw, isDirector: true)
             }
-            for raw in extras.cast ?? extras.actors ?? [] {
+            for raw in (extras.cast ?? extras.actors ?? []).prefix(300) {
                 add(raw, isDirector: false)
             }
         }
         if let credits = c.tolerantOptional(RawCredits.self,
                                             forKey: .credits) {
-            for raw in credits.crew ?? []
+            for raw in (credits.crew ?? []).prefix(300)
             where (raw.job ?? "").lowercased() == "director" {
                 add(raw, isDirector: true)
             }
-            for raw in credits.directors ?? [] {
+            for raw in (credits.directors ?? []).prefix(100) {
                 add(raw, isDirector: true)
             }
-            for raw in credits.cast ?? credits.actors ?? [] {
+            for raw in (credits.cast ?? credits.actors ?? []).prefix(300) {
                 add(raw, isDirector: false)
             }
         }
         for raw in c.tolerantLossy([RawCredit].self,
-                                   forKey: .directors) {
+                                   forKey: .directors).prefix(100) {
             add(raw, isDirector: true)
         }
         for raw in c.tolerantLossy([RawCredit].self,
-                                   forKey: .actors) {
+                                   forKey: .actors).prefix(300) {
             add(raw, isDirector: false)
         }
         for raw in c.tolerantLossy([RawCredit].self,
-                                   forKey: .castMembers) {
+                                   forKey: .castMembers).prefix(300) {
             add(raw, isDirector: false)
         }
         // Cinemeta-style links: names only, last resort before
         // the plain name lists (TMDB fills photos later).
-        for link in c.tolerantLossy([RawLink].self, forKey: .links) {
+        for link in c.tolerantLossy([RawLink].self, forKey: .links)
+            .prefix(300) {
             let category = (link.category ?? "").lowercased()
             let isDirector = category.contains("director")
             guard isDirector || category.contains("actor")
@@ -849,14 +1050,15 @@ struct MetaCastCredit: Codable, Hashable, Identifiable {
                 ordered.append(credit)
             }
         }
-        for raw in c.tolerantLossy([RawCredit].self, forKey: .cast) {
+        for raw in c.tolerantLossy([RawCredit].self, forKey: .cast)
+            .prefix(300) {
             add(raw, isDirector: false)
         }
         for raw in c.tolerantLossy([RawCredit].self,
-                                   forKey: .director) {
+                                   forKey: .director).prefix(100) {
             add(raw, isDirector: true)
         }
-        for name in directorNames
+        for name in directorNames.prefix(100)
         where !ordered.contains(where: {
             $0.name == name && $0.isDirector
         }) {
@@ -866,13 +1068,13 @@ struct MetaCastCredit: Codable, Hashable, Identifiable {
                 at: min(ordered.filter(\.isDirector).count,
                         ordered.count))
         }
-        for name in castNames
+        for name in castNames.prefix(300)
         where !ordered.contains(where: { $0.name == name }) {
             ordered.append(MetaCastCredit(
                 name: name, role: nil, photoURL: nil,
                 isDirector: false))
         }
-        return ordered
+        return Array(ordered.prefix(300))
     }
 
     /// Absolute photo URL from the shapes add-ons send: full
@@ -881,8 +1083,23 @@ struct MetaCastCredit: Codable, Hashable, Identifiable {
         guard let raw = raw?
             .trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else { return nil }
-        if raw.hasPrefix("http://") || raw.hasPrefix("https://") {
+        let lowered = raw.lowercased()
+        if lowered.hasPrefix("http://")
+            || lowered.hasPrefix("https://") {
+            // Host required; a bare scheme is not a photo.
+            guard let parsed = URL(string: raw),
+                  let host = parsed.host, !host.isEmpty
+            else { return nil }
             return raw
+        }
+        // Any other explicit scheme (data:, file:, blob:…)
+        // is not fetchable artwork — never hand it to the
+        // image loader.
+        if lowered.contains("://")
+            || lowered.hasPrefix("data:")
+            || lowered.hasPrefix("file:")
+            || lowered.hasPrefix("blob:") {
+            return nil
         }
         if raw.hasPrefix("//") { return "https:" + raw }
         if raw.hasPrefix("/") {
@@ -936,14 +1153,34 @@ struct FlexibleDouble: Codable, Hashable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
-        if let d = try? c.decode(Double.self) {
+        if let d = try? c.decode(Double.self), d.isFinite {
             value = d
-        } else if let s = try? c.decode(String.self), let d = Double(s) {
+        } else if let s = try? c.decode(String.self),
+                  let d = Self.parse(s) {
             value = d
         } else {
             throw DecodingError.dataCorruptedError(
                 in: c, debugDescription: "Expected number or numeric string")
         }
+    }
+
+    /// "8.7", "8,7", "8.7/10", " 8.7 " -> 8.7. Leading
+    /// numeric run only; a string with no leading number
+    /// stays undecodable so the field drops, not invents 0.
+    static func parse(_ raw: String) -> Double? {
+        let text = raw.trimmingCharacters(in: .whitespaces)
+            .replacingOccurrences(of: ",", with: ".")
+        var run = ""
+        for character in text {
+            if character.isNumber
+                || (character == "." && !run.contains("."))
+                || (run.isEmpty && character == "-") {
+                run.append(character)
+            } else { break }
+        }
+        guard let value = Double(run), value.isFinite
+        else { return nil }
+        return value
     }
 
     func encode(to encoder: Encoder) throws {
@@ -960,9 +1197,15 @@ struct FlexibleInt: Codable, Hashable {
         let c = try decoder.singleValueContainer()
         if let i = try? c.decode(Int.self) {
             value = i
+        } else if let d = try? c.decode(Double.self),
+                  d.isFinite, abs(d) < 9.0e15 {
+            // 2020.0 (JSON has one number type; some encoders
+            // emit years/fileIdx as floats).
+            value = Int(d.rounded())
         } else if let s = try? c.decode(String.self),
-                  let i = Int(s.prefix(while: { $0.isNumber })) {
-            value = i
+                  let d = FlexibleDouble.parse(s),
+                  abs(d) < 9.0e15 {
+            value = Int(d.rounded())
         } else {
             throw DecodingError.dataCorruptedError(
                 in: c, debugDescription: "Expected integer or numeric string")
@@ -1013,7 +1256,8 @@ extension AddonCatalog.Extra {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = c.tolerant(String.self, forKey: .name, default: "")
         isRequired = c.tolerantOptional(Bool.self, forKey: .isRequired)
-        options = c.tolerantOptional([String].self, forKey: .options)
+        options = c.tolerantOptional(FlexibleStringList.self,
+                                     forKey: .options)?.values
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -1107,7 +1351,8 @@ extension AddonManifest.ConfigEntry {
         key = c.tolerantOptional(String.self, forKey: .key)
         title = c.tolerantOptional(String.self, forKey: .title)
         type = c.tolerantOptional(String.self, forKey: .type)
-        options = c.tolerantOptional([String].self, forKey: .options)
+        options = c.tolerantOptional(FlexibleStringList.self,
+                                     forKey: .options)?.values
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -1311,5 +1556,130 @@ extension AddonSubtitle {
         try c.encode(url, forKey: .url)
         try c.encode(lang, forKey: .lang)
         try c.encodeIfPresent(source, forKey: .source)
+    }
+}
+
+// MARK: - Tolerant stream / credit decoding
+//
+// Synthesized decoding dropped a whole stream when one field
+// drifted type — `fileIdx: "0"`, `notWebReady: "true"`, a
+// numeric header value, a numeric name. These decode every
+// field tolerantly (see KeyedDecodingContainer helpers in
+// Settings.swift) so only the bad field is lost.
+
+extension AddonStream {
+    private enum CodingKeys: String, CodingKey {
+        case name, title, description, url, ytId, infoHash
+        case fileIdx, behaviorHints
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = c.tolerantOptional(String.self, forKey: .name)
+        title = c.tolerantOptional(String.self, forKey: .title)
+        description = c.tolerantOptional(String.self,
+                                         forKey: .description)
+        url = c.tolerantOptional(String.self, forKey: .url)
+        ytId = c.tolerantOptional(String.self, forKey: .ytId)
+        infoHash = c.tolerantOptional(String.self, forKey: .infoHash)
+        fileIdx = c.tolerantOptional(Int.self, forKey: .fileIdx)
+        behaviorHints = c.tolerantOptional(BehaviorHints.self,
+                                           forKey: .behaviorHints)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(name, forKey: .name)
+        try c.encodeIfPresent(title, forKey: .title)
+        try c.encodeIfPresent(description, forKey: .description)
+        try c.encodeIfPresent(url, forKey: .url)
+        try c.encodeIfPresent(ytId, forKey: .ytId)
+        try c.encodeIfPresent(infoHash, forKey: .infoHash)
+        try c.encodeIfPresent(fileIdx, forKey: .fileIdx)
+        try c.encodeIfPresent(behaviorHints, forKey: .behaviorHints)
+    }
+}
+
+extension AddonStream.BehaviorHints {
+    private enum CodingKeys: String, CodingKey {
+        case bingeGroup, notWebReady, proxyHeaders
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        bingeGroup = c.tolerantOptional(String.self,
+                                        forKey: .bingeGroup)
+        notWebReady = c.tolerantOptional(Bool.self,
+                                         forKey: .notWebReady)
+        proxyHeaders = c.tolerantOptional(ProxyHeaders.self,
+                                          forKey: .proxyHeaders)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(bingeGroup, forKey: .bingeGroup)
+        try c.encodeIfPresent(notWebReady, forKey: .notWebReady)
+        try c.encodeIfPresent(proxyHeaders, forKey: .proxyHeaders)
+    }
+}
+
+extension AddonStream.BehaviorHints.ProxyHeaders {
+    private enum CodingKeys: String, CodingKey { case request }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // Header values occasionally arrive as numbers/bools;
+        // coerce per value instead of dropping every header
+        // (the stream then 403s without them).
+        if let strict = c.tolerantOptional([String: String].self,
+                                           forKey: .request) {
+            request = strict
+        } else if let loose = c.tolerantOptional(
+                [String: FlexibleHeaderValue].self,
+                forKey: .request) {
+            request = loose.compactMapValues(\.text)
+        } else {
+            request = nil
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(request, forKey: .request)
+    }
+}
+
+/// One proxy-header value in whatever JSON type it arrived as.
+private struct FlexibleHeaderValue: Decodable {
+    var text: String?
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let value = try? c.decode(String.self) {
+            text = value
+        } else if let number = try? c.decode(Double.self),
+                  number.isFinite {
+            text = number == number.rounded()
+                && abs(number) < 9.0e15
+                ? String(Int(number)) : String(number)
+        } else if let flag = try? c.decode(Bool.self) {
+            text = String(flag)
+        } else {
+            text = nil
+        }
+    }
+}
+
+extension MetaCastCredit {
+    private enum CodingKeys: String, CodingKey {
+        case name, role, photoURL, isDirector
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = c.tolerant(String.self, forKey: .name, default: "")
+        role = c.tolerantOptional(String.self, forKey: .role)
+        photoURL = c.tolerantOptional(String.self, forKey: .photoURL)
+        isDirector = c.tolerant(Bool.self, forKey: .isDirector,
+                                default: false)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(role, forKey: .role)
+        try c.encodeIfPresent(photoURL, forKey: .photoURL)
+        try c.encode(isDirector, forKey: .isDirector)
     }
 }

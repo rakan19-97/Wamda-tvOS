@@ -21,7 +21,10 @@ struct DetailView: View {
     /// actions and the stream list.
     @State private var debridStatus: String?
     @State private var debridResolving = false
-    @State private var pendingUncachedHash: String?
+    /// Uncached-debrid confirmation is bound to provider +
+    /// torrent + file + episode: a bare hash let confirming
+    /// one episode/file silently authorise adding another.
+    @State private var pendingUncachedKey: String?
     // Default = the add-ons' own order; onAppear replaces this
     // with the saved setting (itself migrated to addonOrder).
     @State private var sortOrder: StreamSortOrder = .addonOrder
@@ -30,6 +33,17 @@ struct DetailView: View {
     @State private var hdrFilter: HDRKind? = nil
     @State private var remuxOnlyFilter = false
     @State private var filtersLoaded = false
+    /// True once the user taps a filter chip on THIS title:
+    /// global «جودة المحتوى» changes then stop overriding the
+    /// per-title choice (and only this title is affected).
+    @State private var filtersOverridden = false
+    /// Filtered+sorted streams and the auto picks, cached:
+    /// bestStream/mySettingsStream/displayedStreams used to
+    /// re-scan and re-sort every stream on every render pass
+    /// (focus moves included).
+    @State private var cachedDisplayed: [RankedStream] = []
+    @State private var cachedBest: RankedStream?
+    @State private var cachedMySettings: RankedStream?
     /// Parsed+scored streams, computed once per stream load /
     /// settings change. `rankedStreams` used to re-parse every
     /// stream's name/title/description on EVERY render pass
@@ -49,6 +63,24 @@ struct DetailView: View {
     @State private var ratings: [TitleRating] = []
     @State private var trailerPreviewActive = false
     @State private var trailerFocusTask: Task<Void, Never>?
+    /// Generation tokens + cancellable handles for every
+    /// unstructured task this page spawns. A completion whose
+    /// generation/profile/episode no longer matches is
+    /// discarded instead of writing stale state (ratings,
+    /// subtitles, speed, trailer, playback) over the new one.
+    @State private var detailGeneration = 0
+    @State private var streamsGeneration = 0
+    @State private var playGeneration = 0
+    @State private var trailerGeneration = 0
+    @State private var speedGeneration = 0
+    @State private var playTask: Task<Void, Never>?
+    @State private var trailerSearchTask: Task<Void, Never>?
+    @State private var speedTask: Task<Void, Never>?
+    @State private var extrasTasks: [Task<Void, Never>] = []
+    @State private var subtitleTask: Task<Void, Never>?
+    /// Double-press guard: one play attempt at a time across
+    /// Play / episode / stream row / «إعداداتي» / comparison.
+    @State private var playInFlight = false
     @State private var actionNote: String?
     @State private var selectedSeason: Int?
     // Discovery extras (cast / similar / Arabic subtitles)
@@ -67,6 +99,10 @@ struct DetailView: View {
     /// preferred-language sync. Restored from per-title memory.
     @State private var selectedSubtitleURL: String?
     @State private var subtitleChoiceLoaded = false
+    /// Memory key the current selection was restored for, so
+    /// a late detail load cannot overwrite a choice the user
+    /// already made for the same episode.
+    @State private var subtitleRestoredKey: String?
     /// Focus starts on Play so the remote lands on the primary
     /// action (previously nothing owned initial focus and the
     /// disabled Play button could not be reached at all).
@@ -147,10 +183,15 @@ struct DetailView: View {
     /// arrival and on appear after returning from Settings).
     private func refreshRankedCache(force: Bool = false) {
         let settings = store.settings
+        // Identity, not just counts: a same-count replacement
+        // set (retry / settings return) used to keep stale
+        // scores, and several ranking settings were missing.
         let signature = [
-            streamGroups.map {
-                $0.addon.id + ":\($0.streams.count)"
-            }.joined(separator: ","),
+            streamGroups.map { group in
+                group.addon.id + ":"
+                    + group.streams.map(\.id)
+                        .joined(separator: ",")
+            }.joined(separator: ";"),
             "\(settings.preferredQuality)",
             "\(settings.preferRemuxStreams)",
             "\(settings.preferDolbyVision)",
@@ -160,11 +201,37 @@ struct DetailView: View {
             "\(settings.playerPreference)",
             "\(settings.autoPreferredHDR)",
             "\(settings.debridProvider)",
+            "\(settings.debridAutoResolve)",
+            "\(settings.autoOnly4KRemux)",
+            "\(settings.autoMinQualityRank)",
+            "\(settings.autoMaxQualityRank)",
+            "\(settings.autoExcludeLowQuality)",
+            "\(settings.routeProfile7ToInfuse)",
+            store.activeProfileID,
         ].joined(separator: "|")
-        guard force || signature != rankedSignature else { return }
-        rankedSignature = signature
-        cachedRanked = StreamRanker.rank(
-            groups: streamGroups, settings: settings)
+        if force || signature != rankedSignature {
+            rankedSignature = signature
+            // RankedStream.id is addonID|stream.id and stream
+            // ids omit proxy headers, so header variants of one
+            // URL collided: duplicate ForEach ids and a focus
+            // state matching two rows (dual cursor). Keep the
+            // first of each id.
+            var seenIDs = Set<String>()
+            cachedRanked = StreamRanker.rank(
+                groups: streamGroups, settings: settings)
+                .filter { seenIDs.insert($0.id).inserted }
+        }
+        refreshDisplayedCache()
+    }
+
+    /// Recompute displayed/best/«إعداداتي» once per change
+    /// instead of per render.
+    private func refreshDisplayedCache() {
+        cachedDisplayed = StreamRanker.sorted(
+            rankedStreams.filter(passesChipFilters),
+            order: sortOrder)
+        cachedBest = computeBestStream()
+        cachedMySettings = computeMySettingsStream()
     }
 
     /// The on-page filter chips (quality / HDR / remux-only).
@@ -175,8 +242,15 @@ struct DetailView: View {
            ranked.info.qualityRank != qualityFilter {
             return false
         }
-        if let hdrFilter, ranked.info.hdr != hdrFilter {
-            return false
+        if let hdrFilter {
+            // HDR10+ streams carry an HDR10 base layer, so an
+            // HDR10 filter must not hide them; every other
+            // chip is exact (unknown HDR never passes a chip).
+            let matches = hdrFilter == .hdr10
+                ? (ranked.info.hdr == .hdr10
+                   || ranked.info.hdr == .hdr10Plus)
+                : ranked.info.hdr == hdrFilter
+            if !matches { return false }
         }
         if remuxOnlyFilter, !ranked.info.isRemux {
             return false
@@ -185,12 +259,12 @@ struct DetailView: View {
     }
 
     private var displayedStreams: [RankedStream] {
-        StreamRanker.sorted(
-            rankedStreams.filter(passesChipFilters),
-            order: sortOrder)
+        cachedDisplayed
     }
 
-    private var bestStream: RankedStream? {
+    private var bestStream: RankedStream? { cachedBest }
+
+    private func computeBestStream() -> RankedStream? {
         // Server memory: if last chosen signature is available again
         // and passes auto + chip filters, prefer it (auto-restore).
         if let memory = store.serverMemory(metaID: preview.id),
@@ -199,7 +273,11 @@ struct DetailView: View {
                 StreamRanker.isAutoCandidate(
                     stream: ranked.stream, settings: store.settings)
                     && passesChipFilters(ranked)
-                    && ranked.signature == memory.signature
+                    && (ranked.signature == memory.signature
+                        || StreamRanker.signature(
+                            addonName: ranked.addonID,
+                            info: ranked.info)
+                            == memory.signature)
                     && StreamRanker.passesAutoFilters(
                         info: ranked.info, settings: store.settings)
             }.enumerated().max {
@@ -279,8 +357,15 @@ struct DetailView: View {
         pendingStreamFocus = false
         // Let the scroll settle, then hand focus over; the focus
         // engine keeps the focused row on screen (scroll
-        // follows focus into the list).
+        // follows focus into the list). Guarded: an episode/
+        // profile change inside the delay cancels the yank.
+        let episodeID = activeVideoID
+        let profileID = store.activeProfileID
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard episodeID == activeVideoID,
+                  profileID == store.activeProfileID else {
+                return
+            }
             focusedAction = nil
             focusedStreamID = target
         }
@@ -328,9 +413,19 @@ struct DetailView: View {
         speedTestText = store.tr(
             "جارٍ سحب عيّنة صغيرة من الرابط لقياس السرعة الفعلية…",
             "Sampling the stream to measure real throughput…")
-        Task { @MainActor in
+        speedGeneration += 1
+        let generation = speedGeneration
+        let episodeID = activeVideoID
+        let profileID = store.activeProfileID
+        speedTask?.cancel()
+        speedTask = Task { @MainActor in
             let result = await NetworkSpeedTester.measure(
                 url: url, headers: candidate.stream.requestHeaders)
+            guard generation == speedGeneration,
+                  episodeID == activeVideoID,
+                  profileID == store.activeProfileID else {
+                return
+            }
             speedTesting = false
             if let result {
                 speedTestText = store.tr(
@@ -344,7 +439,41 @@ struct DetailView: View {
         }
     }
 
-    private var meta: MetaPreview { detail?.asPreview ?? preview }
+    /// Detail fields, but an Arabic preview name/genres are
+    /// not overwritten by an English detail answer when the
+    /// UI is Arabic (description already preferred Arabic;
+    /// title/genres were not).
+    private var meta: MetaPreview {
+        guard var merged = detail?.asPreview else {
+            return preview
+        }
+        if store.settings.language == .arabic {
+            if !Self.containsArabic(merged.name),
+               Self.containsArabic(preview.name) {
+                merged.name = preview.name
+            }
+            let detailGenres = merged.genres ?? []
+            let previewGenres = preview.genres ?? []
+            if !detailGenres.contains(where: Self.containsArabic),
+               previewGenres.contains(where: Self.containsArabic) {
+                merged.genres = previewGenres
+            }
+            if merged.description == nil {
+                merged.description = preview.description
+            }
+        }
+        if merged.poster == nil { merged.poster = preview.poster }
+        if merged.background == nil {
+            merged.background = preview.background
+        }
+        if merged.runtime == nil {
+            merged.runtime = preview.runtime
+        }
+        if merged.certification == nil {
+            merged.certification = preview.certification
+        }
+        return merged
+    }
 
     /// Detail artwork defaults to maximum quality (TMDB original /
     /// largest CDN variant), decoded at display size. The Layout
@@ -377,13 +506,41 @@ struct DetailView: View {
     }
 
     private func episodeProgress(_ video: MetaVideo) -> Double {
+        // Furthest position across identity aliases: returning
+        // the FIRST alias let a stale 20% under the add-on id
+        // shadow a 90% Trakt-canonical position (wrong resume
+        // and wrong default episode).
+        var best = 0.0
         for key in episodeKeys(video) {
             if let value = store.activeProfile.progress[key],
-               value > 0 {
-                return value
+               value.isFinite {
+                best = max(best, min(max(value, 0), 1))
             }
         }
-        return 0
+        return best
+    }
+
+    /// Movie identity aliases (preview id + Trakt canonical).
+    private var movieKeys: [String] {
+        var keys = [preview.id]
+        if let canonical = TraktIdentity.parse(
+            videoID: preview.id, metaID: preview.id,
+            type: preview.type)?.localVideoID,
+           !keys.contains(canonical) {
+            keys.append(canonical)
+        }
+        return keys
+    }
+
+    private func movieProgress() -> Double {
+        var best = 0.0
+        for key in movieKeys {
+            if let value = store.activeProfile.progress[key],
+               value.isFinite {
+                best = max(best, min(max(value, 0), 1))
+            }
+        }
+        return best
     }
 
     private func isEpisodeWatched(_ video: MetaVideo) -> Bool {
@@ -407,6 +564,7 @@ struct DetailView: View {
                 videoID: video.id, watched: true,
                 metaID: preview.id, type: preview.type)
         }
+        refreshDefaultEpisode()
     }
 
     /// Default episode: the one in progress, else the first
@@ -443,7 +601,9 @@ struct DetailView: View {
 
     private var activeWatched: Bool {
         if let activeVideo { return isEpisodeWatched(activeVideo) }
-        return store.isWatched(videoID: activeVideoID)
+        return movieKeys.contains {
+            store.isWatched(videoID: $0)
+        }
     }
 
     /// ID add-ons are queried with for streams/subtitles, or
@@ -490,9 +650,11 @@ struct DetailView: View {
     /// lands in the source list instead of a dead end).
     private func moveToEpisode(_ video: MetaVideo?) {
         guard let video else { return }
-        pendingAutoPlayNext = true
         playback = nil
+        playInFlight = false
         selectEpisode(video)
+        // Set AFTER selectEpisode, which clears stale intents.
+        pendingAutoPlayNext = true
     }
 
     /// Single episode-switch path: per-episode state that must
@@ -500,11 +662,27 @@ struct DetailView: View {
     /// previous episode's subtitle file, Arabic-subtitle flag,
     /// notes and speed result used to carry over).
     private func selectEpisode(_ video: MetaVideo) {
+        let changed = video.id != activeVideoID
         selectedVideoID = video.id
         if let season = video.season,
            seasons.contains(season) {
             selectedSeason = season
         }
+        guard changed else { return }
+        // Intents belong to the press that created them: a
+        // season-chip/manual switch must not inherit a pending
+        // auto-play/focus from the previous episode, and
+        // per-episode notes/confirmations must not leak.
+        pendingAutoPlayNext = false
+        pendingStreamFocus = false
+        focusedStreamID = nil
+        pendingUncachedKey = nil
+        debridStatus = nil
+        externalPlayerMessage = nil
+        streamsFailed = false
+        speedGeneration += 1
+        speedTask?.cancel()
+        speedTesting = false
         arabicSubtitles = nil
         actionNote = nil
         mySettingsNote = nil
@@ -520,8 +698,11 @@ struct DetailView: View {
     }
 
     private func restoreSubtitleChoice() {
+        let key = subtitleMemoryKey
+        guard subtitleRestoredKey != key else { return }
+        subtitleRestoredKey = key
         selectedSubtitleURL = store
-            .serverMemory(metaID: subtitleMemoryKey)?.subtitleURL
+            .serverMemory(metaID: key)?.subtitleURL
     }
 
     // MARK: Global stream filters
@@ -533,12 +714,22 @@ struct DetailView: View {
     private func loadGlobalFilters() {
         // Global default from Settings > جودة المحتوى; chips
         // below are a per-title override for this page only.
+        // Re-applied on appear/settings change until the user
+        // overrides on this title (previously read once, so a
+        // global change never reached an already-open page).
+        guard !filtersOverridden else { return }
         let rank = store.settings.contentQualityRank
         qualityFilter = (1...4).contains(rank) ? rank : nil
         hdrFilter = HDRKind(rawValue: store.settings.contentHDRFilter)
         remuxOnlyFilter = store.settings.contentRemuxOnly
+        refreshDisplayedCache()
     }
-    private func saveGlobalFilters() { /* per-title only */ }
+    /// Chip tap: per-title override only; never writes the
+    /// global setting, so it cannot leak to other titles.
+    private func saveGlobalFilters() {
+        filtersOverridden = true
+        refreshDisplayedCache()
+    }
 
     /// Shown when no metadata add-on answered: the preview
     /// still renders, but episodes/cast/ratings need a retry
@@ -628,7 +819,7 @@ struct DetailView: View {
                 streams: displayedStreams,
                 arabicSubtitles: arabicSubtitles) { ranked in
                 showComparison = false
-                playStream(ranked.stream, addonName: ranked.addonName)
+                playStream(ranked.stream, addonName: ranked.addonName, addonID: ranked.addonID)
             }
             .environmentObject(store)
         }
@@ -645,14 +836,13 @@ struct DetailView: View {
                 didSetInitialFocus = true
                 DispatchQueue.main.async { focusedAction = .play }
             }
-            if !sortOrderLoaded {
-                sortOrderLoaded = true
-                sortOrder = store.settings.streamSortOrder
-            }
-            if !filtersLoaded {
-                filtersLoaded = true
-                loadGlobalFilters()
-            }
+            // Sort is global (chip writes Settings), so a
+            // change made in Settings reaches this page on
+            // return instead of the first-appear snapshot.
+            sortOrderLoaded = true
+            sortOrder = store.settings.streamSortOrder
+            filtersLoaded = true
+            loadGlobalFilters()
             refreshRankedCache()
             refreshDefaultEpisode()
             if !subtitleChoiceLoaded {
@@ -665,9 +855,70 @@ struct DetailView: View {
             // row clears any stale stream-list focus target.
             if action != nil { focusedStreamID = nil }
         }
-        .onDisappear { stopTrailerPreview() }
+        .onChange(of: focusedStreamID) { _, streamID in
+            // Symmetric: focus entering the stream list clears
+            // the action-row target (dual-cursor guard).
+            if streamID != nil { focusedAction = nil }
+        }
+        .onChange(of: store.settings) { _, _ in
+            // Global filter/ranking/trailer changes apply to
+            // the open page; a per-title chip override stands.
+            loadGlobalFilters()
+            refreshRankedCache()
+            if store.settings.trailerPreviewDelay.seconds == nil {
+                stopTrailerPreview()
+            }
+        }
+        .onChange(of: store.activeProfileID) { _, _ in
+            // Profile switch under an open page: nothing from
+            // the previous profile (intents, confirmations,
+            // subtitle choice, in-flight play) may carry over.
+            playGeneration += 1
+            playTask?.cancel()
+            playInFlight = false
+            trailerGeneration += 1
+            trailerSearchTask?.cancel()
+            speedGeneration += 1
+            speedTask?.cancel()
+            speedTesting = false
+            pendingAutoPlayNext = false
+            pendingStreamFocus = false
+            pendingUncachedKey = nil
+            debridStatus = nil
+            subtitleRestoredKey = nil
+            restoreSubtitleChoice()
+            refreshDefaultEpisode()
+            refreshRankedCache(force: true)
+            stopTrailerPreview()
+        }
+        .onDisappear {
+            stopTrailerPreview()
+            // Cancel every unstructured task; generation bumps
+            // make any completion that still lands a no-op.
+            detailGeneration += 1
+            streamsGeneration += 1
+            playGeneration += 1
+            trailerGeneration += 1
+            speedGeneration += 1
+            playTask?.cancel()
+            trailerSearchTask?.cancel()
+            speedTask?.cancel()
+            subtitleTask?.cancel()
+            extrasTasks.forEach { $0.cancel() }
+            extrasTasks = []
+            playInFlight = false
+            pendingAutoPlayNext = false
+            pendingStreamFocus = false
+        }
         .onChange(of: playback) { _, newValue in
-            if newValue != nil { stopTrailerPreview() }
+            if newValue != nil {
+                stopTrailerPreview()
+            } else {
+                // Player dismissed: next press may play again,
+                // and watched/progress/default refresh.
+                playInFlight = false
+                refreshDefaultEpisode()
+            }
         }
         .task(id: detailRetryToken) { await loadDetail() }
         // Keyed on the request ID, not the local video ID: a
@@ -675,7 +926,7 @@ struct DetailView: View {
         // known (nil), and switching episode cancels/restarts.
         // The retry token lets the streams retry button re-run
         // the same episode's load.
-        .task(id: "\(streamRequestID ?? "-")|\(streamsRetryToken)") {
+        .task(id: "\(streamRequestID ?? "-")|\(streamsRetryToken)|\(store.activeProfileID)") {
             await loadStreams()
         }
     }
@@ -1057,7 +1308,7 @@ struct DetailView: View {
                 Button {
                     if let best = bestStream {
                         playStream(best.stream,
-                                   addonName: best.addonName)
+                                   addonName: best.addonName, addonID: best.addonID)
                     } else if isLoadingStreams {
                         actionNote = store.tr(
                             "جارٍ جلب الروابط من إضافاتك… جرّب بعد لحظات، أو افتح «المصدر» لمتابعة الروابط أول ما توصل.",
@@ -1148,11 +1399,17 @@ struct DetailView: View {
                 Button {
                     if let activeVideo {
                         toggleEpisodeWatched(activeVideo)
+                    } else if activeWatched {
+                        for key in movieKeys
+                        where store.isWatched(videoID: key) {
+                            store.setWatched(
+                                videoID: key, watched: false,
+                                metaID: preview.id,
+                                type: preview.type)
+                        }
                     } else {
                         store.setWatched(
-                            videoID: activeVideoID,
-                            watched: !store.isWatched(
-                                videoID: activeVideoID),
+                            videoID: preview.id, watched: true,
                             metaID: preview.id, type: preview.type)
                     }
                 } label: {
@@ -1277,19 +1534,18 @@ struct DetailView: View {
         .focused($focusedAction, equals: .trailer)
         .accessibilityLabel(store.tr("الإعلان", "Trailer"))
         .onChange(of: focusedAction) { _, focused in
-            trailerFocusTask?.cancel()
             if focused == .trailer {
-                guard let delay = store.settings
-                        .trailerPreviewDelay.seconds,
-                      directTrailer != nil else { return }
-                trailerFocusTask = Task { @MainActor in
-                    try? await Task.sleep(
-                        nanoseconds: UInt64(delay * 1_000_000_000))
-                    guard !Task.isCancelled,
-                          focusedAction == .trailer else { return }
-                    withAnimation { trailerPreviewActive = true }
-                }
+                scheduleTrailerPreview()
             } else {
+                stopTrailerPreview()
+            }
+        }
+        // Trailer metadata arriving while focus already rests
+        // on the button must still start the preview.
+        .onChange(of: directTrailer?.url) { _, _ in
+            if focusedAction == .trailer {
+                scheduleTrailerPreview()
+            } else if trailerPreviewActive {
                 stopTrailerPreview()
             }
         }
@@ -1305,7 +1561,33 @@ struct DetailView: View {
     /// platform, and extracting the YouTube stream would break
     /// YouTube's terms — the honest legitimate route left is
     /// the YouTube app deep link, labelled as such.
+    private func scheduleTrailerPreview() {
+        trailerFocusTask?.cancel()
+        guard let delay = store.settings
+                .trailerPreviewDelay.seconds,
+              directTrailer != nil, playback == nil else {
+            return
+        }
+        trailerFocusTask = Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled,
+                  focusedAction == .trailer,
+                  playback == nil else { return }
+            withAnimation { trailerPreviewActive = true }
+        }
+    }
+
     private func playTrailerInApp() {
+        guard store.kidsAllows(meta) else {
+            actionNote = store.tr(
+                "هذا العنوان غير متاح في ملف الأطفال.",
+                "This title is not available in the kids profile.")
+            return
+        }
+        // Double-press / already-playing guard.
+        guard playback == nil, trailerSearchTask == nil
+        else { return }
         if let trailer = directTrailer {
             presentTrailer(trailer)
             return
@@ -1313,9 +1595,20 @@ struct DetailView: View {
         actionNote = store.tr(
             "جارٍ البحث عن إعلان يشتغل داخل التطبيق عند إضافاتك…",
             "Looking for a trailer that plays in-app from your add-ons…")
-        Task { @MainActor in
+        trailerGeneration += 1
+        let generation = trailerGeneration
+        let profileID = store.activeProfileID
+        trailerSearchTask = Task { @MainActor in
+            defer {
+                if generation == trailerGeneration {
+                    trailerSearchTask = nil
+                }
+            }
             let info = await TrailerService
                 .trailer(for: preview, store: store)
+            guard generation == trailerGeneration,
+                  profileID == store.activeProfileID,
+                  playback == nil else { return }
             if let found = info?.directStream,
                Self.isDirectTrailer(found) {
                 actionNote = nil
@@ -1331,6 +1624,8 @@ struct DetailView: View {
     }
 
     private func presentTrailer(_ stream: AddonStream) {
+        guard playback == nil else { return }
+        stopTrailerPreview()
         playback = PlaybackRequest(
             stream: stream,
             title: meta.name + store.tr(" — الإعلان",
@@ -1363,14 +1658,19 @@ struct DetailView: View {
         let appURL = URL(string: "youtube://www.youtube.com/watch?v=\(id)")
         let webURL = URL(string: "https://www.youtube.com/watch?v=\(id)")
         guard let appURL else { return }
+        let generation = trailerGeneration
         UIApplication.shared.open(appURL, options: [:]) { opened in
             if opened { return }
             guard let webURL else { return }
             UIApplication.shared.open(webURL, options: [:]) { webOpened in
                 if !webOpened {
-                    actionNote = store.tr(
+                    Task { @MainActor in
+                        guard generation == trailerGeneration
+                        else { return }
+                        actionNote = store.tr(
                         "ما قدرنا نفتح يوتيوب على هذا الجهاز. ثبّت تطبيق يوتيوب على Apple TV وابحث عن إعلان «\(meta.name)».",
                         "Could not open YouTube on this device. Install the YouTube app on Apple TV and search for the \(meta.name) trailer.")
+                    }
                 }
             }
         }
@@ -1386,12 +1686,12 @@ struct DetailView: View {
 
     // MARK: Episodes
 
-    /// Season chips start at 1: Season 0 (specials) is hidden
-    /// unless it is the only season the add-on provided.
+    /// All seasons including Season 0 specials (previously
+    /// hidden whenever a regular season existed, making
+    /// specials unreachable). The DEFAULT season/episode
+    /// still prefers regular seasons (see activeSeason).
     private var seasons: [Int] {
-        let all = Array(Set(videos.map { $0.season ?? 1 })).sorted()
-        let regular = all.filter { $0 >= 1 }
-        return regular.isEmpty ? all : regular
+        Array(Set(videos.map { $0.season ?? 1 })).filter { $0 >= 1 }.sorted()
     }
 
     private var activeSeason: Int {
@@ -1403,7 +1703,7 @@ struct DetailView: View {
            seasons.contains(season) {
             return season
         }
-        return seasons.first ?? 1
+        return seasons.first { $0 >= 1 } ?? seasons.first ?? 1
     }
 
     private var seasonVideos: [MetaVideo] {
@@ -1430,7 +1730,10 @@ struct DetailView: View {
                             }
                         } label: {
                             SeasonChipLabel(
-                                title: store.tr("الموسم \(season)",
+                                title: season == 0
+                                    ? store.tr("حلقات خاصة",
+                                               "Specials")
+                                    : store.tr("الموسم \(season)",
                                                 "Season \(season)"),
                                 isSelected: season == activeSeason,
                                 palette: store.palette)
@@ -1504,7 +1807,7 @@ struct DetailView: View {
             || status.contains("cancel")
             || status.contains("منتهي")
         var result: [String: String] = [:]
-        for (season, video) in lastBySeason {
+        for (season, video) in lastBySeason where season >= 1 {
             result[video.id] = season == maxSeason && ended
                 ? store.tr("نهاية المسلسل", "Series finale")
                 : store.tr("آخر حلقة بالموسم", "Season finale")
@@ -1529,13 +1832,25 @@ struct DetailView: View {
             // Long-press (context menu) = choose source manually.
             if video.id == activeVideoID, !isLoadingStreams,
                let best = bestStream {
-                playStream(best.stream, addonName: best.addonName)
+                playStream(best.stream, addonName: best.addonName, addonID: best.addonID)
+            } else if video.id == activeVideoID,
+                      !isLoadingStreams {
+                // Same episode, load already finished, nothing
+                // auto-qualified: a pending flag here would
+                // leak into the NEXT episode's load (no load
+                // runs for this press). Land in the source list.
+                if !focusStreamList(allowPending: false) {
+                    actionNote = store.tr(
+                        "ما في رابط يطابق فلاترك الحالية لهذه الحلقة. غيّر الفلاتر في قائمة المصادر أو اختر رابطًا يدويًا.",
+                        "No stream matches your current filters for this episode. Change the filters in the source list or pick a stream manually.")
+                }
             } else {
-                pendingAutoPlayNext = true
                 selectEpisode(video)
+                // After selectEpisode (it clears stale intents).
                 // Same episode but streams still loading: the
                 // .task(id:) will not re-run, loadStreams already
                 // in flight picks the flag up on completion.
+                pendingAutoPlayNext = true
             }
         } label: {
             DetailFocusRing(palette: store.palette,
@@ -1669,9 +1984,9 @@ struct DetailView: View {
                 // Manual source choice for this episode: select
                 // it, scroll to the list, move focus into it
                 // (after its streams load, if needed).
-                pendingAutoPlayNext = false
                 let episodeChanged = video.id != activeVideoID
                 selectEpisode(video)
+                pendingAutoPlayNext = false
                 withAnimation {
                     proxy.scrollTo("streams", anchor: .top)
                 }
@@ -1717,36 +2032,64 @@ struct DetailView: View {
     // Formatters are expensive to build; per-card/per-render
     // construction was part of the detail-page lag.
     private static let isoParser = ISO8601DateFormatter()
+    private static let isoFractionalParser: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime,
+                                   .withFractionalSeconds]
+        return formatter
+    }()
     private static let dayParser: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
         return formatter
     }()
     private static let arabicDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "ar")
+        // Gregorian explicitly: an ar_SA-style locale would
+        // otherwise render Hijri dates for episode releases.
+        formatter.calendar = Calendar(identifier: .gregorian)
         formatter.dateStyle = .medium
         return formatter
     }()
     private static let englishDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en")
+        formatter.calendar = Calendar(identifier: .gregorian)
         formatter.dateStyle = .medium
         return formatter
     }()
 
     private func airDateText(_ released: String) -> String {
-        let date = Self.isoParser.date(from: released)
-            ?? Self.dayParser.date(
-                from: String(released.prefix(10)))
-        guard let date else { return released }
-        return (store.settings.language == .arabic
-                ? Self.arabicDateFormatter
-                : Self.englishDateFormatter).string(from: date)
+        let formatter = store.settings.language == .arabic
+            ? Self.arabicDateFormatter
+            : Self.englishDateFormatter
+        if let date = Self.isoParser.date(from: released)
+            ?? Self.isoFractionalParser.date(from: released) {
+            return formatter.string(from: date)
+        }
+        // Date-only: parse and render in UTC so the stated
+        // day never shifts with the viewer's time zone.
+        guard let date = Self.dayParser.date(
+            from: String(released.prefix(10))) else {
+            return released
+        }
+        let utcFormatter = DateFormatter()
+        utcFormatter.locale = formatter.locale
+        utcFormatter.calendar = Calendar(identifier: .gregorian)
+        utcFormatter.dateStyle = .medium
+        utcFormatter.timeZone = TimeZone(secondsFromGMT: 0)
+        return utcFormatter.string(from: date)
     }
 
     private func episodeLabel(_ video: MetaVideo) -> String {
+        if video.season == 0, let episode = video.episodeNumber {
+            return store.tr("حلقة خاصة \(episode)",
+                            "Special \(episode)")
+        }
         if let season = video.season, let episode = video.episodeNumber {
             return "S\(season) E\(episode)"
         }
@@ -2094,13 +2437,33 @@ struct DetailView: View {
     /// Subtitle to actually play with (item 38): the chosen file,
     /// else a file in the language remembered for this show,
     /// else nil = player's preferred-language automatic pick.
+    /// ar/ara/arabic and en/eng/english are the same choice;
+    /// a raw hasPrefix missed ara<->ar and matched unrelated
+    /// codes sharing a prefix.
+    static func subtitleLanguageMatches(_ lang: String,
+                                        _ wanted: String) -> Bool {
+        func canonical(_ value: String) -> String {
+            let base = value.lowercased()
+                .split(whereSeparator: { $0 == "-" || $0 == "_" })
+                .first.map(String.init) ?? value.lowercased()
+            switch base {
+            case "ar", "ara", "arabic", "العربية", "عربي":
+                return "ar"
+            case "en", "eng", "english":
+                return "en"
+            default:
+                return base
+            }
+        }
+        return canonical(lang) == canonical(wanted)
+    }
+
     private var effectiveSubtitle: AddonSubtitle? {
         if let chosenSubtitle { return chosenSubtitle }
         if let language = store.serverMemory(metaID: preview.id)?
             .subtitleLanguage, !language.isEmpty {
             return subtitles.first {
-                $0.lang.lowercased()
-                    .hasPrefix(language.lowercased())
+                Self.subtitleLanguageMatches($0.lang, language)
             }
         }
         return nil
@@ -2116,6 +2479,10 @@ struct DetailView: View {
     /// No match: the card stays, says so, and pressing it
     /// explains instead of playing something off-filter.
     private var mySettingsStream: RankedStream? {
+        cachedMySettings
+    }
+
+    private func computeMySettingsStream() -> RankedStream? {
         // Candidates must pass the Settings auto filters and be
         // auto-playable; the chips below narrow them further.
         let candidates = rankedStreams.filter { ranked in
@@ -2210,7 +2577,7 @@ struct DetailView: View {
             if let matched {
                 mySettingsNote = nil
                 playStream(matched.stream,
-                           addonName: matched.addonName)
+                           addonName: matched.addonName, addonID: matched.addonID)
             } else {
                 mySettingsNote = store.tr(
                     "ما في رابط يطابق إعداداتك والفلاتر المختارة تحت (\(mySettingsFilterSummary)). غيّر الفلاتر تحت أو عدّلها من الإعدادات، أو اختر رابطًا يدويًا من القائمة.",
@@ -2276,7 +2643,8 @@ struct DetailView: View {
 
     private func badgeRow(_ badges: [String]) -> some View {
         HStack(spacing: 10) {
-            ForEach(Array(badges.prefix(5)), id: \.self) { badge in
+            ForEach(Array(badges.prefix(5).enumerated()),
+                    id: \.offset) { _, badge in
                 Text(badge)
                     .font(.system(size: 23, weight: .bold))
                     .lineLimit(1)
@@ -2378,6 +2746,7 @@ struct DetailView: View {
         sortOrder = order
         // Global: the choice survives leaving the title.
         store.settings.streamSortOrder = order
+        refreshDisplayedCache()
     }
 
     private func filterRow<Content: View>(
@@ -2411,7 +2780,8 @@ struct DetailView: View {
     /// pass through unchanged. Progress/errors are Arabic and land
     /// in `debridStatus`; nil means "do not play".
     @MainActor
-    private func debridResolved(_ stream: AddonStream) async
+    private func debridResolved(_ stream: AddonStream,
+                                contextID: String? = nil) async
         -> AddonStream? {
         if stream.isPlayable { return stream }
         guard stream.isDebridResolvable,
@@ -2430,6 +2800,15 @@ struct DetailView: View {
             return nil
         }
         guard !debridResolving else { return nil }
+        // Confirmation identity: provider + hash + file +
+        // episode/profile context. Confirming one file can
+        // never authorise adding a different one.
+        let confirmKey = [
+            "\(provider)", infoHash.lowercased(),
+            stream.fileIdx.map(String.init) ?? "-",
+            contextID ?? activeVideoID,
+            store.activeProfileID,
+        ].joined(separator: "|")
         debridResolving = true
         debridStatus = store.tr(
             "جارٍ تحويل رابط التورنت عبر \(provider.label)… ممكن ياخذ ثواني إذا كان مخزّنًا عندهم.",
@@ -2439,8 +2818,8 @@ struct DetailView: View {
             let url = try await DebridService.resolve(
                 settings: store.settings, infoHash: infoHash,
                 fileIdx: stream.fileIdx,
-                allowUncachedAdd: pendingUncachedHash == infoHash)
-            pendingUncachedHash = nil
+                allowUncachedAdd: pendingUncachedKey == confirmKey)
+            pendingUncachedKey = nil
             debridStatus = nil
             var resolved = stream
             resolved.url = url.absoluteString
@@ -2448,7 +2827,7 @@ struct DetailView: View {
             return resolved
         } catch {
             if DebridService.isUncachedConfirmation(error) {
-                pendingUncachedHash = infoHash
+                pendingUncachedKey = confirmKey
                 debridStatus = store.tr(
                     "هذا الملف مو مخزّن عند خدمة الديبرد، وإضافته لحسابك ممكن تاخذ وقت. اضغط تشغيل مرة ثانية للتأكيد والإضافة.",
                     "This file is not cached at your debrid service and adding it may take a while. Press play again to confirm and add it.")
@@ -2462,9 +2841,29 @@ struct DetailView: View {
     }
 
     private func playStream(_ stream: AddonStream,
-                            addonName: String? = nil) {
-        guard stream.isPlayable || stream.isDebridResolvable
+                            addonName: String? = nil,
+                            addonID: String? = nil) {
+        // One attempt at a time: double presses used to spawn
+        // two resolves/presentations and double-write memory.
+        // The guard releases on failure (so the uncached-
+        // debrid confirm press still works) and on player
+        // dismissal; it is NOT a disabled button, so focus
+        // is never lost.
+        // Kids profile switched in under an open adult title:
+        // known over-limit certification never plays.
+        guard store.kidsAllows(meta) else {
+            actionNote = store.tr(
+                "هذا العنوان غير متاح في ملف الأطفال.",
+                "This title is not available in the kids profile.")
+            return
+        }
+        guard !playInFlight, playback == nil,
+              stream.isPlayable || stream.isDebridResolvable
         else { return }
+        playInFlight = true
+        playGeneration += 1
+        let generation = playGeneration
+        let profileID = store.activeProfileID
         let info = StreamParser.parse(stream)
         // Snapshot everything episode-specific NOW. The async
         // path below (Debrid resolve, Trakt pull) used to read
@@ -2476,10 +2875,13 @@ struct DetailView: View {
         let episode = activeVideo
         let subtitleList = subtitles
         let preferredSubtitle = effectiveSubtitle
+        // Only an actually-chosen/remembered language is
+        // written back; folding in the Settings default here
+        // froze it into server memory, so later Settings
+        // changes were ignored for this title forever.
         let subtitleLanguage = chosenSubtitle?.lang
             ?? store.serverMemory(metaID: preview.id)?
                 .subtitleLanguage
-            ?? store.settings.preferredSubtitleLanguage
         let title = meta.name
         let subtitleLine: String = {
             var parts: [String] = []
@@ -2505,14 +2907,38 @@ struct DetailView: View {
         // resolution / Infuse handoff poisoned the memory with
         // servers that never played.
         func rememberAfterSuccess() {
-            guard let addonName else { return }
+            // Key memory by add-on IDENTITY (manifest URL),
+            // not display name: two same-named add-on configs
+            // shared one memory and restored each other's
+            // server. Legacy name-keyed memories still match
+            // in computeBestStream.
+            guard let identity = addonID ?? addonName
+            else { return }
             store.rememberServer(
-                metaID: preview.id, addonName: addonName,
+                metaID: preview.id, addonName: identity,
                 info: info, subtitleLanguage: subtitleLanguage)
         }
-        Task { @MainActor in
-            guard let ready = await debridResolved(stream)
-            else { return }
+        playTask?.cancel()
+        playTask = Task { @MainActor in
+            func stillCurrent() -> Bool {
+                generation == playGeneration
+                    && profileID == store.activeProfileID
+                    && !Task.isCancelled
+            }
+            guard let ready = await debridResolved(
+                stream, contextID: videoID) else {
+                if stillCurrent() { playInFlight = false }
+                return
+            }
+            // Episode/profile changed mid-resolve: do not
+            // present the old episode under the new selection.
+            guard stillCurrent(), videoID == activeVideoID
+            else {
+                if generation == playGeneration {
+                    playInFlight = false
+                }
+                return
+            }
             // Every play path funnels through here (Play,
             // «إعداداتي», episode press, stream row,
             // comparison), so this is the one routing decision:
@@ -2524,25 +2950,30 @@ struct DetailView: View {
                 || (store.settings.routeProfile7ToInfuse
                     && info.dvProfileLabel == "Profile 7 FEL")
             if routeToInfuse {
-                if await playInInfuse(
+                let opened = await playInInfuse(
                     ready, videoID: videoID, episode: episode,
                     subtitleList: subtitleList,
-                    preferredSubtitle: preferredSubtitle) {
+                    preferredSubtitle: preferredSubtitle)
+                if opened, stillCurrent() {
                     rememberAfterSuccess()
+                }
+                // Infuse is external: release the guard either
+                // way so returning to Wamda can play again.
+                if generation == playGeneration {
+                    playInFlight = false
                 }
             } else {
                 await store.trakt.pullSync(force: true)
-                let fraction: Double?
-                if let episode {
-                    fraction = episodeProgress(episode)
-                } else {
-                    let canonicalID = TraktIdentity.parse(
-                        videoID: videoID, metaID: preview.id,
-                        type: preview.type)?.localVideoID
-                    fraction = store.activeProfile.progress[videoID]
-                        ?? canonicalID.flatMap {
-                            store.activeProfile.progress[$0] }
+                guard stillCurrent(),
+                      videoID == activeVideoID else {
+                    if generation == playGeneration {
+                        playInFlight = false
+                    }
+                    return
                 }
+                let fraction: Double? = episode.map {
+                    episodeProgress($0)
+                } ?? movieProgress()
                 let resume = (fraction ?? 0) > 0
                     && (fraction ?? 0) < 0.95
                     ? (fraction ?? 0)
@@ -2587,10 +3018,9 @@ struct DetailView: View {
     private func streamRow(_ ranked: RankedStream) -> some View {
         let stream = ranked.stream
         let info = ranked.info
-        let isFocusedCard = focusedStreamID == ranked.id
         let lines = streamDetailLines(info)
         return Button {
-            playStream(stream, addonName: ranked.addonName)
+            playStream(stream, addonName: ranked.addonName, addonID: ranked.addonID)
         } label: {
             VStack(alignment: .leading, spacing: 14) {
                 streamCardBadges(info)
@@ -2621,7 +3051,8 @@ struct DetailView: View {
                     }
                 } else {
                     VStack(alignment: .trailing, spacing: 6) {
-                        ForEach(lines, id: \.self) { line in
+                        ForEach(Array(lines.enumerated()),
+                                id: \.offset) { _, line in
                             Text(line)
                                 .font(.system(size: 27,
                                               weight: .medium))
@@ -2670,21 +3101,11 @@ struct DetailView: View {
             .padding(.horizontal, 28)
             .padding(.vertical, 24)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 28,
-                                 style: .continuous)
-                    .fill(LinearGradient(
-                        colors: isFocusedCard
-                            ? [Color(red: 0.60, green: 0.71,
-                                     blue: 0.82),
-                               Color(red: 0.43, green: 0.57,
-                                     blue: 0.72)]
-                            : [Color(red: 0.33, green: 0.41,
-                                     blue: 0.51),
-                               Color(red: 0.23, green: 0.31,
-                                     blue: 0.41)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing)))
+            // Bright only under REAL focus: keying this off
+            // the FocusState value left a stale bright card
+            // beside the actually-focused element (dual
+            // cursor) when focus moved to a non-stream row.
+            .modifier(StreamCardBackground())
             // Card geometry is fixed by the photo (badges and
             // add-on left, details and ▶ right) in both UI
             // languages; Arabic text still renders RTL inside.
@@ -2700,18 +3121,39 @@ struct DetailView: View {
             // Per-stream external player, long-press (the old
             // side button broke the full-width card).
             Button {
-                let addonName = ranked.addonName
+                guard !playInFlight, playback == nil else {
+                    return
+                }
+                playInFlight = true
+                playGeneration += 1
+                let generation = playGeneration
+                let profileID = store.activeProfileID
+                let episodeID = activeVideoID
+                let addonID = ranked.addonID
                 let info = ranked.info
-                Task { @MainActor in
-                    if let ready = await debridResolved(stream),
-                       await playInInfuse(ready) {
+                let subtitleLanguage = chosenSubtitle?.lang
+                    ?? store.serverMemory(metaID: preview.id)?
+                        .subtitleLanguage
+                playTask?.cancel()
+                playTask = Task { @MainActor in
+                    defer {
+                        if generation == playGeneration {
+                            playInFlight = false
+                        }
+                    }
+                    guard let ready = await debridResolved(
+                        stream, contextID: episodeID),
+                          generation == playGeneration,
+                          profileID == store.activeProfileID,
+                          episodeID == activeVideoID
+                    else { return }
+                    if await playInInfuse(ready),
+                       generation == playGeneration,
+                       profileID == store.activeProfileID {
                         store.rememberServer(
                             metaID: preview.id,
-                            addonName: addonName, info: info,
-                            subtitleLanguage: chosenSubtitle?.lang
-                                ?? store.serverMemory(
-                                    metaID: preview.id)?
-                                    .subtitleLanguage)
+                            addonName: addonID, info: info,
+                            subtitleLanguage: subtitleLanguage)
                     }
                 }
             } label: {
@@ -2908,20 +3350,13 @@ struct DetailView: View {
 
         await store.trakt.pullSync(force: true)
 
-        // Progress under any of the episode's identity aliases.
-        let fraction: Double?
-        if let episode {
-            fraction = episodeProgress(episode)
-        } else {
-            let canonicalID = TraktIdentity.parse(
-                videoID: videoID, metaID: preview.id,
-                type: preview.type)?.localVideoID
-            fraction = store.activeProfile.progress[videoID]
-                ?? canonicalID.flatMap {
-                    store.activeProfile.progress[$0] }
-        }
+        // Furthest progress under any identity alias; a
+        // finished title (>=95%) restarts instead of resuming
+        // at the credits in Infuse.
+        let fraction = episode.map { episodeProgress($0) }
+            ?? movieProgress()
         var positionSeconds: Int?
-        if let fraction, fraction > 0,
+        if fraction > 0, fraction < 0.95,
            let runtimeMinutes = parsedRuntimeMinutes {
             positionSeconds = Int(fraction * Double(runtimeMinutes) * 60)
         }
@@ -2935,7 +3370,7 @@ struct DetailView: View {
             .subtitleLanguage
             ?? store.settings.preferredSubtitleLanguage
         let subtitle = preferredSubtitle ?? subtitleList.first {
-            $0.lang.lowercased().hasPrefix(preferred.lowercased())
+            Self.subtitleLanguageMatches($0.lang, preferred)
         } ?? subtitleList.first
 
         let opened = await ExternalPlayerService.openInInfuse(
@@ -2977,8 +3412,25 @@ struct DetailView: View {
 
     // MARK: Loading
 
+    /// First occurrence wins; duplicate ids from add-ons
+    /// (videos/cast/similar/subtitles) broke ForEach identity
+    /// and focus.
+    private static func deduped<T, K: Hashable>(
+        _ items: [T], by key: (T) -> K) -> [T] {
+        var seen = Set<K>()
+        return items.filter { seen.insert(key($0)).inserted }
+    }
+
     @MainActor
     private func loadDetail() async {
+        detailGeneration += 1
+        let generation = detailGeneration
+        let profileID = store.activeProfileID
+        func stillCurrent() -> Bool {
+            generation == detailGeneration
+                && profileID == store.activeProfileID
+                && !Task.isCancelled
+        }
         let client = store.addonClient
         // Arabic-preferring merged meta from ALL metadata
         // add-ons, delivered progressively: the page renders
@@ -2988,15 +3440,17 @@ struct DetailView: View {
             addons: store.enabledAddons, type: preview.type,
             id: preview.id, preview: preview,
             onPartial: { partial in
+                guard stillCurrent() else { return }
                 var partial = partial
-                partial.videos = AddonClient.sortedVideos(
-                    partial.videos)
+                partial.videos = Self.deduped(
+                    AddonClient.sortedVideos(partial.videos)
+                        ?? [], by: \.id)
                 detail = partial
                 if defaultVideoID == nil {
                     refreshDefaultEpisode()
                 }
             })
-        guard !Task.isCancelled else { return }
+        guard stillCurrent() else { return }
         guard var loaded else {
             // Failure is visible and retryable, not a silent
             // preview-only page.
@@ -3006,7 +3460,9 @@ struct DetailView: View {
             return
         }
         detailFailed = false
-        loaded.videos = AddonClient.sortedVideos(loaded.videos)
+        loaded.videos = Self.deduped(
+            AddonClient.sortedVideos(loaded.videos) ?? [],
+            by: \.id)
         detail = loaded
         // Episode identity is known now: restore that
         // episode's subtitle-file choice (onAppear ran before
@@ -3015,19 +3471,32 @@ struct DetailView: View {
         if subtitleChoiceLoaded { restoreSubtitleChoice() }
         // Ratings, cast and similar in parallel — ratings used
         // to be awaited before cast/similar even started.
-        Task { @MainActor in
-            ratings = await RatingsService.ratings(
-                for: loaded, store: store)
-        }
-        Task { @MainActor in
-            castMembers = await DiscoveryService.cast(for: loaded)
-            castLoaded = true
-        }
-        Task { @MainActor in
-            similarTitles = await DiscoveryService.similar(
-                for: loaded, store: store)
-            similarLoaded = true
-        }
+        extrasTasks.forEach { $0.cancel() }
+        extrasTasks = [
+            Task { @MainActor in
+                let fetched = await RatingsService.ratings(
+                    for: loaded, store: store)
+                guard stillCurrent() else { return }
+                ratings = fetched
+            },
+            Task { @MainActor in
+                let fetched = await DiscoveryService.cast(
+                    for: loaded)
+                guard stillCurrent() else { return }
+                castMembers = Self.deduped(fetched, by: \.id)
+                castLoaded = true
+            },
+            Task { @MainActor in
+                let fetched = await DiscoveryService.similar(
+                    for: loaded, store: store)
+                guard stillCurrent() else { return }
+                // Never recommend the title itself.
+                similarTitles = Self.deduped(
+                    fetched.filter { $0.id != preview.id },
+                    by: \.id)
+                similarLoaded = true
+            },
+        ]
     }
 
     @MainActor
@@ -3038,11 +3507,23 @@ struct DetailView: View {
         // the client's per-add-on error handling can still
         // return (partial/stale) groups, which used to
         // overwrite the new episode's streams.
+        streamsGeneration += 1
+        let generation = streamsGeneration
+        let profileID = store.activeProfileID
+        func stillCurrent(_ requestedID: String) -> Bool {
+            generation == streamsGeneration
+                && profileID == store.activeProfileID
+                && streamRequestID == requestedID
+                && !Task.isCancelled
+        }
         guard let requestedID = streamRequestID else {
             // Series with no episode selected/known yet: issue
             // no series-level request (see streamRequestID).
             streamGroups = []
             cachedRanked = []
+            cachedDisplayed = []
+            cachedBest = nil
+            cachedMySettings = nil
             subtitles = []
             isLoadingStreams = false
             return
@@ -3050,6 +3531,12 @@ struct DetailView: View {
         guard !store.enabledAddons.isEmpty else {
             pendingAutoPlayNext = false
             pendingStreamFocus = false
+            streamGroups = []
+            cachedRanked = []
+            cachedDisplayed = []
+            cachedBest = nil
+            cachedMySettings = nil
+            subtitles = []
             isLoadingStreams = false
             return
         }
@@ -3059,6 +3546,9 @@ struct DetailView: View {
         // playable while this episode loads.
         streamGroups = []
         cachedRanked = []
+        cachedDisplayed = []
+        cachedBest = nil
+        cachedMySettings = nil
         rankedSignature = ""
         subtitles = []
         arabicSubtitles = nil
@@ -3068,12 +3558,14 @@ struct DetailView: View {
         // re-query of every subtitle add-on), keeping
         // isLoadingStreams true and Play blocked long after
         // the streams themselves had arrived.
-        Task { @MainActor in
+        subtitleTask?.cancel()
+        subtitleTask = Task { @MainActor in
             let fetched = await client.allSubtitles(
                 addons: store.enabledAddons, type: preview.type,
                 videoID: requestedID)
-            guard streamRequestID == requestedID else { return }
-            subtitles = fetched
+            guard stillCurrent(requestedID) else { return }
+            // Picker identity is the URL: duplicates collided.
+            subtitles = Self.deduped(fetched, by: \.url)
             if fetched.contains(where: {
                 DiscoveryService.isArabicLanguage($0.lang)
             }) {
@@ -3089,7 +3581,7 @@ struct DetailView: View {
                     .arabicSubtitlesAvailable(
                         store: store, type: preview.type,
                         videoIDs: ids)
-                guard streamRequestID == requestedID else {
+                guard stillCurrent(requestedID) else {
                     return
                 }
                 arabicSubtitles = available ? true : nil
@@ -3101,12 +3593,11 @@ struct DetailView: View {
             addons: store.enabledAddons, type: preview.type,
             videoID: requestedID,
             onPartial: { groups in
-                guard streamRequestID == requestedID else { return }
+                guard stillCurrent(requestedID) else { return }
                 streamGroups = groups
                 refreshRankedCache(force: true)
             })
-        guard !Task.isCancelled,
-              streamRequestID == requestedID else { return }
+        guard stillCurrent(requestedID) else { return }
         streamGroups = result.groups
         refreshRankedCache(force: true)
         streamsFailed = result.groups.isEmpty
@@ -3122,7 +3613,7 @@ struct DetailView: View {
         pendingStreamFocus = false
         if shouldAutoPlay {
             if let best = bestStream {
-                playStream(best.stream, addonName: best.addonName)
+                playStream(best.stream, addonName: best.addonName, addonID: best.addonID)
             } else {
                 // Nothing auto-qualifies: land focus in the
                 // source list so the episode press still ends
@@ -3136,6 +3627,30 @@ struct DetailView: View {
     }
 }
 
+
+/// Stream-card fill: brighter blue-grey only while the card
+/// genuinely holds focus (environment), never from a stale
+/// FocusState value.
+private struct StreamCardBackground: ViewModifier {
+    @Environment(\.isFocused) private var isFocused
+    func body(content: Content) -> some View {
+        content.background(
+            RoundedRectangle(cornerRadius: 28,
+                             style: .continuous)
+                .fill(LinearGradient(
+                    colors: isFocused
+                        ? [Color(red: 0.60, green: 0.71,
+                                 blue: 0.82),
+                           Color(red: 0.43, green: 0.57,
+                                 blue: 0.72)]
+                        : [Color(red: 0.33, green: 0.41,
+                                 blue: 0.51),
+                           Color(red: 0.23, green: 0.31,
+                                 blue: 0.41)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing)))
+    }
+}
 
 /// Items 5/8: THE single focus indicator for Detail and the
 /// player. Frosted snowy glass: an ultra-thin material wash
@@ -3292,7 +3807,12 @@ struct TrailerPreviewView: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ view: TrailerPreviewUIView, context: Context) {}
+    func updateUIView(_ view: TrailerPreviewUIView,
+                      context: Context) {
+        // URL/headers changed under a live preview (new
+        // trailer answer): restart instead of playing stale.
+        view.start(url: url, headers: headers)
+    }
 
     static func dismantleUIView(_ view: TrailerPreviewUIView,
                                 coordinator: ()) {
@@ -3303,10 +3823,17 @@ struct TrailerPreviewView: UIViewRepresentable {
 final class TrailerPreviewUIView: UIView {
     private var player: AVPlayer?
     private var looper: AVPlayerLooper?
+    private var currentURL: URL?
+    private var currentHeaders: [String: String] = [:]
 
     override class var layerClass: AnyClass { AVPlayerLayer.self }
 
     func start(url: URL, headers: [String: String]) {
+        guard currentURL != url
+                || currentHeaders != headers else { return }
+        stop()
+        currentURL = url
+        currentHeaders = headers
         let asset = AVURLAsset(
             url: url,
             options: headers.isEmpty ? nil : [
@@ -3323,7 +3850,11 @@ final class TrailerPreviewUIView: UIView {
 
     func stop() {
         player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        (layer as? AVPlayerLayer)?.player = nil
         player = nil
         looper = nil
+        currentURL = nil
+        currentHeaders = [:]
     }
 }

@@ -14,10 +14,26 @@ enum L10n {
     /// was configured for Arabic, so Wamda checks instead of
     /// assuming.
     static func containsArabic(_ text: String) -> Bool {
-        text.unicodeScalars.contains {
-            (0x0600...0x06FF).contains($0.value)
-                || (0x0750...0x077F).contains($0.value)
-                || (0xFB50...0xFDFF).contains($0.value)
+        // Arabic LETTERS only: Arabic-Indic digits/punctuation
+        // in an otherwise English synopsis ("٢٠٢٤") used to
+        // count as Arabic and win over real Arabic text.
+        // Includes Arabic Extended-A (08A0…), which the old
+        // ranges missed.
+        text.unicodeScalars.contains { scalar in
+            let value = scalar.value
+            guard (0x0600...0x06FF).contains(value)
+                    || (0x0750...0x077F).contains(value)
+                    || (0x08A0...0x08FF).contains(value)
+                    || (0xFB50...0xFDFF).contains(value)
+                    || (0xFE70...0xFEFF).contains(value)
+            else { return false }
+            switch scalar.properties.generalCategory {
+            case .uppercaseLetter, .lowercaseLetter,
+                 .titlecaseLetter, .modifierLetter, .otherLetter:
+                return true
+            default:
+                return false
+            }
         }
     }
 
@@ -26,7 +42,12 @@ enum L10n {
     static func preferredDescription(arabic: String?,
                                      fallback: String?) -> String? {
         if let arabic, containsArabic(arabic) { return arabic }
-        return fallback ?? arabic
+        if let fallback,
+           !fallback.trimmingCharacters(
+               in: .whitespacesAndNewlines).isEmpty {
+            return fallback
+        }
+        return arabic
     }
 }
 

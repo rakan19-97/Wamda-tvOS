@@ -21,6 +21,11 @@ struct SplashView: View {
     @State private var faded = false
     @State private var player: AVAudioPlayer?
     @State private var finished = false
+    /// onAppear can fire again (overlay re-mount); the
+    /// timeline/sound must start exactly once, never stack
+    /// a second player or a second set of timers.
+    @State private var started = false
+    @State private var timelineStarted = false
     @FocusState private var focused: Bool
 
     private let letters = ["W", "a", "m", "d", "a"]
@@ -45,9 +50,22 @@ struct SplashView: View {
         .onPlayPauseCommand { finish() }
         .onTapGesture { finish() }
         .onAppear {
+            guard !started else { return }
+            started = true
             focused = true
             playSound()
-            runTimeline()
+        }
+        // One cancellable timeline task: skipping or the
+        // overlay leaving the tree cancels every pending
+        // step. The old DispatchQueue.asyncAfter chain kept
+        // firing into a torn-down splash (and stacked a
+        // second chain if onAppear re-fired).
+        .task {
+            await runTimeline()
+        }
+        .onDisappear {
+            player?.stop()
+            player = nil
         }
         .accessibilityLabel("Wamda")
     }
@@ -111,37 +129,61 @@ struct SplashView: View {
         .frame(width: 62, height: 106)
     }
 
-    private func runTimeline() {
+    @MainActor
+    private func runTimeline() async {
+        guard !timelineStarted else { return }
+        timelineStarted = true
         // Letters fade in one after another, opacity only:
         // each over 0.65 s, staggered 0.35 s, easeInOut so
-        // the appearance is gradual with no stutter.
-        for index in letters.indices {
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + 0.30 + Double(index) * 0.35) {
-                withAnimation(.easeInOut(duration: 0.65)) {
-                    lettersShown = index + 1
-                }
-            }
+        // the appearance is gradual with no stutter. The
+        // door swings at 1.35 s (with the creak), fade at
+        // 3.55 s, finish at 4.05 s — same timing as before,
+        // now sequential sleeps in one cancellable task.
+        try? await Task.sleep(nanoseconds: 300000000)
+        guard !Task.isCancelled, !finished else { return }
+        withAnimation(.easeInOut(duration: 0.65)) {
+            lettersShown = 1
         }
+        try? await Task.sleep(nanoseconds: 350000000)
+        guard !Task.isCancelled, !finished else { return }
+        withAnimation(.easeInOut(duration: 0.65)) {
+            lettersShown = 2
+        }
+        try? await Task.sleep(nanoseconds: 350000000)
+        guard !Task.isCancelled, !finished else { return }
+        withAnimation(.easeInOut(duration: 0.65)) {
+            lettersShown = 3
+        }
+        try? await Task.sleep(nanoseconds: 350000000)
+        guard !Task.isCancelled, !finished else { return }
         // The door swings open with the creak, which starts
         // faintly at ~1.4 s in the recording and swells from
         // ~1.8 s: one smooth hinge swing over the creak.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.35) {
-            withAnimation(.easeInOut(duration: 1.5)) {
-                doorOpen = 1
-            }
+        withAnimation(.easeInOut(duration: 1.5)) {
+            doorOpen = 1
         }
+        withAnimation(.easeInOut(duration: 0.65)) {
+            lettersShown = 4
+        }
+        try? await Task.sleep(nanoseconds: 350000000)
+        guard !Task.isCancelled, !finished else { return }
+        withAnimation(.easeInOut(duration: 0.65)) {
+            lettersShown = 5
+        }
+        try? await Task.sleep(nanoseconds: 1850000000)
+        guard !Task.isCancelled, !finished else { return }
         // Plain fade out at the end — no zoom.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.55) {
-            withAnimation(.easeInOut(duration: 0.45)) { faded = true }
+        withAnimation(.easeInOut(duration: 0.45)) {
+            faded = true
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4.05) {
-            finish()
-        }
+        try? await Task.sleep(nanoseconds: 500000000)
+        guard !Task.isCancelled, !finished else { return }
+        finish()
     }
 
     private func playSound() {
-        guard soundEnabled,
+        // Never stack players: one splash, one player.
+        guard player == nil, soundEnabled,
               let data = Data(base64Encoded: SplashSound.base64),
               let audioPlayer = try? AVAudioPlayer(data: data) else {
             return
@@ -154,6 +196,7 @@ struct SplashView: View {
         guard !finished else { return }
         finished = true
         player?.stop()
+        player = nil
         // Resign splash focus BEFORE handing off, so the
         // «من يشاهد؟» picker (RootView) is the single focus
         // owner from its first frame — a still-focused

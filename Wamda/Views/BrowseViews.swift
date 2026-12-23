@@ -32,6 +32,14 @@ struct DiscoverView: View {
     @State private var sections: [Section] = []
     @State private var isLoading = false
     @State private var loadTask: Task<Void, Never>?
+    /// Monotonic load generation: a superseded load (add-on/
+    /// profile/language change, retry) must never publish
+    /// over the newer one.
+    @State private var loadGeneration = 0
+    /// Cached banner candidates: computing them scanned every
+    /// section/item, and body asked for the hero several
+    /// times per pass — a focus move paid for all of it.
+    @State private var cachedBannerCandidates: [MetaPreview] = []
     // Rotating series banner (5-10 titles, pauses while focused;
     // left/right switches manually and resets the timer).
     @State private var bannerIndex = 0
@@ -42,8 +50,10 @@ struct DiscoverView: View {
     // Muted trailer preview when banner focus rests (direct only).
     @State private var bannerTrailer: AddonStream?
     @State private var bannerPreviewTask: Task<Void, Never>?
-    /// Last focused poster, restored on return from detail.
+    /// Last focused poster (type-scoped) + its row, restored
+    /// on return from detail.
     @State private var lastFocusedItemID: String?
+    @State private var lastFocusedRowID: String?
     /// Default focus is claimed once, when the banner (or, with
     /// no banner, the first row) first exists; restoration after
     /// a detail page must never be overridden by it.
@@ -79,7 +89,13 @@ struct DiscoverView: View {
                     title: store.tr("لا توجد إضافات بعد", "No add-ons yet"),
                     message: store.tr(
                         "استورد إضافاتك من الإعدادات عشان تظهر كتالوجاتها هنا للاكتشاف.",
-                        "Import your add-ons in Settings and their catalogs will show up here."))
+                        "Import your add-ons in Settings and their catalogs will show up here."),
+                    actionTitle: store.tr("قسم الإضافات",
+                                          "Add-ons"),
+                    action: {
+                        store.requestedSettingsSection = "addons"
+                        store.requestedAppSection = "settings"
+                    })
             } else if isLoading && sections.isEmpty {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -137,13 +153,18 @@ struct DiscoverView: View {
                                 items: section.items,
                                 onFocusItem: { item in
                                     if let item {
-                                        lastFocusedItemID = item.id
+                                        lastFocusedItemID =
+                                            item.typeScopedID
+                                        lastFocusedRowID =
+                                            section.id
                                     }
                                 },
                                 firstItemFocus: section.id
                                     == sections.first?.id
                                     ? $firstRowFocused : nil,
-                                restoreFocusID: lastFocusedItemID)
+                                restoreFocusID: lastFocusedItemID,
+                                rowID: section.id,
+                                restoreRowID: lastFocusedRowID)
                         }
                         if isLoading {
                             ProgressView()
@@ -164,15 +185,18 @@ struct DiscoverView: View {
                 .focusSection()
             }
         }
-        .task(id: store.addons.map {
-            "\($0.manifestURL):\($0.isEnabled ? 1 : 0)"
-        }.joined(separator: ",")) {
+        .task(id: loadSignature) {
             await load()
         }
         // Banner rotation: every ~6s, paused while the banner
-        // holds focus so the title never changes under the cursor.
-        .task(id: "\(bannerFocused)|\(bannerManualToken)") {
-            guard !bannerFocused else { return }
+        // holds focus (title never changes under the cursor)
+        // and while the user is down in the rows (rotating an
+        // off-screen banner re-rendered the page + fetched
+        // artwork behind the posters being browsed).
+        .task(id: "\(bannerFocused)|\(bannerManualToken)"
+              + "|\(lastFocusedItemID == nil)") {
+            guard !bannerFocused,
+                  lastFocusedItemID == nil else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 6_000_000_000)
                 guard !Task.isCancelled, bannerCandidates.count > 1
@@ -190,16 +214,43 @@ struct DiscoverView: View {
         .onExitCommand {
             store.requestedAppSection = "home"
         }
-        .onChange(of: bannerHero?.id) { _, heroID in
+        .onChange(of: bannerHero?.typeScopedID) { _, heroID in
             claimDefaultFocusIfNeeded(heroID: heroID)
         }
         .onChange(of: isLoading) { _, loading in
             if !loading {
-                claimDefaultFocusIfNeeded(heroID: bannerHero?.id)
+                claimDefaultFocusIfNeeded(
+                    heroID: bannerHero?.typeScopedID)
             }
+        }
+        .onChange(of: sections.count) { _, count in
+            // Content vanished under a claimed focus (add-ons
+            // disabled/removed): allow a fresh claim so Retry
+            // (or the empty state) can take focus instead of
+            // leaving it dropped.
+            if count == 0, !isLoading {
+                didClaimDefaultFocus = false
+                claimDefaultFocusIfNeeded(heroID: nil)
+            }
+        }
+        .onChange(of: store.activeProfileID) { _, _ in
+            // Stale profile rows: never show the previous
+            // profile's sections/banner/restore target while
+            // the new profile's catalogs load.
+            sections = []
+            cachedBannerCandidates = []
+            bannerIndex = 0
+            lastFocusedItemID = nil
+            lastFocusedRowID = nil
+            didClaimDefaultFocus = false
+            stopBannerPreview()
         }
         .onChange(of: bannerFocused) { _, focused in
             if focused, let hero = bannerHero {
+                // Back on the banner: row restore is done and
+                // rotation may resume once focus leaves again.
+                lastFocusedItemID = nil
+                lastFocusedRowID = nil
                 scheduleBannerPreview(for: hero)
             } else {
                 stopBannerPreview()
@@ -213,23 +264,71 @@ struct DiscoverView: View {
 
     // MARK: Rotating series banner
 
+    /// Reload when add-ons, their catalogs, profile, kids
+    /// state, or language change. The old signature watched
+    /// only manifest URL + enabled, so a manifest refresh
+    /// that changed catalogs, a profile switch, or a language
+    /// switch left stale rows on screen.
+    private var loadSignature: String {
+        var hasher = Hasher()
+        for addon in store.addons {
+            hasher.combine(addon.manifestURL)
+            hasher.combine(addon.isEnabled)
+            hasher.combine(addon.manifest.id)
+            for catalog in addon.manifest.catalogs ?? [] {
+                hasher.combine(catalog.type)
+                hasher.combine(catalog.id)
+                hasher.combine(catalog.name ?? "")
+                hasher.combine(catalog.extra?.contains {
+                    $0.isRequired == true
+                } ?? false)
+            }
+        }
+        hasher.combine(store.activeProfileID)
+        hasher.combine(store.activeProfile.isKidsProfile)
+        hasher.combine(store.settings.kidsMaxCertification.rawValue)
+        hasher.combine(store.settings.language.rawValue)
+        return String(hasher.finalize())
+    }
+
+    private var bannerCandidates: [MetaPreview] {
+        cachedBannerCandidates
+    }
+
     /// 5-10 series with backdrops from the loaded catalogs
     /// (any title as fallback while series are still loading).
-    private var bannerCandidates: [MetaPreview] {
+    /// Rebuilt once per publish, not per body pass.
+    private func refreshBannerCandidates() {
         var seen = Set<String>()
         var series: [MetaPreview] = []
         var rest: [MetaPreview] = []
         for section in sections {
             for item in section.items
-            where !item.isAnimeLike && seen.insert(item.id).inserted {
-                if item.type == "series", item.background != nil {
+            where !item.isAnimeLike
+                && seen.insert(item.typeScopedID).inserted {
+                let type = item.type.lowercased()
+                if ["series", "tv", "show"].contains(type),
+                   item.background != nil {
                     series.append(item)
                 } else if item.background != nil {
                     rest.append(item)
                 }
             }
         }
-        return Array((series + rest).prefix(10))
+        let fresh = Array((series + rest).prefix(10))
+        // Keep the same title showing across a progressive
+        // publish when it is still a candidate: swapping the
+        // banner identity under the cursor dropped focus.
+        let currentID = bannerHero?.typeScopedID
+        cachedBannerCandidates = fresh
+        if let currentID,
+           let index = fresh.firstIndex(where: {
+               $0.typeScopedID == currentID
+           }) {
+            bannerIndex = index
+        } else if bannerIndex >= fresh.count {
+            bannerIndex = 0
+        }
     }
 
     private var bannerHero: MetaPreview? {
@@ -255,7 +354,7 @@ struct DiscoverView: View {
                             maxPixelSize: 2560)
                     .frame(maxWidth: .infinity)
                     .frame(height: 1080)
-                    .id(meta.id)
+                    .id(meta.typeScopedID)
                     .transition(.opacity)
                 if bannerFocused,
                    let trailer = bannerTrailer,
@@ -366,11 +465,12 @@ struct DiscoverView: View {
                          + leadingChromeInset)
                 .padding(.trailing, WamdaMetrics.sideMargin)
                 .padding(.bottom, WamdaMetrics.verticalMargin)
-                .id(meta.id)
+                .id(meta.typeScopedID)
                 .transition(.opacity)
             }
             .frame(maxWidth: .infinity)
-            .animation(.easeInOut(duration: 0.8), value: meta.id)
+            .animation(.easeInOut(duration: 0.8),
+                       value: meta.typeScopedID)
         }
         .buttonStyle(WamdaFocusButtonStyle(cornerRadius: 0,
                                            scale: 1.0,
@@ -405,10 +505,18 @@ struct DiscoverView: View {
             bannerManualToken += 1
             scheduleBannerPreview(for: candidates[next])
         case .up:
+            // Resign first: two live FocusStates fought and
+            // focus snapped back to the banner.
+            bannerFocused = false
             NotificationCenter.default.post(
                 name: .wamdaFocusChrome, object: nil)
         case .down:
-            firstRowFocused = true
+            bannerFocused = false
+            if sections.isEmpty {
+                retryFocused = true
+            } else {
+                firstRowFocused = true
+            }
         @unknown default:
             break
         }
@@ -451,7 +559,8 @@ struct DiscoverView: View {
             try? await Task.sleep(
                 nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled, bannerFocused,
-                  bannerHero?.id == item.id,
+                  bannerHero?.typeScopedID
+                    == item.typeScopedID,
                   let trailer = await fetchedTrailer else { return }
             guard !Task.isCancelled, bannerFocused else { return }
             withAnimation { bannerTrailer = trailer }
@@ -479,25 +588,47 @@ struct DiscoverView: View {
     }
 
     private func load(force: Bool = false) async {
-        guard force || !isLoading else { return }
+        // No isLoading guard: a signature change cancels the
+        // old .task and starts this one while isLoading is
+        // still true — guarding on it swallowed the reload
+        // and left the previous profile/add-ons on screen.
+        // The generation token arbitrates publishing instead.
+        _ = force
+        loadGeneration += 1
+        let generation = loadGeneration
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            if generation == loadGeneration {
+                isLoading = false
+            }
+        }
 
         var jobs: [CatalogJob] = []
+        var seenSectionIDs = Set<String>()
         for addon in store.enabledAddons {
             for catalog in addon.manifest.catalogs ?? [] {
                 let requiresExtra = catalog.extra?.contains {
                     $0.isRequired == true
                 } ?? false
                 if requiresExtra { continue }
+                let sectionID = "\(addon.manifestURL)"
+                    + "|\(catalog.type)|\(catalog.id)"
+                // A manifest listing one catalog twice made
+                // duplicate section IDs (rows vanished).
+                guard seenSectionIDs.insert(sectionID).inserted
+                else { continue }
                 jobs.append(CatalogJob(
                     order: jobs.count,
-                    sectionID: "\(addon.manifestURL)|\(catalog.type)"
-                        + "|\(catalog.id)",
+                    sectionID: sectionID,
                     title: catalog.name ?? addon.manifest.name,
                     addon: addon, type: catalog.type,
                     catalogID: catalog.id, extra: [:]))
             }
+        }
+        if jobs.isEmpty {
+            sections = []
+            cachedBannerCandidates = []
+            return
         }
 
         // Fetch up to 4 catalogs at a time; publish each section as
@@ -516,36 +647,39 @@ struct DiscoverView: View {
                     guard let items, !items.isEmpty else {
                         return (job.order, nil)
                     }
-                    var seen = Set<String>()
-                    let unique = items.filter {
-                        seen.insert($0.id).inserted
-                    }
                     return (job.order, Section(
                         id: job.sectionID, title: job.title,
-                        items: Array(unique.prefix(40))))
+                        items: items
+                            .deduplicatedByTypeScopedID(
+                                limit: 40)))
                 }
             }
             for _ in 0..<min(8, jobs.count) { enqueueNext() }
             for await (order, section) in group {
-                if Task.isCancelled {
+                if Task.isCancelled
+                    || generation != loadGeneration {
                     group.cancelAll()
                     break
                 }
                 if let section {
                     loadedByOrder[order] = section
-                    publish(loadedByOrder)
+                    publish(loadedByOrder,
+                            generation: generation)
                 }
                 enqueueNext()
             }
         }
-        guard !Task.isCancelled else { return }
-        publish(loadedByOrder)
+        guard !Task.isCancelled,
+              generation == loadGeneration else { return }
+        publish(loadedByOrder, generation: generation)
         // Share loaded catalog posters with the screensaver.
         store.publishHomeCatalogItems(
             sections.flatMap { $0.items })
     }
 
-    private func publish(_ loadedByOrder: [Int: Section]) {
+    private func publish(_ loadedByOrder: [Int: Section],
+                         generation: Int) {
+        guard generation == loadGeneration else { return }
         // Cheap publish: kids filtering only for kids profiles,
         // no filtering/sorting pass over every section per arrival
         // (that, plus a GeometryReader per poster, was the freeze).
@@ -559,6 +693,7 @@ struct DiscoverView: View {
                 : Section(id: section.id, title: section.title,
                           items: items)
         }
+        refreshBannerCandidates()
     }
 }
 
@@ -568,81 +703,147 @@ struct LibraryView: View {
     @EnvironmentObject private var store: AppStore
     /// Default focus: first poster of the first non-empty row.
     @FocusState private var firstItemFocused: Bool
-    /// Last focused poster, restored on return from detail.
+    /// Last focused poster (type-scoped) + row, restored on
+    /// return from detail.
     @State private var lastFocusedItemID: String?
+    @State private var lastFocusedRowID: String?
+    /// Cached rows: mapping/filtering My List + every
+    /// collection on each body pass made focus moves pay
+    /// for the whole library.
+    @State private var cachedItems: [MetaPreview] = []
+    @State private var cachedCollections: [CollectionRow] = []
 
-    private var items: [MetaPreview] {
-        store.kidsFiltered(store.myListItems.map {
-            MetaPreview(id: $0.metaID, type: $0.type, name: $0.name, poster: $0.poster)
-        })
+    private struct CollectionRow: Identifiable {
+        var id: String
+        var name: String
+        var items: [MetaPreview]
     }
 
-    /// First collection that actually has posters (an empty
-    /// row has nothing focusable to claim default focus on).
-    private var firstNonEmptyCollectionID: String? {
-        store.activeProfile.collections
-            .first(where: { !$0.items.isEmpty })?.id
+    private func refreshLibrary() {
+        cachedItems = store.kidsFiltered(store.myListItems.map {
+            MetaPreview(id: $0.metaID, type: $0.type,
+                        name: $0.name, poster: $0.poster,
+                        background: $0.background)
+        }).deduplicatedByTypeScopedID(limit: 200)
+        // Empty collections (and duplicate collection ids)
+        // rendered title-only rows with nothing focusable;
+        // a library of only empty collections stranded focus.
+        var seen = Set<String>()
+        cachedCollections = store.activeProfile.collections
+            .compactMap { collection -> CollectionRow? in
+                guard seen.insert(collection.id).inserted
+                else { return nil }
+                let items = store.kidsFiltered(
+                    collection.items.map {
+                        MetaPreview(id: $0.metaID, type: $0.type,
+                                    name: $0.name,
+                                    poster: $0.poster,
+                                    background: $0.background)
+                    }).deduplicatedByTypeScopedID(limit: 200)
+                return items.isEmpty ? nil : CollectionRow(
+                    id: collection.id, name: collection.name,
+                    items: items)
+            }
     }
 
     var body: some View {
         Group {
-            if items.isEmpty && store.activeProfile.collections.isEmpty {
+            if cachedItems.isEmpty
+                && cachedCollections.isEmpty {
                 EmptyStateView(
                     symbol: "books.vertical",
                     title: store.tr("مكتبتك فارغة", "Your library is empty"),
                     message: store.tr(
                         "أضف أفلامًا ومسلسلات لقائمتك من صفحة التفاصيل، وبتظهر هنا مع مجموعاتك الخاصة.",
-                        "Add movies and shows from their detail pages; they'll appear here with your collections."))
+                        "Add movies and shows from their detail pages; they'll appear here with your collections."),
+                    actionTitle: store.tr("الرئيسية", "Home"),
+                    action: {
+                        store.requestedAppSection = "home"
+                    })
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading,
                                spacing: WamdaMetrics.rowSpacing) {
-                        PosterRow(
-                            title: store.tr("قائمتي", "My List"),
-                            items: items,
-                            onFocusItem: { item in
-                                if let item {
-                                    lastFocusedItemID = item.id
-                                }
-                            },
-                            firstItemFocus: items.isEmpty
-                                ? nil : $firstItemFocused,
-                            restoreFocusID: lastFocusedItemID)
-                        ForEach(store.activeProfile.collections) { collection in
+                        if !cachedItems.isEmpty {
                             PosterRow(
-                                title: collection.name,
-                                items: collection.items.map {
-                                    MetaPreview(id: $0.metaID, type: $0.type,
-                                                name: $0.name, poster: $0.poster)
-                                },
+                                title: store.tr("قائمتي", "My List"),
+                                items: cachedItems,
                                 onFocusItem: { item in
                                     if let item {
-                                        lastFocusedItemID = item.id
+                                        lastFocusedItemID =
+                                            item.typeScopedID
+                                        lastFocusedRowID =
+                                            "library.mylist"
                                     }
                                 },
-                                firstItemFocus: items.isEmpty
+                                firstItemFocus:
+                                    $firstItemFocused,
+                                restoreFocusID:
+                                    lastFocusedItemID,
+                                rowID: "library.mylist",
+                                restoreRowID:
+                                    lastFocusedRowID)
+                        }
+                        ForEach(cachedCollections) { collection in
+                            PosterRow(
+                                title: collection.name,
+                                items: collection.items,
+                                onFocusItem: { item in
+                                    if let item {
+                                        lastFocusedItemID =
+                                            item.typeScopedID
+                                        lastFocusedRowID =
+                                            collection.id
+                                    }
+                                },
+                                firstItemFocus: cachedItems.isEmpty
                                     && collection.id
-                                        == firstNonEmptyCollectionID
+                                        == cachedCollections
+                                            .first?.id
                                     ? $firstItemFocused : nil,
-                                restoreFocusID: lastFocusedItemID)
+                                restoreFocusID:
+                                    lastFocusedItemID,
+                                rowID: collection.id,
+                                restoreRowID:
+                                    lastFocusedRowID)
                         }
                     }
                     .padding(.top, WamdaMetrics.verticalMargin)
                     .padding(.bottom, WamdaMetrics.verticalMargin)
                 }
                 .focusSection()
-                // First entry: first poster. Restoration is
-                // handled by PosterRow (restoreFocusID), which
-                // runs on the row's own appear; only claim the
-                // default when nothing is being restored.
-                .onAppear {
-                    if lastFocusedItemID == nil {
-                        Task { @MainActor in
-                            firstItemFocused = true
-                        }
-                    }
+            }
+        }
+        .onAppear {
+            refreshLibrary()
+            // First entry: first poster. Restoration is
+            // handled by PosterRow (restoreFocusID); only
+            // claim the default when nothing is restored.
+            if lastFocusedItemID == nil,
+               !cachedItems.isEmpty
+                || !cachedCollections.isEmpty {
+                Task { @MainActor in
+                    firstItemFocused = true
                 }
             }
+        }
+        .onChange(of: store.activeProfileID) { _, _ in
+            // Stale profile rows/restore target.
+            lastFocusedItemID = nil
+            lastFocusedRowID = nil
+            refreshLibrary()
+        }
+        .onChange(of: store.activeProfile.isKidsProfile) {
+            _, _ in refreshLibrary()
+        }
+        .onChange(of: store.activeProfile.library.count) {
+            _, _ in refreshLibrary()
+        }
+        .onChange(of: store.activeProfile.watchlist.count) {
+            _, _ in refreshLibrary()
+        }
+        .onChange(of: store.activeProfile.collections.count) {
+            _, _ in refreshLibrary()
         }
     }
 }
@@ -693,6 +894,17 @@ struct SearchView: View {
     /// add-on's search catalog declares.
     @State private var typeFilter: String? = nil
     @State private var genreFilter: String? = nil
+    /// Cached filtered results + genre chips. Body used to
+    /// recompute both several times per pass (results column,
+    /// count, chips, two onChange observers), each genre
+    /// rebuilding the alias dictionary — typing/focus lag.
+    @State private var cachedFiltered: [MetaPreview] = []
+    @State private var cachedGenres: [GenreOption] = []
+    /// Focus ownership for the chips + keyboard bridge, which
+    /// previously had no FocusState: focus sat there while
+    /// both tracked states read nil.
+    @FocusState private var focusedChipID: String?
+    @FocusState private var keyboardButtonFocused: Bool
 
     private var keyboardIsArabic: Bool {
         keyboardArabicOverride
@@ -704,7 +916,10 @@ struct SearchView: View {
     private static func canonicalGenre(_ genre: String) -> String {
         let value = genre.trimmingCharacters(
             in: .whitespaces).lowercased()
-        let aliases: [String: String] = [
+        return genreAliases[value] ?? value
+    }
+
+    private static let genreAliases: [String: String] = [
             "action": "action", "أكشن": "action", "اكشن": "action",
             "adventure": "adventure", "مغامرة": "adventure",
             "مغامرات": "adventure",
@@ -730,14 +945,18 @@ struct SearchView: View {
             "اثارة": "thriller", "تشويق": "thriller",
             "war": "war", "حرب": "war",
             "western": "western", "غربي": "western",
-        ]
-        return aliases[value] ?? value
-    }
+    ]
 
     private func genreLabel(_ canonical: String,
                             sample: String) -> String {
         let arabic = store.settings.language == .arabic
-        let labels: [String: (String, String)] = [
+        if let pair = genreLabels[canonical] {
+            return arabic ? pair.0 : pair.1
+        }
+        return sample
+    }
+
+    private static let genreLabels: [String: (String, String)] = [
             "action": ("أكشن", "Action"),
             "adventure": ("مغامرات", "Adventure"),
             "animation": ("رسوم متحركة", "Animation"),
@@ -756,15 +975,11 @@ struct SearchView: View {
             "thriller": ("إثارة", "Thriller"),
             "war": ("حرب", "War"),
             "western": ("غربي", "Western"),
-        ]
-        if let pair = labels[canonical] {
-            return arabic ? pair.0 : pair.1
-        }
-        return sample
-    }
+    ]
 
-    /// Results after type + genre filters.
-    private var filteredResults: [MetaPreview] {
+    /// Results after type + genre filters (cached in
+    /// cachedFiltered; recomputed only when inputs change).
+    private func computeFilteredResults() -> [MetaPreview] {
         results.filter { item in
             if let typeFilter,
                !AddonResource.typesMatch(item.type, typeFilter) {
@@ -788,7 +1003,7 @@ struct SearchView: View {
 
     /// Genres actually present in the type-filtered results,
     /// most frequent first (canonical key + a sample label).
-    private var availableGenres: [GenreOption] {
+    private func computeAvailableGenres() -> [GenreOption] {
         var counts: [String: Int] = [:]
         var samples: [String: String] = [:]
         for item in results {
@@ -815,6 +1030,70 @@ struct SearchView: View {
                 key: $0,
                 label: genreLabel(
                     $0, sample: samples[$0] ?? $0)) }
+    }
+
+    /// Recompute cached filtered/genres once per input
+    /// change, drop a genre filter that no longer exists,
+    /// and keep focus inside the grid if its poster vanished.
+    private func refreshSearchCaches() {
+        cachedGenres = computeAvailableGenres()
+        if let genreFilter,
+           !cachedGenres.contains(where: {
+               $0.key == genreFilter
+           }) {
+            self.genreFilter = nil
+        }
+        cachedFiltered = computeFilteredResults()
+        validateFocusedResult()
+    }
+
+    private func validateFocusedResult() {
+        guard let staleID = focusedResultID,
+              !cachedFiltered.contains(where: {
+                  $0.typeScopedID == staleID
+              }) else { return }
+        // Only re-aim when focus actually was in the grid.
+        // While the user types on the keyboard (or sits on a
+        // chip), a republish must never yank focus into the
+        // results; just forget the stale poster.
+        guard focusedKeyID == nil, focusedChipID == nil,
+              !keyboardButtonFocused else {
+            focusedResultID = nil
+            return
+        }
+        let firstID = cachedFiltered.first?.typeScopedID
+        // Next runloop: re-aiming focus inside the update
+        // that removed the poster fought the focus engine.
+        DispatchQueue.main.async {
+            guard focusedResultID == nil
+                    || focusedResultID == staleID else {
+                return
+            }
+            if let firstID {
+                focusedResultID = firstID
+            } else {
+                focusedResultID = nil
+                focusedKeyID = keyboardEntryKeyID
+            }
+        }
+    }
+
+    /// Add-on/search-catalog signature: results from a
+    /// removed/disabled add-on must not stay on screen.
+    private var searchAddonSignature: String {
+        var hasher = Hasher()
+        for addon in store.addons {
+            hasher.combine(addon.manifestURL)
+            hasher.combine(addon.isEnabled)
+            hasher.combine(addon.manifest.id)
+            for catalog in addon.manifest.catalogs ?? []
+            where catalog.supportsSearch {
+                hasher.combine(catalog.type)
+                hasher.combine(catalog.id)
+            }
+        }
+        hasher.combine(store.settings.language.rawValue)
+        return String(hasher.finalize())
     }
 
     /// Key rows in VISUAL left-to-right order (the panel forces
@@ -898,48 +1177,44 @@ struct SearchView: View {
         .onChange(of: focusedResultID) { _, newValue in
             if let newValue { lastFocusedResultID = newValue }
         }
-        .onChange(of: filteredResults.map(\.id)) { _, newIDs in
-            // A live republish removed the focused poster:
-            // keep focus in the grid (first result) or hand it
-            // back to the keyboard, never drop it entirely.
-            guard let staleID = focusedResultID,
-                  !newIDs.contains(staleID) else {
-                return
-            }
-            // Next runloop: re-aiming focus inside the update
-            // that removed the poster fought the focus engine
-            // elsewhere in the app.
-            DispatchQueue.main.async {
-                guard focusedResultID == nil
-                        || focusedResultID == staleID else {
-                    return
-                }
-                if let first = newIDs.first {
-                    focusedResultID = first
-                } else {
-                    focusedResultID = nil
-                    focusedKeyID = keyboardEntryKeyID
-                }
-            }
+        .onChange(of: results) { _, _ in
+            refreshSearchCaches()
+        }
+        .onChange(of: typeFilter) { _, _ in
+            refreshSearchCaches()
+        }
+        .onChange(of: genreFilter) { _, _ in
+            refreshSearchCaches()
+        }
+        .onChange(of: store.settings.language) { _, _ in
+            refreshSearchCaches()
         }
         .onAppear {
+            refreshSearchCaches()
             // Returning from a result's detail page restores
             // that poster; first entry focuses the keyboard.
             // Deferred: claiming focus synchronously in
             // onAppear fought the chrome's own claim before.
             Task { @MainActor in
                 if let lastFocusedResultID,
-                   results.contains(
-                    where: { $0.id == lastFocusedResultID }) {
+                   cachedFiltered.contains(where: {
+                       $0.typeScopedID == lastFocusedResultID
+                   }) {
                     focusedResultID = lastFocusedResultID
                 } else {
                     focusedKeyID = keyboardEntryKeyID
                 }
             }
         }
-        .onChange(of: availableGenres.map { $0.key }) { _, keys in
-            if let genreFilter, !keys.contains(genreFilter) {
-                self.genreFilter = nil
+        .onChange(of: searchAddonSignature) { _, _ in
+            // Add-on removed/disabled or language changed:
+            // stale results from it must not stay searchable.
+            if query.trimmingCharacters(
+                in: .whitespaces).isEmpty {
+                results = []
+                searchedOnce = false
+            } else {
+                runSearch()
             }
         }
         .onChange(of: store.activeProfileID) { _, _ in
@@ -947,6 +1222,12 @@ struct SearchView: View {
             // the previous profile must not stay on screen
             // in a kids profile.
             results = store.kidsFiltered(results)
+            if let lastFocusedResultID,
+               !results.contains(where: {
+                   $0.typeScopedID == lastFocusedResultID
+               }) {
+                self.lastFocusedResultID = nil
+            }
             if !query.trimmingCharacters(
                 in: .whitespaces).isEmpty {
                 runSearch()
@@ -966,6 +1247,10 @@ struct SearchView: View {
             let term = newValue.trimmingCharacters(
                 in: .whitespaces)
             if term.isEmpty {
+                // Invalidate any in-flight search too: its
+                // late publish must not resurrect results
+                // for a cleared query.
+                searchGeneration += 1
                 results = []
                 searchedOnce = false
                 isSearching = false
@@ -1151,10 +1436,11 @@ struct SearchView: View {
             HStack(spacing: 14) {
                 Image(systemName: "rectangle.grid.2x2")
                     .font(.system(size: 26, weight: .semibold))
-                Text(results.isEmpty
+                Text(cachedFiltered.isEmpty
                      ? store.tr("إلى النتائج", "To Results")
-                     : store.tr("إلى النتائج (\(results.count))",
-                                "To Results (\(results.count))"))
+                     : store.tr(
+                        "إلى النتائج (\(cachedFiltered.count))",
+                        "To Results (\(cachedFiltered.count))"))
                     .font(WamdaTypography.font(
                         store.settings, size: 28,
                         weight: .bold))
@@ -1179,11 +1465,12 @@ struct SearchView: View {
 
     private func goToResults() {
         if let lastFocusedResultID,
-           filteredResults.contains(
-            where: { $0.id == lastFocusedResultID }) {
+           cachedFiltered.contains(where: {
+               $0.typeScopedID == lastFocusedResultID
+           }) {
             focusedResultID = lastFocusedResultID
-        } else if let first = filteredResults.first {
-            focusedResultID = first.id
+        } else if let first = cachedFiltered.first {
+            focusedResultID = first.typeScopedID
         } else {
             // Nothing to cross to yet: search right now
             // instead of waiting out the debounce.
@@ -1203,8 +1490,8 @@ struct SearchView: View {
                         weight: .bold))
                     .foregroundColor(.white)
                     .lineLimit(1)
-                if !filteredResults.isEmpty {
-                    Text("\(filteredResults.count)")
+                if !cachedFiltered.isEmpty {
+                    Text("\(cachedFiltered.count)")
                         .font(WamdaTypography.font(
                             store.settings, size: 28,
                             weight: .semibold))
@@ -1232,6 +1519,7 @@ struct SearchView: View {
                 }
                 .buttonStyle(SearchGlassKeyStyle(
                     cornerRadius: 29, expands: false))
+                .focused($keyboardButtonFocused)
             }
 
             filterChips
@@ -1276,7 +1564,7 @@ struct SearchView: View {
                     message: store.tr(
                         "جرّب كلمة ثانية، أو تأكد أن إضافاتك تدعم البحث.",
                         "Try another term, or check that your add-ons support search."))
-            } else if !results.isEmpty && filteredResults.isEmpty
+            } else if !results.isEmpty && cachedFiltered.isEmpty
                         && !isSearching {
                 searchEmptyState(
                     symbol: "line.3.horizontal.decrease.circle",
@@ -1291,14 +1579,15 @@ struct SearchView: View {
                         columns: WamdaMetrics.posterGridColumns(store.settings),
                         spacing: WamdaMetrics.rowSpacing
                     ) {
-                        ForEach(filteredResults) { meta in
+                        ForEach(cachedFiltered,
+                                id: \.typeScopedID) { meta in
                             NavigationLink(value: meta) {
                                 PosterCard(meta: meta)
                             }
                             .buttonStyle(
                                 WamdaPosterFocusButtonStyle())
                             .focused($focusedResultID,
-                                     equals: meta.id)
+                                     equals: meta.typeScopedID)
                         }
                     }
                     // Room for the focus scale/ring so the
@@ -1325,6 +1614,7 @@ struct SearchView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 14) {
                 filterChip(
+                    id: "chip-all",
                     title: store.tr("الكل", "All"),
                     selected: typeFilter == nil
                         && genreFilter == nil) {
@@ -1332,19 +1622,22 @@ struct SearchView: View {
                     genreFilter = nil
                 }
                 filterChip(
+                    id: "chip-movie",
                     title: store.tr("أفلام", "Movies"),
                     selected: typeFilter == "movie") {
                     typeFilter = typeFilter == "movie"
                         ? nil : "movie"
                 }
                 filterChip(
+                    id: "chip-series",
                     title: store.tr("مسلسلات", "Series"),
                     selected: typeFilter == "series") {
                     typeFilter = typeFilter == "series"
                         ? nil : "series"
                 }
-                ForEach(availableGenres) { genre in
+                ForEach(cachedGenres) { genre in
                     filterChip(
+                        id: "chip-genre-" + genre.key,
                         title: genre.label,
                         selected: genreFilter == genre.key) {
                         genreFilter = genreFilter == genre.key
@@ -1360,7 +1653,8 @@ struct SearchView: View {
         .focusSection()
     }
 
-    private func filterChip(title: String, selected: Bool,
+    private func filterChip(id: String, title: String,
+                            selected: Bool,
                             action: @escaping () -> Void)
         -> some View {
         Button(action: action) {
@@ -1373,6 +1667,7 @@ struct SearchView: View {
                 .frame(height: 58)
         }
         .buttonStyle(SearchFilterChipStyle(selected: selected))
+        .focused($focusedChipID, equals: id)
         .accessibilityAddTraits(
             selected ? [.isSelected] : [])
     }
@@ -1474,6 +1769,15 @@ struct SearchView: View {
             }
         }
 
+        guard !jobs.isEmpty else {
+            // No search-capable catalogs: previous results
+            // are stale, not a fallback.
+            if generation == searchGeneration {
+                results = []
+                isSearching = false
+            }
+            return
+        }
         let client = store.addonClient
         var found: [MetaPreview] = []
         var indexByID: [String: Int] = [:]
@@ -1499,11 +1803,14 @@ struct SearchView: View {
                 // wins): first-answer-wins kept the English
                 // copy when a later catalog had the Arabic one.
                 for item in items {
-                    if let index = indexByID[item.id] {
+                    // Type-scoped: a movie and series sharing
+                    // an id are two results, not one merged
+                    // chimera (and duplicate ForEach ids).
+                    if let index = indexByID[item.typeScopedID] {
                         found[index] = AddonClient.mergedPreview(
                             found[index], item)
                     } else {
-                        indexByID[item.id] = found.count
+                        indexByID[item.typeScopedID] = found.count
                         found.append(item)
                     }
                 }
@@ -1557,7 +1864,8 @@ private struct SearchGlassKeyStyle: ButtonStyle {
                     } else {
                         // The shared app glass recipe.
                         FrostedGlassBackground(
-                            cornerRadius: cornerRadius)
+                            cornerRadius: cornerRadius,
+                            showsShadow: false)
                     }
                 }
                 .shadow(color: isFocused
@@ -1598,7 +1906,8 @@ private struct SearchFilterChipStyle: ButtonStyle {
                     if inverted {
                         Capsule().fill(Color.white)
                     } else {
-                        FrostedGlassBackground(cornerRadius: 29)
+                        FrostedGlassBackground(cornerRadius: 29,
+                                           showsShadow: false)
                     }
                 }
                 .shadow(color: isFocused
@@ -1622,15 +1931,31 @@ struct MyListView: View {
     @FocusState private var focusedItemID: String?
     @State private var lastFocusedItemID: String?
 
-    /// Clean default order (most recently added first); the old
-    /// top sort bar was removed.
-    private var items: [MetaPreview] {
+    /// Cached: sorting/mapping/filtering the whole list on
+    /// every body pass made focus moves pay for it.
+    @State private var items: [MetaPreview] = []
+
+    private func refreshItems() {
         var list = store.myListItems
         list.sort { ($0.addedAt ?? 0) > ($1.addedAt ?? 0) }
-        return store.kidsFiltered(list.map {
+        items = store.kidsFiltered(list.map {
             MetaPreview(id: $0.metaID, type: $0.type, name: $0.name,
-                        poster: $0.poster)
-        })
+                        poster: $0.poster,
+                        background: $0.background)
+        }).deduplicatedByTypeScopedID(limit: 300)
+        // Focused poster removed (context menu / detail):
+        // land on the first remaining poster, not nil.
+        if let focusedItemID,
+           !items.contains(where: {
+               $0.typeScopedID == focusedItemID
+           }) {
+            let firstID = items.first?.typeScopedID
+            DispatchQueue.main.async {
+                if self.focusedItemID == focusedItemID {
+                    self.focusedItemID = firstID
+                }
+            }
+        }
     }
 
     var body: some View {
@@ -1641,7 +1966,11 @@ struct MyListView: View {
                     title: store.tr("قائمتك فارغة", "Your list is empty"),
                     message: store.tr(
                         "أضف أعمالك من صفحة التفاصيل بزر «أضف لقائمتي»، أو اضغط مطولًا على أي بوستر. قائمتك مرتبطة تلقائيًا بقائمة Trakt (watchlist) إذا ربطت حسابك، فتظهر في Infuse بعد.",
-                        "Add titles from their detail page with Add to My List, or long-press any poster. Your list syncs automatically with your Trakt watchlist when connected, so it shows in Infuse too."))
+                        "Add titles from their detail page with Add to My List, or long-press any poster. Your list syncs automatically with your Trakt watchlist when connected, so it shows in Infuse too."),
+                    actionTitle: store.tr("الرئيسية", "Home"),
+                    action: {
+                        store.requestedAppSection = "home"
+                    })
             } else {
                 ScrollView {
                     VStack(alignment: .leading,
@@ -1657,14 +1986,15 @@ struct MyListView: View {
                         LazyVGrid(
                             columns: WamdaMetrics.posterGridColumns(store.settings),
                             spacing: WamdaMetrics.rowSpacing) {
-                            ForEach(items) { meta in
+                            ForEach(items,
+                                    id: \.typeScopedID) { meta in
                                 NavigationLink(value: meta) {
                                     PosterCard(meta: meta)
                                 }
                                 .buttonStyle(
                                     WamdaPosterFocusButtonStyle())
                                 .focused($focusedItemID,
-                                         equals: meta.id)
+                                         equals: meta.typeScopedID)
                             }
                         }
                         .environment(\.layoutDirection, .leftToRight)
@@ -1680,20 +2010,38 @@ struct MyListView: View {
                     }
                 }
                 .onAppear {
+                    refreshItems()
                     // Restore the last poster after detail;
                     // first entry lands on the first poster.
                     Task { @MainActor in
                         if let lastFocusedItemID,
                            items.contains(where: {
-                               $0.id == lastFocusedItemID
+                               $0.typeScopedID
+                                   == lastFocusedItemID
                            }) {
                             focusedItemID = lastFocusedItemID
                         } else {
-                            focusedItemID = items.first?.id
+                            focusedItemID =
+                                items.first?.typeScopedID
                         }
                     }
                 }
             }
+        }
+        .onAppear { refreshItems() }
+        .onChange(of: store.activeProfileID) { _, _ in
+            lastFocusedItemID = nil
+            focusedItemID = nil
+            refreshItems()
+        }
+        .onChange(of: store.activeProfile.isKidsProfile) {
+            _, _ in refreshItems()
+        }
+        .onChange(of: store.activeProfile.library.count) {
+            _, _ in refreshItems()
+        }
+        .onChange(of: store.activeProfile.watchlist.count) {
+            _, _ in refreshItems()
         }
     }
 }
@@ -1707,8 +2055,13 @@ struct PersonWorksView: View {
     let person: PersonRef
     @State private var works: [MetaPreview] = []
     @State private var loaded = false
+    /// Person+profile the works were loaded for: returning
+    /// from a detail page must not refetch/reorder, and a
+    /// profile switch must not show the old profile's works.
+    @State private var loadedKey: String?
     /// Default focus: first work; restored after detail.
     @FocusState private var focusedWorkID: String?
+    @FocusState private var closeFocused: Bool
     @State private var lastFocusedWorkID: String?
 
     var body: some View {
@@ -1737,6 +2090,26 @@ struct PersonWorksView: View {
                             .foregroundColor(store.palette.secondaryText)
                     }
                     Spacer()
+                    // Always a focusable way out: loading and
+                    // empty states had nothing focusable.
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text(store.tr("إغلاق", "Close"))
+                            .font(WamdaTypography.font(
+                                store.settings, size: 27,
+                                weight: .semibold))
+                            .foregroundColor(
+                                store.palette.primaryText)
+                            .lineLimit(1)
+                            .padding(.horizontal, 32)
+                            .frame(minHeight:
+                                WamdaMetrics.chipMinHeight)
+                            .frostedGlass(cornerRadius: 14)
+                    }
+                    .buttonStyle(WamdaFocusButtonStyle(
+                        cornerRadius: 14, scale: 1.06))
+                    .focused($closeFocused)
                 }
                 if !loaded {
                     ProgressView()
@@ -1753,14 +2126,15 @@ struct PersonWorksView: View {
                     LazyVGrid(
                         columns: WamdaMetrics.posterGridColumns(store.settings),
                         spacing: WamdaMetrics.rowSpacing) {
-                        ForEach(works) { meta in
+                        ForEach(works,
+                                id: \.typeScopedID) { meta in
                             NavigationLink(value: meta) {
                                 PosterCard(meta: meta)
                             }
                             .buttonStyle(
                                 WamdaPosterFocusButtonStyle())
                             .focused($focusedWorkID,
-                                     equals: meta.id)
+                                     equals: meta.typeScopedID)
                         }
                     }
                     .environment(\.layoutDirection, .leftToRight)
@@ -1776,20 +2150,36 @@ struct PersonWorksView: View {
         }
         .onAppear {
             if let lastFocusedWorkID,
-               works.contains(where: { $0.id == lastFocusedWorkID }) {
+               works.contains(where: {
+                   $0.typeScopedID == lastFocusedWorkID
+               }) {
                 Task { @MainActor in
                     focusedWorkID = lastFocusedWorkID
                 }
+            } else if loaded, works.isEmpty {
+                Task { @MainActor in closeFocused = true }
             }
         }
         .background(store.palette.background.ignoresSafeArea())
         .onExitCommand { dismiss() }
-        .task {
-            works = await DiscoveryService.personWorks(
+        .task(id: person.id + "|" + store.activeProfileID) {
+            let key = person.id + "|" + store.activeProfileID
+            guard loadedKey != key else { return }
+            loaded = false
+            works = []
+            let fetched = await DiscoveryService.personWorks(
                 person, store: store)
+            guard !Task.isCancelled else { return }
+            works = fetched.deduplicatedByTypeScopedID(
+                limit: 120)
             loaded = true
+            loadedKey = key
             if focusedWorkID == nil, lastFocusedWorkID == nil {
-                focusedWorkID = works.first?.id
+                if let first = works.first {
+                    focusedWorkID = first.typeScopedID
+                } else {
+                    closeFocused = true
+                }
             }
         }
     }
@@ -1805,6 +2195,20 @@ struct ServerComparisonView: View {
     var onPick: (RankedStream) -> Void
     /// Default focus: first playable source row.
     @FocusState private var focusedStreamID: String?
+    @FocusState private var closeFocused: Bool
+
+    init(streams: [RankedStream],
+         arabicSubtitles: Bool?,
+         onPick: @escaping (RankedStream) -> Void) {
+        // Duplicate stream ids from one add-on collided in
+        // ForEach/focus; keep the first (best-ranked) copy.
+        var seen = Set<String>()
+        self.streams = streams.filter {
+            seen.insert($0.id).inserted
+        }
+        self.arabicSubtitles = arabicSubtitles
+        self.onPick = onPick
+    }
 
     var body: some View {
         ScrollView {
@@ -1833,6 +2237,17 @@ struct ServerComparisonView: View {
                     }
                     .buttonStyle(WamdaFocusButtonStyle(
                         cornerRadius: 14, scale: 1.06))
+                    .focused($closeFocused)
+                }
+                if streams.isEmpty {
+                    Text(store.tr(
+                        "لا توجد مصادر لمقارنتها بعد.",
+                        "No sources to compare yet."))
+                        .font(WamdaTypography.font(
+                            store.settings,
+                            size: WamdaMetrics.bodySize))
+                        .foregroundColor(
+                            store.palette.secondaryText)
                 }
                 Text(store.tr(
                     "البيانات مستخرجة من أسماء الروابط كما ترسلها إضافاتك؛ الفراغ يعني أن الإضافة ما ذكرته. الترجمة العربية على مستوى العنوان، مو كل رابط لحاله.",
@@ -1890,10 +2305,14 @@ struct ServerComparisonView: View {
         .focusSection()
         .onAppear {
             Task { @MainActor in
-                focusedStreamID = streams.first(where: {
-                    $0.stream.isPlayable
-                        || $0.stream.isDebridResolvable
-                })?.id ?? streams.first?.id
+                if streams.isEmpty {
+                    closeFocused = true
+                } else {
+                    focusedStreamID = streams.first(where: {
+                        $0.stream.isPlayable
+                            || $0.stream.isDebridResolvable
+                    })?.id ?? streams.first?.id
+                }
             }
         }
         .background(store.palette.background.ignoresSafeArea())
@@ -1944,6 +2363,7 @@ struct ServerComparisonView: View {
 
 struct TonightView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
     @State private var minutes = 120
     @State private var mood: TonightMood = .any
     @State private var pick: MetaPreview?
@@ -1967,13 +2387,36 @@ struct TonightView: View {
     }
 
     var body: some View {
+        NavigationStack {
         ScrollView {
             VStack(alignment: .leading, spacing: WamdaMetrics.rowSpacing) {
-                Text(store.tr("وش أشوف الليلة؟",
-                              "What Should I Watch Tonight?"))
-                    .font(WamdaTypography.displayFont(
-                        store.settings, size: 52, weight: .bold))
-                    .foregroundColor(store.palette.primaryText)
+                HStack(spacing: 28) {
+                    Text(store.tr("وش أشوف الليلة؟",
+                                  "What Should I Watch Tonight?"))
+                        .font(WamdaTypography.displayFont(
+                            store.settings, size: 52, weight: .bold))
+                        .foregroundColor(store.palette.primaryText)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    Spacer()
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text(store.tr("إغلاق", "Close"))
+                            .font(WamdaTypography.font(
+                                store.settings, size: 27,
+                                weight: .semibold))
+                            .foregroundColor(
+                                store.palette.primaryText)
+                            .lineLimit(1)
+                            .padding(.horizontal, 32)
+                            .frame(minHeight:
+                                WamdaMetrics.chipMinHeight)
+                            .frostedGlass(cornerRadius: 14)
+                    }
+                    .buttonStyle(WamdaFocusButtonStyle(
+                        cornerRadius: 14, scale: 1.06))
+                }
                 HStack(spacing: 28) {
                     Picker(store.tr("الوقت المتاح", "Time Available"),
                            selection: $minutes) {
@@ -2125,5 +2568,22 @@ struct TonightView: View {
             }
         }
         .background(store.palette.background.ignoresSafeArea())
+        .onChange(of: store.activeProfileID) { _, _ in
+            // A pick from the previous profile's list must
+            // not stay on screen (or open) in this one.
+            pick = nil
+            tried = false
+            lastFocusWasPick = false
+        }
+        .onChange(of: store.activeProfile.isKidsProfile) {
+            _, _ in
+            pick = nil
+            tried = false
+            lastFocusWasPick = false
+        }
+        .navigationDestination(for: MetaPreview.self) { meta in
+            DetailView(preview: meta)
+        }
+        }
     }
 }

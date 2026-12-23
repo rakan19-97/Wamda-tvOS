@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// Discovery extras for the detail page and Home preview:
 /// cast & crew (طاقم العمل), similar titles (قد يعجبك أيضًا),
@@ -34,12 +35,13 @@ enum DiscoveryService {
                 people.append(PersonCredit(name: name, role: nil))
             }
         }
+        people = sanitizedPeople(people)
         let needsPhotos = people.isEmpty
             || people.contains { $0.photoURL == nil }
         guard needsPhotos,
               let tmdb = await tmdbCredits(for: detail),
               !tmdb.isEmpty else { return people }
-        if people.isEmpty { return tmdb }
+        if people.isEmpty { return sanitizedPeople(tmdb) }
         // Fill gaps by (case-insensitive) name, keep source
         // order/spelling; TMDB-only people append after.
         var byName: [String: PersonCredit] = [:]
@@ -69,8 +71,9 @@ enum DiscoveryService {
             people.append(person)
         }
         // Directors first, then cast in source/TMDB order.
-        return people.filter(\.isDirector)
-            + people.filter { !$0.isDirector }
+        return sanitizedPeople(
+            people.filter(\.isDirector)
+                + people.filter { !$0.isDirector })
     }
 
     private static func tmdbCredits(for detail: MetaDetail) async
@@ -101,6 +104,7 @@ enum DiscoveryService {
         }
         var people: [PersonCredit] = []
         for member in (json["crew"] as? [[String: Any]] ?? [])
+            .prefix(200)
         where jobs(member).contains("Director") {
             guard let name = member["name"] as? String else { continue }
             people.append(PersonCredit(
@@ -120,18 +124,54 @@ enum DiscoveryService {
         return people
     }
 
+    /// Cap/dedupe credits and drop non-https photo URLs:
+    /// add-on/TMDB payloads are untrusted input rendered
+    /// directly as images.
+    private static func sanitizedPeople(
+        _ people: [PersonCredit]) -> [PersonCredit] {
+        var seen = Set<String>()
+        var result: [PersonCredit] = []
+        for var person in people {
+            person.name = String(
+                person.name.trimmingCharacters(
+                    in: .whitespacesAndNewlines).prefix(120))
+            guard !person.name.isEmpty,
+                  seen.insert(person.name.lowercased())
+                      .inserted else { continue }
+            if let role = person.role {
+                person.role = String(role.prefix(120))
+            }
+            if let photo = person.photoURL,
+               !SecretRedactor.isAcceptableWebURL(
+                   photo, requireHTTPS: true) {
+                person.photoURL = nil
+            }
+            if let id = person.tmdbPersonID,
+               !(1...999_999_999).contains(id) {
+                person.tmdbPersonID = nil
+            }
+            result.append(person)
+            if result.count >= 40 { break }
+        }
+        return result
+    }
+
     // MARK: Similar titles (قد يعجبك أيضًا)
 
     @MainActor
     static func similar(for detail: MetaDetail,
                         store: AppStore) async -> [MetaPreview] {
+        // Kids isolation applies to every similar source,
+        // not just catalog search.
         if let recs = detail.recommendations, !recs.isEmpty {
-            return Array(recs.filter { $0.id != detail.id }.prefix(20))
+            return Array(store.kidsFiltered(
+                recs.filter { $0.id != detail.id }).prefix(20))
         }
         if let tmdb = await tmdbSimilar(for: detail), !tmdb.isEmpty {
-            return tmdb
+            return store.kidsFiltered(tmdb)
         }
-        return await genreMatched(for: detail, store: store)
+        return store.kidsFiltered(
+            await genreMatched(for: detail, store: store))
     }
 
     private static func tmdbSimilar(for detail: MetaDetail) async
@@ -191,7 +231,7 @@ enum DiscoveryService {
         var found: [MetaPreview] = []
         var seen: Set<String> = [detail.id]
         for items in perCatalog {
-            for item in items {
+            for item in items.prefix(100) {
                 let genres = Set((item.genres ?? [])
                     .map { $0.lowercased() })
                 guard !genres.isDisjoint(with: wanted),
@@ -216,19 +256,23 @@ enum DiscoveryService {
             var seen = Set<String>()
             var works: [(popularity: Double, item: MetaPreview)] = []
             for key in ["cast", "crew"] {
-                for entry in json[key] as? [[String: Any]] ?? [] {
+                for entry in (json[key] as? [[String: Any]] ?? [])
+                    .prefix(500) {
                     let mediaType = entry["media_type"] as? String
                     let type = mediaType == "tv" ? "series" : "movie"
                     guard let item = tmdbPreview(entry, type: type),
                           seen.insert(item.id).inserted else { continue }
-                    let popularity = (entry["popularity"] as? NSNumber)?
-                        .doubleValue ?? 0
+                    let rawPopularity = (entry["popularity"]
+                        as? NSNumber)?.doubleValue ?? 0
+                    let popularity = rawPopularity.isFinite
+                        ? min(max(rawPopularity, 0), 10_000) : 0
                     works.append((popularity, item))
                 }
             }
             if !works.isEmpty {
-                return works.sorted { $0.popularity > $1.popularity }
-                    .prefix(40).map { $0.item }
+                return store.kidsFiltered(
+                    works.sorted { $0.popularity > $1.popularity }
+                        .prefix(40).map { $0.item })
             }
         }
         // Fallback: parallel search of the user's add-on catalogs.
@@ -256,16 +300,26 @@ enum DiscoveryService {
         // Key carries the enabled add-on set: a cached "no
         // Arabic" from before a subtitle add-on was installed
         // (or enabled) must not stick for 24 h.
-        let addonSignature = store.enabledAddons
-            .map(\.manifestURL).joined(separator: ",")
-            .unicodeScalars.reduce(5381) {
-                ($0 &* 33) &+ Int($1.value)
-            }
+        // SHA-256 fingerprint (hash only — manifest URLs
+        // carry keys and must not be stored in a cache key).
+        // The old djb2 Int hash collided across add-on sets.
+        let addonSignature = SHA256.hash(data: Data(
+            store.enabledAddons.map(\.manifestURL)
+                .joined(separator: ",").utf8))
+            .prefix(8)
+            .map { String(format: "%02x", $0) }.joined()
         let cacheID = "\(type):\(videoIDs.first ?? ""):\(addonSignature)"
         var cache = loadSubtitleCache()
-        if let entry = cache[cacheID],
-           Date().timeIntervalSince1970 - entry.fetchedAt < 24 * 3600 {
-            return entry.available
+        if let entry = cache[cacheID] {
+            let age = Date().timeIntervalSince1970
+                - entry.fetchedAt
+            // Negative answers expire sooner: add-ons gain
+            // Arabic tracks without the add-on set changing.
+            let limit: Double = entry.available
+                ? 24 * 3600 : 3_600
+            if age >= 0, age < limit {
+                return entry.available
+            }
         }
         let client = store.addonClient
         var available = false
@@ -282,7 +336,8 @@ enum DiscoveryService {
                 cache.sorted { $0.value.fetchedAt > $1.value.fetchedAt }
                     .prefix(300).map { ($0.key, $0.value) })
         }
-        if let data = try? JSONEncoder().encode(cache) {
+        if let data = try? JSONEncoder().encode(cache),
+           data.count <= 60_000 {
             UserDefaults.standard.set(data, forKey: subtitleCacheKey)
         }
         return available
@@ -299,16 +354,37 @@ enum DiscoveryService {
         -> [String: SubtitleCacheEntry] {
         guard let data = UserDefaults.standard.data(
                 forKey: subtitleCacheKey),
-              let decoded = try? JSONDecoder().decode(
-                [String: SubtitleCacheEntry].self, from: data)
-        else { return [:] }
-        return decoded
+              data.count <= 256_000 else { return [:] }
+        if let decoded = try? JSONDecoder().decode(
+            [String: SubtitleCacheEntry].self, from: data) {
+            return decoded.filter {
+                $0.key.count <= 300
+                    && $0.value.fetchedAt.isFinite
+                    && $0.value.fetchedAt > 0
+            }
+        }
+        // Per-entry tolerant fallback.
+        guard let object = try? JSONSerialization.jsonObject(
+                with: data) as? [String: Any] else { return [:] }
+        var result: [String: SubtitleCacheEntry] = [:]
+        for (key, value) in object.prefix(600) {
+            guard key.count <= 300,
+                  let entryData = try? JSONSerialization.data(
+                      withJSONObject: value),
+                  let entry = try? JSONDecoder().decode(
+                      SubtitleCacheEntry.self, from: entryData),
+                  entry.fetchedAt.isFinite, entry.fetchedAt > 0
+            else { continue }
+            result[key] = entry
+        }
+        return result
     }
 
     // MARK: Trailer lookup (Home poster-focus preview)
 
     @MainActor
-    private static var trailerCache: [String: AddonStream?] = [:]
+    private static var trailerCache:
+        [String: (stream: AddonStream?, at: Date)] = [:]
 
     @MainActor
     static func clearTrailerCache() { trailerCache.removeAll() }
@@ -319,8 +395,19 @@ enum DiscoveryService {
     @MainActor
     static func directTrailer(for preview: MetaPreview,
                               store: AppStore) async -> AddonStream? {
+        // Add-on set in the key: a miss cached before a
+        // trailer-capable add-on was installed must not stick.
+        let addonFingerprint = SHA256.hash(data: Data(
+            store.enabledAddons.map(\.manifestURL)
+                .joined(separator: ",").utf8))
+            .prefix(6)
+            .map { String(format: "%02x", $0) }.joined()
         let key = "\(preview.type):\(preview.id)"
-        if let cached = trailerCache[key] { return cached }
+            + "|\(addonFingerprint)"
+        if let cached = trailerCache[key],
+           Date().timeIntervalSince(cached.at) < 1_800 {
+            return cached.stream
+        }
         let client = store.addonClient
         var candidates: [InstalledAddon] = []
         if let source = preview.sourceManifestURL,
@@ -336,6 +423,9 @@ enum DiscoveryService {
                 candidates.append(addon)
             }
         }
+        // Bound the fan-out: 100 installed add-ons must not
+        // become 100 parallel meta fetches per poster focus.
+        candidates = Array(candidates.prefix(6))
         // Fetch candidate metas in parallel; the earliest
         // candidate (source add-on first) with a playable trailer
         // wins, matching the old sequential preference.
@@ -356,8 +446,16 @@ enum DiscoveryService {
             return collected.sorted { $0.0 < $1.0 }
         }
         let found = results.first { $0.1 != nil }?.1 ?? nil
-        if trailerCache.count > 60 { trailerCache.removeAll() }
-        trailerCache[key] = found
+        if trailerCache.count > 60 {
+            // Evict oldest half, not everything.
+            let oldest = trailerCache.sorted {
+                $0.value.at < $1.value.at
+            }.prefix(30).map(\.key)
+            for stale in oldest {
+                trailerCache.removeValue(forKey: stale)
+            }
+        }
+        trailerCache[key] = (found, Date())
         return found
     }
 
@@ -373,23 +471,38 @@ enum DiscoveryService {
     static func resolveTMDBID(metaID: String, type: String,
                                       token: String) async -> Int? {
         if metaID.hasPrefix("tmdb:") {
-            return Int(metaID.dropFirst(5)
-                .split(separator: ":").first ?? "")
+            let head = metaID.dropFirst(5)
+                .split(separator: ":").first
+            guard let head, let value = Int(head),
+                  (1...999_999_999).contains(value)
+            else { return nil }
+            return value
         }
-        guard metaID.hasPrefix("tt"),
+        // Strict IMDb id before path interpolation.
+        let imdbID = metaID.trimmingCharacters(in: .whitespaces)
+            .lowercased()
+        let digits = imdbID.dropFirst(2)
+        guard imdbID.hasPrefix("tt"),
+              (7...10).contains(digits.count),
+              digits.allSatisfy({ $0.isNumber }),
               let json = await tmdbGET(
-                path: "/find/\(metaID)?external_source=imdb_id",
+                path: "/find/\(imdbID)?external_source=imdb_id",
                 token: token) else { return nil }
         let key = type == "series" ? "tv_results" : "movie_results"
         let first = (json[key] as? [[String: Any]])?.first
-        return (first?["id"] as? NSNumber)?.intValue
+        guard let value = (first?["id"] as? NSNumber)?.intValue,
+              (1...999_999_999).contains(value) else { return nil }
+        return value
     }
 
     private static func tmdbPreview(_ object: [String: Any],
                                     type: String) -> MetaPreview? {
         guard let tmdbID = (object["id"] as? NSNumber)?.intValue,
-              let name = (object["title"] as? String)
-                ?? (object["name"] as? String) else { return nil }
+              (1...999_999_999).contains(tmdbID),
+              let rawName = (object["title"] as? String)
+                ?? (object["name"] as? String),
+              !rawName.isEmpty else { return nil }
+        let name = String(rawName.prefix(300))
         let date = (object["release_date"] as? String)
             ?? (object["first_air_date"] as? String)
         let vote = (object["vote_average"] as? NSNumber)?.doubleValue
@@ -399,14 +512,31 @@ enum DiscoveryService {
                              size: "w500"),
             background: imageURL(object["backdrop_path"] as? String,
                                  size: "w780"),
-            description: object["overview"] as? String,
-            releaseInfo: date.map { String($0.prefix(4)) },
-            imdbRating: vote.map { FlexibleDouble(value: $0) })
+            description: (object["overview"] as? String)
+                .map { String($0.prefix(2_000)) },
+            releaseInfo: date.flatMap {
+                let year = String($0.prefix(4))
+                return year.allSatisfy({ $0.isNumber })
+                    ? year : nil
+            },
+            imdbRating: vote.flatMap {
+                $0 > 0 && $0 <= 10
+                    ? FlexibleDouble(value: $0) : nil
+            })
     }
 
     private static func imageURL(_ path: String?, size: String)
         -> String? {
-        guard let path, !path.isEmpty else { return nil }
+        // TMDB image paths are "/abc.jpg"; anything else
+        // (absolute URL, .., query) is not interpolated.
+        guard let path, path.hasPrefix("/"),
+              path.count <= 300,
+              !path.contains(".."), !path.contains("?"),
+              !path.contains("#"),
+              path.allSatisfy({
+                  $0.isLetter || $0.isNumber
+                      || "/._-".contains($0)
+              }) else { return nil }
         return "https://image.tmdb.org/t/p/\(size)\(path)"
     }
 
@@ -430,14 +560,20 @@ enum DiscoveryService {
             request.setValue("Bearer \(token)",
                              forHTTPHeaderField: "Authorization")
         } else {
+            var allowed = CharacterSet.alphanumerics
+            allowed.insert(charactersIn: "-._~")
+            guard let encoded = token.addingPercentEncoding(
+                withAllowedCharacters: allowed) else { return nil }
             urlString += (path.contains("?") ? "&" : "?")
-                + "api_key=\(token)"
+                + "api_key=\(encoded)"
             guard let url = URL(string: urlString) else { return nil }
             request = URLRequest(url: url)
         }
         request.timeoutInterval = 15
-        guard let (data, response) = try? await URLSession.shared
-                .data(for: request),
+        // Bounded + ephemeral/no-cache: api_key URLs must not
+        // land in a shared URL cache.
+        guard let (data, response) = try? await BoundedHTTP.data(
+                for: request, limit: 4_000_000),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data)
                 as? [String: Any] else { return nil }
@@ -475,15 +611,21 @@ extension DiscoveryService {
     static func tonightPick(store: AppStore, minutes: Int,
                             mood: TonightMood,
                             excluding: String?) -> MetaPreview? {
+        let minutes = min(max(minutes, 1), 1_440)
         let candidates = store.myListItems.filter { item in
             item.metaID != excluding
                 && !store.isWatched(videoID: item.metaID)
         }
         guard !candidates.isEmpty else { return nil }
         func score(_ item: MediaCollection.Item) -> Double {
-            var value = (item.rating ?? 6.5) * 10
-            let runtime = item.runtimeMinutes
-                ?? (item.type == "series" ? 45 : 110)
+            let rating = item.rating.flatMap {
+                $0.isFinite ? min(max($0, 0), 10) : nil
+            } ?? 6.5
+            var value = rating * 10
+            let runtime = min(max(
+                item.runtimeMinutes
+                    ?? (item.type == "series" ? 45 : 110),
+                1), 1_440)
             if runtime <= minutes {
                 value += 30 - Double(minutes - runtime) * 0.1
             } else {
@@ -564,10 +706,21 @@ struct SpeedTestResult {
 enum NetworkSpeedTester {
     static func measure(url: URL, headers: [String: String])
         async -> SpeedTestResult? {
+        guard url.scheme == "https" || url.scheme == "http",
+              url.host?.isEmpty == false else { return nil }
         var request = URLRequest(url: url)
         request.setValue("bytes=0-12582911",
                          forHTTPHeaderField: "Range")
-        for (key, value) in headers {
+        // Only benign playback headers ride along; credential
+        // headers from a stream must not leak to whatever
+        // host the URL (or a redirect) points at.
+        let allowedHeaders: Set<String> = [
+            "user-agent", "referer", "origin", "accept",
+            "accept-language"
+        ]
+        for (key, value) in headers
+        where allowedHeaders.contains(key.lowercased())
+            && value.count <= 1_024 {
             request.setValue(value, forHTTPHeaderField: key)
         }
         request.timeoutInterval = 12
@@ -613,6 +766,33 @@ enum NetworkSpeedTester {
                     }
                 }
             }
+        }
+
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void) {
+            // Never downgrade to http, never carry headers
+            // across hosts.
+            guard let url = request.url,
+                  url.scheme == "https"
+                    || (url.scheme == "http"
+                        && task.originalRequest?.url?.scheme
+                            == "http") else {
+                completionHandler(nil)
+                return
+            }
+            var next = request
+            if url.host?.lowercased()
+                != task.originalRequest?.url?.host?
+                    .lowercased() {
+                for field in ["Authorization", "Cookie",
+                              "Referer", "Origin"] {
+                    next.setValue(nil, forHTTPHeaderField: field)
+                }
+            }
+            completionHandler(next)
         }
 
         func urlSession(_ session: URLSession,
@@ -692,7 +872,8 @@ struct TrailerInfo: Hashable {
 
 enum TrailerService {
     @MainActor
-    private static var cache: [String: TrailerInfo?] = [:]
+    private static var cache:
+        [String: (info: TrailerInfo?, at: Date)] = [:]
 
     /// Trailer for a loaded detail page: add-on trailerStreams
     /// first (direct URL, else ytId), then TMDB videos
@@ -701,7 +882,10 @@ enum TrailerService {
     static func trailer(for detail: MetaDetail) async
         -> TrailerInfo? {
         let key = "\(detail.type):\(detail.id)"
-        if let cached = cache[key] { return cached }
+        if let cached = cache[key],
+           Date().timeIntervalSince(cached.at) < 1_800 {
+            return cached.info
+        }
         var info: TrailerInfo?
         if let direct = detail.trailerStreams?
             .first(where: { $0.isPlayable }) {
@@ -716,8 +900,13 @@ enum TrailerService {
             info = await tmdbTrailer(metaID: detail.id,
                                      type: detail.type)
         }
-        if cache.count > 60 { cache.removeAll() }
-        cache[key] = info
+        if cache.count > 60 {
+            let oldest = cache.sorted {
+                $0.value.at < $1.value.at
+            }.prefix(30).map(\.key)
+            for stale in oldest { cache.removeValue(forKey: stale) }
+        }
+        cache[key] = (info, Date())
         return info
     }
 
@@ -749,8 +938,9 @@ enum TrailerService {
             guard let json = await DiscoveryService.tmdbGET(
                 path: "/\(kind)/\(tmdbID)/videos", token: token,
                 language: language),
-                  let results = json["results"]
-                    as? [[String: Any]], !results.isEmpty
+                  let results = (json["results"]
+                    as? [[String: Any]])?.prefix(100),
+                  !results.isEmpty
             else { continue }
             let youtube = results.filter {
                 ($0["site"] as? String) == "YouTube"
@@ -769,10 +959,16 @@ enum TrailerService {
                 }
             }
             if let best = youtube.min(by: { rank($0) < rank($1) }),
-               let key = best["key"] as? String {
+               let key = best["key"] as? String,
+               (6...20).contains(key.count),
+               key.allSatisfy({
+                   $0.isLetter || $0.isNumber
+                       || $0 == "-" || $0 == "_"
+               }) {
                 return TrailerInfo(
                     youtubeID: key,
-                    name: best["name"] as? String)
+                    name: (best["name"] as? String)
+                        .map { String($0.prefix(200)) })
             }
         }
         return nil

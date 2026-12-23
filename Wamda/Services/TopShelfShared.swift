@@ -26,6 +26,13 @@ enum TopShelfShared {
     /// Continue items older than this are stale shelf clutter
     /// (the app may not have been opened for months).
     static let maxAgeSeconds: Double = 60 * 24 * 60 * 60
+    /// Payload bounds: the shelf needs a few KB; anything
+    /// larger is corrupt/hostile and is never read into memory
+    /// whole or handed to tvOS.
+    static let maxPayloadBytes = 256_000
+    static let maxNameLength = 200
+    static let maxMetaIDLength = 200
+    static let maxPosterLength = 2_048
 
     struct Item: Codable, Identifiable, Hashable {
         var metaID: String
@@ -90,17 +97,33 @@ enum TopShelfShared {
             item.name = item.name.trimmingCharacters(
                 in: .whitespacesAndNewlines)
             guard !item.metaID.isEmpty,
+                  item.metaID.count <= maxMetaIDLength,
+                  !item.metaID.contains(where: {
+                      $0.isWhitespace || $0.isNewline
+                  }),
                   item.type == "movie" || item.type == "series",
+                  item.progress.isFinite,
                   item.progress > 0, item.progress < 0.95,
+                  item.updatedAt.isFinite,
                   item.updatedAt > 0,
                   item.updatedAt <= now + 24 * 60 * 60,
                   now - item.updatedAt <= maxAgeSeconds
             else { continue }
+            item.name = String(item.name.prefix(maxNameLength))
             if item.name.isEmpty { item.name = item.metaID }
-            if let poster = item.poster,
-               URL(string: poster)?.scheme != "https",
-               URL(string: poster)?.scheme != "http" {
-                item.poster = nil
+            if let poster = item.poster {
+                // Poster URLs go straight to tvOS image
+                // loading: http(s) with a host, no embedded
+                // credentials, bounded length.
+                let components = URLComponents(string: poster)
+                let scheme = components?.scheme?.lowercased()
+                if poster.count > maxPosterLength
+                    || (scheme != "https" && scheme != "http")
+                    || components?.host?.isEmpty != false
+                    || components?.user != nil
+                    || components?.password != nil {
+                    item.poster = nil
+                }
             }
             if let existing = newestByID[item.id],
                existing.updatedAt >= item.updatedAt {
@@ -123,12 +146,36 @@ enum TopShelfShared {
         let envelope = Envelope(
             publishedAt: Date().timeIntervalSince1970,
             items: clean)
-        guard let data = try? JSONEncoder().encode(envelope)
+        guard let data = try? JSONEncoder().encode(envelope),
+              data.count <= maxPayloadBytes
         else { return }
+        if clean.isEmpty {
+            // Explicit clear: remove both copies rather than
+            // leaving an empty envelope racing a stale one.
+            // (A fresh empty envelope is still written below
+            // when a store cannot be removed, so the newest
+            // copy says "empty" either way.)
+            if let container = containerURL {
+                try? FileManager.default.removeItem(
+                    at: container
+                        .appendingPathComponent(fileName))
+            }
+            UserDefaults(suiteName: appGroupID)?
+                .removeObject(forKey: defaultsKey)
+        }
         if let container = containerURL {
-            try? data.write(
-                to: container.appendingPathComponent(fileName),
-                options: [.atomic])
+            let url = container.appendingPathComponent(fileName)
+            do {
+                try data.write(to: url, options: [.atomic])
+            } catch {
+                // Defaults copy below still carries the payload.
+            }
+            if (try? Data(contentsOf: url)) != data,
+               FileManager.default.fileExists(atPath: url.path) {
+                // Unverified file copy must not shadow the
+                // defaults copy with a newer timestamp.
+                try? FileManager.default.removeItem(at: url)
+            }
         }
         // Defaults fallback inside the group suite (same caveat).
         // Written with the identical bytes/timestamp so whichever
@@ -137,17 +184,70 @@ enum TopShelfShared {
             .set(data, forKey: defaultsKey)
     }
 
+    /// Per-entry tolerant item list: one malformed entry in a
+    /// payload written by another build must not blank the
+    /// whole shelf. (LossyArray lives in the app target's
+    /// models; the extension cannot see it, so it is
+    /// reimplemented here.)
+    private struct LossyItems: Decodable {
+        var items: [Item]
+        init(from decoder: Decoder) throws {
+            var container = try decoder.unkeyedContainer()
+            var result: [Item] = []
+            while !container.isAtEnd {
+                if let item = try container
+                    .decode(Failable.self).value {
+                    result.append(item)
+                }
+                if result.count > maxItems * 4 { break }
+            }
+            items = result
+        }
+        private struct Failable: Decodable {
+            var value: Item?
+            init(from decoder: Decoder) throws {
+                value = try? Item(from: decoder)
+            }
+        }
+    }
+
+    private struct LossyEnvelope: Decodable {
+        var publishedAt: Double
+        var items: [Item]
+        enum CodingKeys: String, CodingKey {
+            case publishedAt, items
+        }
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(
+                keyedBy: CodingKeys.self)
+            publishedAt = (try? container.decode(
+                Double.self, forKey: .publishedAt)) ?? 0
+            items = (try? container.decode(
+                LossyItems.self, forKey: .items))?.items ?? []
+        }
+    }
+
     private static func decode(_ data: Data?) -> Envelope? {
-        guard let data, !data.isEmpty else { return nil }
+        guard let data, !data.isEmpty,
+              data.count <= maxPayloadBytes else { return nil }
+        // A publishedAt absurdly in the future would win the
+        // newest-copy comparison forever; clamp it.
+        let ceiling = Date().timeIntervalSince1970 + 3_600
+        func clamped(_ value: Double) -> Double {
+            value.isFinite ? min(max(value, 0), ceiling) : 0
+        }
         if let envelope = try? JSONDecoder().decode(
-            Envelope.self, from: data) {
-            return envelope
+            LossyEnvelope.self, from: data) {
+            return Envelope(
+                publishedAt: clamped(envelope.publishedAt),
+                items: envelope.items)
         }
         if let legacy = try? JSONDecoder().decode(
-            [Item].self, from: data) {
+            LossyItems.self, from: data) {
             return Envelope(
-                publishedAt: legacy.map { $0.updatedAt }.max() ?? 0,
-                items: legacy)
+                publishedAt: clamped(
+                    legacy.items.map { $0.updatedAt }.max() ?? 0),
+                items: legacy.items)
         }
         return nil
     }
@@ -158,10 +258,17 @@ enum TopShelfShared {
     /// reverse after a defaults write failure).
     static func loadItems() -> [Item] {
         var candidates: [Envelope] = []
-        if let container = containerURL,
-           let envelope = decode(try? Data(contentsOf:
-                container.appendingPathComponent(fileName))) {
-            candidates.append(envelope)
+        if let container = containerURL {
+            let url = container.appendingPathComponent(fileName)
+            // Size-check before reading: never load an
+            // unbounded file in the extension process.
+            let size = (try? FileManager.default
+                .attributesOfItem(atPath: url.path))?[.size]
+                as? NSNumber
+            if let size, size.intValue <= maxPayloadBytes,
+               let envelope = decode(try? Data(contentsOf: url)) {
+                candidates.append(envelope)
+            }
         }
         if let envelope = decode(
             UserDefaults(suiteName: appGroupID)?

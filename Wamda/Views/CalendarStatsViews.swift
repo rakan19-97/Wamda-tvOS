@@ -13,6 +13,12 @@ struct CalendarView: View {
     /// it lives behind this toggle in the Calendar section
     /// instead of being unreachable.
     @State private var showStats = false
+    /// Load generation + the profile/language the visible
+    /// entries belong to. A load finishing after a profile
+    /// switch must never publish the previous profile's
+    /// entries (kids leak) or schedule its notifications.
+    @State private var loadGeneration = 0
+    @State private var loadedKey: String?
 
     private struct DayGroup: Identifiable {
         var day: String
@@ -211,10 +217,19 @@ struct CalendarView: View {
         titleFormatter.locale = Locale(
             identifier: store.settings.language == .arabic
                 ? "ar" : "en")
+        // Gregorian explicitly (ar_SA would render Hijri)
+        // and the same time zone as the day key, so a group
+        // title can never disagree with its entries' day.
+        titleFormatter.calendar = Calendar(
+            identifier: .gregorian)
+        titleFormatter.timeZone = TimeZone.current
         titleFormatter.dateStyle = .full
         let dayKeyFormatter = DateFormatter()
         dayKeyFormatter.dateFormat = "yyyy-MM-dd"
         dayKeyFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dayKeyFormatter.calendar = Calendar(
+            identifier: .gregorian)
+        dayKeyFormatter.timeZone = TimeZone.current
         var groups: [DayGroup] = []
         for entry in entries {
             let day = dayKeyFormatter.string(from: entry.airDate)
@@ -231,8 +246,16 @@ struct CalendarView: View {
     }
 
     private func timeText(_ date: Date) -> String {
-        DateFormatter.localizedString(
-            from: date, dateStyle: .none, timeStyle: .short)
+        // App language, not the device locale.
+        let formatter = DateFormatter()
+        formatter.locale = Locale(
+            identifier: store.settings.language == .arabic
+                ? "ar" : "en")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone.current
+        formatter.dateStyle = .none
+        formatter.timeStyle = .short
+        return formatter.string(from: date)
     }
 
     /// Kids profile: Trakt's calendar is account-wide, so
@@ -242,21 +265,28 @@ struct CalendarView: View {
     /// a bare "S0 E1".
     @MainActor
     private func visibleEntries(
-        _ entries: [CalendarEntry]) -> [CalendarEntry] {
+        _ entries: [CalendarEntry],
+        isKids: Bool, followedIDs: Set<String>)
+        -> [CalendarEntry] {
         var visible = entries
-        if store.activeProfile.isKidsProfile {
-            let followed = Set(
-                store.activeProfile.library.map(\.metaID)
-                + store.activeProfile.watchlist.map(\.metaID)
-                + store.activeProfile.continueItems
-                    .map(\.metaID))
+        if isKids {
+            // Snapshot taken BEFORE the async load: reading
+            // the active profile at completion applied the
+            // NEW profile's rules to the OLD profile's data.
             visible = visible.filter {
-                followed.contains($0.metaID)
+                followedIDs.contains($0.metaID)
             }
         }
+        // De-duplicate (same episode from Trakt + add-ons
+        // collided on Identifiable id) and sort by air date
+        // so day groups are chronological.
+        var seen = Set<String>()
+        visible = visible
+            .sorted { $0.airDate < $1.airDate }
+            .filter { seen.insert($0.id).inserted }
         return visible.map { entry in
             var entry = entry
-            if entry.episodeLabel.hasPrefix("S0 ") {
+            if Self.isSpecialLabel(entry.episodeLabel) {
                 let rest = entry.episodeLabel
                     .components(separatedBy: " — ")
                     .dropFirst().joined(separator: " — ")
@@ -268,20 +298,63 @@ struct CalendarView: View {
         }
     }
 
+    /// "S0 E1" / "S00 E01" / "S0E1" season-zero labels.
+    private static func isSpecialLabel(_ label: String) -> Bool {
+        let upper = label.uppercased()
+        guard upper.hasPrefix("S0") else { return false }
+        let rest = upper.dropFirst(2)
+        if rest.hasPrefix("0") {
+            return isSpecialLabel("S" + String(rest))
+        }
+        return rest.hasPrefix(" ")
+            || rest.hasPrefix("E")
+            || rest.isEmpty
+    }
+
     @MainActor
     private func load() async {
-        guard !isLoading else { return }
+        // No `guard !isLoading` early return: that swallowed
+        // the profile/language-change reload while the old
+        // load was in flight, leaving the previous profile's
+        // entries on screen indefinitely. Latest generation
+        // wins; earlier completions are discarded.
+        loadGeneration += 1
+        let generation = loadGeneration
+        let profileID = store.activeProfileID
+        let key = profileID + "|"
+            + store.settings.language.rawValue
+        if loadedKey != key {
+            // Never show another profile's entries while the
+            // new load runs (kids leak window).
+            result = CalendarLoadResult()
+            groupedDays = []
+            loadedOnce = false
+        }
+        let isKids = store.activeProfile.isKidsProfile
+        let followedIDs = Set(
+            store.activeProfile.library.map(\.metaID)
+            + store.activeProfile.watchlist.map(\.metaID)
+            + store.activeProfile.continueItems.map(\.metaID))
         isLoading = true
-        defer { isLoading = false }
         // 30-day window (was 14).
-        result = await CalendarService.load(
+        var loaded = await CalendarService.load(
             store: store, days: 30)
-        result.entries = visibleEntries(result.entries)
-        groupedDays = group(result.entries)
+        guard generation == loadGeneration,
+              profileID == store.activeProfileID,
+              !Task.isCancelled else { return }
+        loaded.entries = visibleEntries(
+            loaded.entries, isKids: isKids,
+            followedIDs: followedIDs)
+        result = loaded
+        groupedDays = group(loaded.entries)
+        loadedKey = key
         loadedOnce = true
+        isLoading = false
         await CalendarService.scheduleNotifications(
-            entries: result.entries,
-            enabled: store.settings.episodeNotificationsEnabled)
+            entries: loaded.entries,
+            enabled: store.settings.episodeNotificationsEnabled
+                && generation == loadGeneration
+                && profileID == store.activeProfileID)
     }
 }
 
@@ -295,39 +368,90 @@ struct StatsView: View {
     @EnvironmentObject private var store: AppStore
     @State private var traktStats: TraktStatsSummary?
     @State private var traktStatsLoaded = false
+    @State private var traktGeneration = 0
 
-    @MainActor
-    private var history: [WatchEvent] {
-        store.activeProfile.watchHistory
+    /// Local aggregates computed ONCE per history/profile
+    /// change. They used to re-scan the whole watch history
+    /// several times on every body pass (focus moves too).
+    private struct LocalStats {
+        var hours = 0.0
+        var movies = 0
+        var episodes = 0
+        var titles = 0
+        var isEmpty = true
+        var genres: [(name: String, hours: Double)] = []
     }
+    @State private var local = LocalStats()
 
-    @MainActor
-    private var localHours: Double {
-        history.reduce(0) { $0 + $1.seconds } / 3600
-    }
-
-    @MainActor
-    private var completedMovies: Int {
-        Set(history.filter { $0.completed && $0.type == "movie" }
-            .map { $0.metaID }).count
-    }
-
-    @MainActor
-    private var completedEpisodes: Int {
-        Set(history.filter { $0.completed && $0.type != "movie" }
-            .map { $0.videoID }).count
-    }
-
-    @MainActor
+    private var localHours: Double { local.hours }
+    private var completedMovies: Int { local.movies }
+    private var completedEpisodes: Int { local.episodes }
     private var topGenres: [(name: String, hours: Double)] {
-        var totals: [String: Double] = [:]
+        local.genres
+    }
+
+    @MainActor
+    private func recomputeLocalStats() {
+        let history = store.activeProfile.watchHistory
+        var stats = LocalStats()
+        stats.isEmpty = history.isEmpty
+        var movieIDs = Set<String>()
+        var episodeIDs = Set<String>()
+        var titleIDs = Set<String>()
+        var genreSeconds: [String: Double] = [:]
+        var genreLabels: [String: String] = [:]
+        var totalSeconds = 0.0
         for event in history {
+            // Sanitise: negative/NaN durations from a bad
+            // session must not poison every total.
+            let seconds = event.seconds.isFinite
+                ? max(0, event.seconds) : 0
+            totalSeconds += seconds
+            if !event.metaID.isEmpty {
+                titleIDs.insert(event.metaID)
+            }
+            if event.completed {
+                if event.type == "movie" {
+                    if !event.metaID.isEmpty {
+                        movieIDs.insert(event.metaID)
+                    }
+                } else if !event.videoID.isEmpty {
+                    episodeIDs.insert(event.videoID)
+                }
+            }
+            // One event counts once per genre even if the
+            // add-on listed it twice / in two casings.
+            var seenGenres = Set<String>()
             for genre in event.genres {
-                totals[genre, default: 0] += event.seconds
+                let trimmed = genre.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty,
+                      seenGenres.insert(
+                        trimmed.lowercased()).inserted
+                else { continue }
+                let genreKey = trimmed.lowercased()
+                if genreLabels[genreKey] == nil {
+                    genreLabels[genreKey] = trimmed
+                }
+                genreSeconds[genreKey, default: 0] += seconds
             }
         }
-        return totals.sorted { $0.value > $1.value }
-            .prefix(6).map { (name: $0.key, hours: $0.value / 3600) }
+        stats.hours = totalSeconds / 3600
+        stats.movies = movieIDs.count
+        stats.episodes = episodeIDs.count
+        stats.titles = titleIDs.count
+        stats.genres = genreSeconds
+            .sorted {
+                $0.value != $1.value
+                    ? $0.value > $1.value
+                    : $0.key < $1.key
+            }
+            .prefix(6)
+            .map {
+                (name: genreLabels[$0.key] ?? $0.key,
+                 hours: $0.value / 3600)
+            }
+        local = stats
     }
 
     private let cardColumns = [
@@ -363,7 +487,7 @@ struct StatsView: View {
                     statCard(
                         title: store.tr("عناوين في سجلك",
                                         "Titles in History"),
-                        value: "\(Set(history.map { $0.metaID }).count)")
+                        value: "\(local.titles)")
                 }
 
                 if !topGenres.isEmpty {
@@ -401,7 +525,17 @@ struct StatsView: View {
                     }
                 }
 
-                if store.trakt.isConnected {
+                if store.activeProfile.isKidsProfile {
+                    // Trakt stats are account-wide: showing
+                    // them in a kids profile leaks the adult
+                    // account's viewing totals.
+                    sectionTitle("Trakt")
+                    Text(store.tr(
+                        "إحصائيات Trakt ما تظهر في ملف الأطفال لأنها تشمل حساب Trakt كامل.",
+                        "Trakt stats are hidden in the kids profile because they cover the whole Trakt account."))
+                        .font(.system(size: 28))
+                        .foregroundColor(store.palette.secondaryText)
+                } else if store.trakt.isConnected {
                     sectionTitle("Trakt")
                     if let traktStats {
                         LazyVGrid(columns: cardColumns, spacing: 28) {
@@ -451,7 +585,7 @@ struct StatsView: View {
                         .foregroundColor(store.palette.secondaryText)
                 }
 
-                if history.isEmpty {
+                if local.isEmpty {
                     Text(store.tr(
                         "لسا ما في جلسات مشاهدة مسجلة في Wamda — شغّل شيئًا وبتظهر إحصائياتك هنا.",
                         "No viewing sessions recorded in Wamda yet — play something and your stats will appear here."))
@@ -464,10 +598,28 @@ struct StatsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .focusSection()
+        .onAppear { recomputeLocalStats() }
+        .onChange(of: store.activeProfile.watchHistory) { _, _ in
+            recomputeLocalStats()
+        }
         .task(id: store.activeProfileID) { @MainActor in
+            traktGeneration += 1
+            let generation = traktGeneration
+            let profileID = store.activeProfileID
             traktStats = nil
             traktStatsLoaded = false
-            traktStats = await store.trakt.fetchStats()
+            recomputeLocalStats()
+            // Kids profile: never even fetch account stats.
+            guard !store.activeProfile.isKidsProfile else {
+                traktStatsLoaded = true
+                return
+            }
+            let fetched = await store.trakt.fetchStats()
+            guard generation == traktGeneration,
+                  profileID == store.activeProfileID,
+                  !store.activeProfile.isKidsProfile,
+                  !Task.isCancelled else { return }
+            traktStats = fetched
             traktStatsLoaded = true
         }
     }

@@ -65,7 +65,37 @@ workflows:
             exit 1
           fi
           ls -lh "$APP_PATH/Frameworks" || echo "no Frameworks directory"
-          ls -lh "$APP_PATH/PlugIns" || echo "WARNING: no PlugIns directory"
+          # Top Shelf extension must be embedded, with the
+          # SAME version/build as the app. Packaging used to
+          # warn-and-continue without PlugIns, silently
+          # shipping an IPA with no Top Shelf (and the
+          # extension Info.plist carried stale 1.0/1 while
+          # the app moved on).
+          APPEX="$APP_PATH/PlugIns/WamdaTopShelf.appex"
+          if [ ! -d "$APPEX" ] || [ ! -f "$APPEX/Info.plist" ]; then
+            echo "WamdaTopShelf.appex missing from Wamda.app/PlugIns" >&2
+            ls -lhR "$APP_PATH/PlugIns" || true
+            exit 1
+          fi
+          ls -lh "$APP_PATH/PlugIns"
+          EXPECTED_VERSION="$(grep -m1 'MARKETING_VERSION' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
+          EXPECTED_BUILD="$(grep -m1 'CURRENT_PROJECT_VERSION' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
+          for PLIST in "$APP_PATH/Info.plist" "$APPEX/Info.plist"; do
+            PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
+            PLIST_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
+            if [ "$PLIST_VERSION" != "$EXPECTED_VERSION" ] || [ "$PLIST_BUILD" != "$EXPECTED_BUILD" ]; then
+              echo "Version mismatch in $PLIST: $PLIST_VERSION ($PLIST_BUILD), expected $EXPECTED_VERSION ($EXPECTED_BUILD)" >&2
+              exit 1
+            fi
+            echo "Version OK: $PLIST $PLIST_VERSION ($PLIST_BUILD)"
+          done
+          # Swift package must stay exact-version pinned (no
+          # Package.resolved is committed; a floating
+          # requirement would resolve differently per build).
+          if ! grep -q 'kind = exactVersion' Wamda.xcodeproj/project.pbxproj; then
+            echo "AetherEngine is not exactVersion-pinned in project.pbxproj" >&2
+            exit 1
+          fi
           VERSION="$(grep -m1 'MARKETING_VERSION' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
           BUILD="$(grep -m1 'CURRENT_PROJECT_VERSION' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
           rm -rf Payload

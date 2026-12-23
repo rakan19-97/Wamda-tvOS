@@ -5576,16 +5576,25 @@ enum ProfileAvatarImages {
     private static let cacheLock = NSLock()
 
     /// Decoded avatar image for `id`, cached after first use.
+    /// Decode happens OUTSIDE the lock (it previously held it
+    /// through base64+JPEG decode, serialising every avatar
+    /// lookup behind the slowest decode); the cache is capped
+    /// at the number of known avatars.
     static func image(for id: String) -> UIImage? {
         cacheLock.lock()
-        defer { cacheLock.unlock() }
-        if let cached = cache[id] { return cached }
+        let cached = cache[id]
+        cacheLock.unlock()
+        if let cached { return cached }
         guard let encoded = base64ByID[id],
               let data = Data(base64Encoded: encoded),
               let decoded = UIImage(data: data) else {
             return nil
         }
-        cache[id] = decoded
+        cacheLock.lock()
+        if cache.count < base64ByID.count {
+            cache[id] = decoded
+        }
+        cacheLock.unlock()
         return decoded
     }
 #endif

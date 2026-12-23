@@ -75,6 +75,18 @@ struct PlaybackStats: Equatable {
     var droppedFrames: Int? = nil
 }
 
+/// Finite/clamped numeric guard: engine clocks, parsed stream
+/// facts and stored settings can all carry NaN/inf, and
+/// Int(NaN) traps. Every time/fraction/speed entering state
+/// or a label goes through here.
+func wamdaFinite(_ value: Double, fallback: Double = 0) -> Double {
+    value.isFinite ? value : fallback
+}
+func wamdaClamped(_ value: Double, _ low: Double,
+                  _ high: Double, fallback: Double = 0) -> Double {
+    min(max(wamdaFinite(value, fallback: fallback), low), high)
+}
+
 /// Language-code matching for audio/subtitle preferences.
 /// Add-on and container metadata spell languages many ways
 /// ("ar", "ara", "ar-SA", "Arabic", "العربية"), so match on
@@ -135,9 +147,9 @@ enum PlayerEngineSelector {
     /// MP4 is exactly AVPlayer's fast path, and a real P7 remux
     /// virtually always also says REMUX/BluRay/TrueHD/FEL.
     private static let remuxHints: [String] = [
-        "remux", "bdremux", "truehd", "true hd", "dts", "pgs",
+        "remux", "bdremux", "truehd", "true hd", " dts", "dts-", "dts ", " pgs ", "pgs ",
         "profile 7", "dv p7", "p7 fel", " fel ", "bluray", "blu-ray",
-        "uhd bd", "flac", "av1", "vp9", "mkv", "m2ts"
+        "uhd bd", " flac ", " av1 ", " vp9 ", " mkv ", " m2ts "
     ]
 
     static func select(
@@ -155,7 +167,10 @@ enum PlayerEngineSelector {
             return .remux
         case .auto:
             guard let urlString = stream.url,
-                  let url = URL(string: urlString) else { return .remux }
+                  let url = URL(string: urlString),
+                  ["http", "https"].contains(
+                      url.scheme?.lowercased() ?? "")
+            else { return .remux }
             let ext = url.pathExtension.lowercased()
             if ext == "m3u8" { return .native }          // HLS → AVPlayer
             if remuxExtensions.contains(ext) { return .remux }
@@ -185,7 +200,8 @@ enum PlayerEngineSelector {
                 || audio.contains("dts") {
                 return .remux
             }
-            if let sizeGB = info.sizeGB, sizeGB >= 25 {
+            if let sizeGB = info.sizeGB, sizeGB.isFinite,
+               sizeGB >= 25 {
                 return .remux
             }
             if nativeExtensions.contains(ext) { return .native }
@@ -222,18 +238,51 @@ enum ExternalPlayerService {
     }
 
     /// Builds the Infuse play URL with every query value percent-encoded.
+    /// Warning callers must show BEFORE opening Infuse when the
+    /// stream needs proxy headers (they cannot be forwarded).
+    static func headersWarning(hasProxyHeaders: Bool) -> String? {
+        hasProxyHeaders
+            ? "هذا الرابط يحتاج هيدرز خاصة ما تنتقل لـ Infuse، فممكن يفشل هناك. مشغّل Wamda الداخلي يدعمها."
+            : nil
+    }
+
     static func infuseURL(
         streamURL: String,
         positionSeconds: Int? = nil,
         filename: String? = nil,
-        subtitleURL: String? = nil
+        subtitleURL: String? = nil,
+        durationSeconds: Int? = nil,
+        hasProxyHeaders: Bool = false
     ) -> URL? {
+        // hasProxyHeaders cannot be forwarded; it is accepted so
+        // callers surface headersWarning instead of silently
+        // handing Infuse a stream that will 403.
+        _ = hasProxyHeaders
+        guard let parsed = URL(string: streamURL),
+              ["http", "https"].contains(
+                  parsed.scheme?.lowercased() ?? "")
+        else { return nil }
         var pairs: [(String, String)] = [("url", streamURL)]
         if let positionSeconds, positionSeconds > 0 {
-            pairs.append(("position", String(positionSeconds)))
+            // Clamp: never resume at/past the credits or beyond
+            // a sane runtime; >=95% restarts from the beginning.
+            var position = min(positionSeconds, 12 * 3600)
+            if let durationSeconds, durationSeconds > 0 {
+                if Double(position)
+                    >= Double(durationSeconds) * 0.95 {
+                    position = 0
+                } else {
+                    position = min(position,
+                                   max(durationSeconds - 10, 0))
+                }
+            }
+            if position > 0 {
+                pairs.append(("position", String(position)))
+            }
         }
         if let filename, !filename.isEmpty {
-            pairs.append(("filename", filename))
+            pairs.append(("filename",
+                          String(filename.prefix(200))))
         }
         if let subtitleURL, !subtitleURL.isEmpty {
             pairs.append(("sub", subtitleURL))
@@ -254,14 +303,18 @@ enum ExternalPlayerService {
         streamURL: String,
         positionSeconds: Int? = nil,
         filename: String? = nil,
-        subtitleURL: String? = nil
+        subtitleURL: String? = nil,
+        durationSeconds: Int? = nil,
+        hasProxyHeaders: Bool = false
     ) async -> Bool {
         guard isInfuseAvailable,
               let url = infuseURL(
                 streamURL: streamURL,
                 positionSeconds: positionSeconds,
                 filename: filename,
-                subtitleURL: subtitleURL)
+                subtitleURL: subtitleURL,
+                durationSeconds: durationSeconds,
+                hasProxyHeaders: hasProxyHeaders)
         else { return false }
         return await UIApplication.shared.open(url)
     }
@@ -312,7 +365,7 @@ struct SkipSegment: Equatable {
 // the same centred column width.
 enum PlayerChromeLayout {
     static let barMaxWidth: CGFloat = 1540
-    static let barHeight: CGFloat = 114
+    static let barHeight: CGFloat = 212
     static let belowRowHeight: CGFloat = 46
     static let belowRowSpacing: CGFloat = 10
     static let bottomPadding: CGFloat = 40
@@ -368,7 +421,17 @@ final class SeekThumbnailProvider: ObservableObject {
     nonisolated init() {}
 
     func configure(url: URL, headers: [String: String]) {
-        guard configuredURL != url else { return }
+        // MKV/remux containers: never open a second connection
+        // competing with playback for bandwidth. AVFoundation
+        // cannot read them anyway; the time bubble still shows.
+        let remuxExts: Set<String> = ["mkv", "avi", "wmv", "flv",
+            "webm", "ts", "m2ts", "mpg", "mpeg", "3gp", "iso"]
+        if remuxExts.contains(url.pathExtension.lowercased()) {
+            cancel(); unavailable = true; configuredURL = url
+            image = nil; imageTime = nil; cache = [:]
+            return
+        }
+        guard configuredURL != url || asset == nil else { return }
         // New stream: nothing from the previous title may leak
         // into this one's bubble (frames, probe verdict).
         cancel()
@@ -394,7 +457,8 @@ final class SeekThumbnailProvider: ObservableObject {
     /// next landing spot so the following press is instant.
     func request(time: Double, tolerance: Double,
                  direction: Double, step: Double) {
-        guard !unavailable, generator != nil else { return }
+        guard !unavailable, generator != nil,
+              time.isFinite, time >= 0 else { return }
         generation += 1
         let token = generation
         let bucket = Self.bucket(for: time)
@@ -434,6 +498,8 @@ final class SeekThumbnailProvider: ObservableObject {
         task?.cancel()
         task = nil
         generator?.cancelAllCGImageGeneration()
+        image = nil
+        imageTime = nil
     }
 
     private func loadFrame(at time: Double, bucket: Int,
@@ -477,7 +543,7 @@ final class SeekThumbnailProvider: ObservableObject {
     }
 
     private func trimCache(around bucket: Int) {
-        while cache.count > 48,
+        while cache.count > 24,
               let farthest = cache.keys.max(by: {
                   abs($0 - bucket) < abs($1 - bucket)
               }) {
@@ -486,7 +552,7 @@ final class SeekThumbnailProvider: ObservableObject {
     }
 
     private static func bucket(for time: Double) -> Int {
-        Int((time / 2).rounded())
+        Int((wamdaClamped(time, 0, 12 * 3600) / 2).rounded())
     }
 }
 
@@ -529,14 +595,15 @@ private struct RemotePressObserver: UIViewRepresentable {
         UIGestureRecognizerDelegate {
         var onPress: (UIPress.PressType) -> Void
         private var recognizer: RemotePressGestureRecognizer?
+        private var detached = false
 
         init(onPress: @escaping (UIPress.PressType) -> Void) {
             self.onPress = onPress
         }
 
         func attach(to view: UIView) {
-            guard recognizer == nil, let window = view.window
-            else { return }
+            guard !detached, recognizer == nil,
+                  let window = view.window else { return }
             let recognizer = RemotePressGestureRecognizer(
                 target: nil, action: nil)
             recognizer.onPress = { [weak self] type in
@@ -548,6 +615,7 @@ private struct RemotePressObserver: UIViewRepresentable {
         }
 
         func detach() {
+            detached = true
             if let recognizer {
                 recognizer.view?.removeGestureRecognizer(recognizer)
             }
@@ -676,6 +744,20 @@ struct PlayerView: View {
     // handling once the exit starts.
     @State private var isExiting = false
     @State private var remuxStopNonce = 0
+    /// Generation isolation: bumped on fallback/exit so async
+    /// work (subtitle sync, chapter load, failure banner) from
+    /// a dead engine/presentation cannot act on the new one.
+    @State private var playbackGeneration = 0
+    @State private var exitGeneration = 0
+    @State private var subtitleSyncTask: Task<Void, Never>?
+    @State private var bothEnginesFailed = false
+    @State private var lastProgressWriteAt = Date.distantPast
+    @State private var lastWrittenFraction: Double = -1
+    @State private var didMarkWatched = false
+    @State private var pendingSeekTarget: Double?
+    @State private var pendingSeekAt = Date.distantPast
+    @State private var didHandleEnd = false
+    @State private var engineMountGeneration = 0
     @FocusState private var hiddenAnchorFocused: Bool
     @FocusState private var skipButtonFocused: Bool
 
@@ -724,20 +806,24 @@ struct PlayerView: View {
                             store.settings.preferredAudioLanguage,
                         preferredSubtitleLanguage:
                             store.settings.preferredSubtitleLanguage,
+                        controlsVisible: controlsVisible,
+                        matchContentEnabled:
+                            store.settings.matchContentEnabled,
                         onProgress: { time, duration in
                             recordProgress(currentTime: time,
                                            duration: duration,
                                            from: .native)
                         },
                         onFailure: { handleFailure(of: .native) },
-                        onStats: { stats = $0 },
+                        onStats: { if engine == .native { stats = $0 } },
                         onPlayingChange: { playing in
-                            if currentEngineProgressed {
+                            if engine == .native, engineReady {
                                 isPaused = !playing
                             }
                         }
                     )
                     .ignoresSafeArea()
+                    .id(engineMountGeneration)
                 case .remux:
                     RemuxPlayerView(
                         request: request,
@@ -765,7 +851,7 @@ struct PlayerView: View {
                         },
                         onFailure: { handleFailure(of: .remux) },
                         onPlayingChange: { playing in
-                            if currentEngineProgressed {
+                            if engine == .remux, engineReady {
                                 isPaused = !playing
                             }
                         },
@@ -779,9 +865,10 @@ struct PlayerView: View {
                                 { exitPlayer(previous) }
                             },
                         onClose: { exitPlayer { dismiss() } },
-                        onStats: { stats = $0 }
+                        onStats: { if engine == .remux { stats = $0 } }
                     )
                     .ignoresSafeArea()
+                    .id(engineMountGeneration)
                 }
             } else {
                 unplayableView
@@ -818,11 +905,13 @@ struct PlayerView: View {
                 }
             }
 
+            // Pause emblem cancelled by Rakan — do not display.
             skipSegmentOverlay
             subtitleSyncToast
             toolsOverlay
                 .opacity(controlsVisible ? 1 : 0)
                 .focusable(controlsVisible)
+                .disabled(!controlsVisible)
                 .allowsHitTesting(controlsVisible)
             if showStats, controlsVisible,
                !store.cinemaModeActive { statsOverlay }
@@ -843,7 +932,7 @@ struct PlayerView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 90).padding(.bottom, 210)
+                .padding(.horizontal, 90).padding(.bottom, PlayerChromeLayout.skipBottomPaddingVisible)
                 .shadow(color: .black.opacity(0.8), radius: 8, y: 2)
                 .allowsHitTesting(false)
             }
@@ -874,7 +963,20 @@ struct PlayerView: View {
                 }
                 .padding(.horizontal, 90)
                 .padding(.top, 60)
-                .allowsHitTesting(false)
+                .allowsHitTesting(bothEnginesFailed)
+            }
+            if bothEnginesFailed, !isExiting {
+                VStack {
+                    Spacer()
+                    Button(store.tr("إعادة المحاولة", "Retry")) {
+                        retryAfterFailure()
+                    }
+                    .font(.system(size: 27, weight: .semibold))
+                    .buttonStyle(SnowyGlassFocusButtonStyle(
+                        cornerRadius: 14, scale: 1.06))
+                    .foregroundColor(.white)
+                }
+                .padding(.bottom, 120)
             }
         }
         .background(Color.black)
@@ -916,13 +1018,17 @@ struct PlayerView: View {
                 return
             }
             extrasLoaded = true
-            speed = store.settings.defaultPlaybackSpeed
+            speed = wamdaClamped(
+                store.settings.defaultPlaybackSpeed, 0.5, 2,
+                fallback: 1)
+            resumeSeconds = wamdaClamped(
+                resumeSeconds, 0, 12 * 3600)
             showStats = store.settings.showPlaybackStats
                 && !store.cinemaModeActive
-            subtitleOffsetMs = store.subtitleOffsetMs(
-                videoID: request.videoID)
-            audioOffsetMs = store.audioOffsetMs(
-                videoID: request.videoID)
+            subtitleOffsetMs = min(max(store.subtitleOffsetMs(
+                videoID: request.videoID), -5000), 5000)
+            audioOffsetMs = min(max(store.audioOffsetMs(
+                videoID: request.videoID), -5000), 5000)
             chosenSubtitleURL = request.preferredSubtitleURL
             subtitleSelectionName = request.preferredSubtitleTrackName
             // Resume-after-complete: a stored fraction at/over
@@ -932,7 +1038,7 @@ struct PlayerView: View {
             if !request.isTrailer,
                let fraction = store.activeProfile
                    .progress[request.videoID],
-               fraction >= 0.95 {
+               fraction.isFinite, fraction >= 0.95 {
                 resumeSeconds = 0
             }
             initialResumeSeconds = resumeSeconds
@@ -949,12 +1055,11 @@ struct PlayerView: View {
                 // against the old 5 s tick the pause emblem
                 // blinked on/off during normal playback.
                 if durationSeconds > 0, currentEngineProgressed,
-                   Date().timeIntervalSince(lastProgressAt) > 4,
+                   !isExiting,
+                   Date().timeIntervalSince(lastProgressAt) > 8,
                    lastFraction < 0.99 {
                     if !isPaused { isPaused = true }
                 }
-                guard Int(Date().timeIntervalSince1970) % 5 == 0
-                else { continue }
                 if let sleepDeadline, Date() >= sleepDeadline {
                     self.sleepDeadline = nil
                     sleepOption = .off
@@ -964,23 +1069,32 @@ struct PlayerView: View {
         }
         .task { await loadChapterSegments() }
         .onDisappear {
+            playbackGeneration += 1
+            exitGeneration += 1
             controlsHideTask?.cancel()
             failureMessageTask?.cancel()
+            subtitleToastTask?.cancel()
+            subtitleSyncTask?.cancel()
             store.isPlaybackActive = false
             store.cinemaModeActive = false
             guard !request.isTrailer else { return }
+            flushProgressWrite()
             store.recordWatchSession(
                 videoID: request.videoID, metaID: request.metaID,
                 type: request.type, name: request.title,
                 genres: request.genres, seconds: watchedSeconds,
-                completed: lastFraction > 0.95)
+                completed: lastFraction >= 0.95)
             // Exit scrobble: >=90% counts as watched on Trakt; below
             // that, pause saves the playback position for Infuse/Wamda.
-            guard scrobbleStarted else { return }
+            guard scrobbleStarted, !store.isGuestMode,
+                  traktIdentity != nil,
+                  lastFraction.isFinite, lastFraction > 0
+            else { return }
             store.trakt.scrobble(
                 lastFraction >= 0.9 ? .stop : .pause,
                 identity: traktIdentity,
-                progressPercent: lastFraction * 100)
+                progressPercent: wamdaClamped(
+                    lastFraction, 0, 1) * 100)
         }
     }
 
@@ -994,12 +1108,18 @@ struct PlayerView: View {
         // is playing fine).
         guard !isExiting, failed == engine else { return }
         guard !didFallback else {
+            bothEnginesFailed = true
+            showControls()
             showFailureMessage(store.tr(
                 "تعذّر تشغيل هذا الرابط بالمشغّلين. جرّب رابطًا آخر أو تحقق من الشبكة — ملفات الريمكس الثقيلة تحتاج اتصالًا سلكيًا سريعًا.",
                 "This stream failed in both players. Try another stream or check the network — heavy remux files need a fast wired connection."))
             return
         }
         didFallback = true
+        playbackGeneration += 1
+        engineMountGeneration += 1
+        subtitleSyncTask?.cancel()
+        flushProgressWrite()
         engineOverride = failed.other
         // Per-engine state resets so the fallback engine gets
         // its own subtitle selection, stats and pause state
@@ -1010,6 +1130,8 @@ struct PlayerView: View {
         activeSubtitleLabel = nil
         stats = PlaybackStats()
         isPaused = false
+        didHandleEnd = false
+        pendingSeekTarget = nil
         lastProgressTime = nil
         lastProgressAt = Date()
         showFailureMessage(failed == .remux
@@ -1017,6 +1139,40 @@ struct PlayerView: View {
                        "Remux player failed; trying the fast player…")
             : store.tr("تعذّر التشغيل بالمشغّل السريع، جارٍ التجربة بمشغّل الريمكس…",
                        "Fast player failed; trying the remux player…"))
+    }
+
+    /// Manual recovery after both engines failed: restart the
+    /// ladder from the selector's engine at the saved resume.
+    private func retryAfterFailure() {
+        guard bothEnginesFailed, !isExiting else { return }
+        bothEnginesFailed = false
+        didFallback = false
+        playbackGeneration += 1
+        engineMountGeneration += 1
+        subtitleSyncTask?.cancel()
+        currentEngineProgressed = false
+        subtitleSyncAttempted = false
+        didHandleEnd = false
+        isPaused = false
+        lastProgressAt = Date()
+        engineOverride = nil
+        clearFailureMessage()
+        showControls()
+    }
+
+    /// Write the latest fraction now (exit/fallback), bypassing
+    /// the recordProgress write throttle.
+    private func flushProgressWrite() {
+        guard !request.isTrailer, durationSeconds > 0,
+              lastFraction.isFinite, lastFraction > 0,
+              lastFraction != lastWrittenFraction else { return }
+        lastWrittenFraction = lastFraction
+        lastProgressWriteAt = Date()
+        store.setProgress(
+            videoID: request.videoID,
+            fraction: lastFraction >= 0.95 ? 0 : lastFraction,
+            metaID: request.metaID, type: request.type,
+            name: request.title, poster: request.poster)
     }
 
     /// Failure/fallback banner with a lifetime: it clears as
@@ -1058,7 +1214,13 @@ struct PlayerView: View {
     /// closes this player the same way). Re-entry is locked.
     private func exitPlayer(_ action: @escaping () -> Void) {
         guard !isExiting else { return }
+        exitGeneration += 1
+        playbackGeneration += 1
+        let generation = exitGeneration
         controlsHideTask?.cancel()
+        subtitleSyncTask?.cancel()
+        subtitleToastTask?.cancel()
+        flushProgressWrite()
         showTools = false
         controlsVisible = false
         pausePlayback()
@@ -1067,12 +1229,14 @@ struct PlayerView: View {
         }
         DispatchQueue.main.asyncAfter(
             deadline: .now() + 0.27) {
+            guard generation == exitGeneration else { return }
             nativeController.teardown()
             remuxStopNonce += 1
             // One runloop with the black cover still up so
             // teardown/criteria-restore starts before the
             // cover goes away, then dismiss unanimated.
             DispatchQueue.main.async {
+                guard generation == exitGeneration else { return }
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
                 withTransaction(transaction) { action() }
@@ -1101,7 +1265,8 @@ struct PlayerView: View {
         controlsHideTask?.cancel()
         controlsHideTask = Task {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
-            guard !Task.isCancelled, !showTools else { return }
+            guard !Task.isCancelled, !showTools, !isPaused,
+                  !bothEnginesFailed else { return }
             hideControls()
         }
     }
@@ -1381,33 +1546,54 @@ struct PlayerView: View {
     /// sample counts until auto-skip trusts a fiction.
     private func learnSkip(_ segment: SkipSegment) {
         guard segment.source == .chapter,
+              segment.windowStart.isFinite,
+              segment.targetSeconds.isFinite,
+              segment.targetSeconds > segment.windowStart,
+              durationSeconds <= 0
+                || segment.targetSeconds <= durationSeconds,
               let showID = request.metaID else { return }
         switch segment.kind {
         case .recap:
+            guard segment.targetSeconds > 10,
+                  segment.targetSeconds < 300 else { return }
             store.learnRecapEnd(showID: showID,
                                 landedSeconds: segment.targetSeconds)
         case .intro:
+            guard segment.targetSeconds > 10,
+                  segment.targetSeconds < 600 else { return }
             store.learnIntroEnd(showID: showID,
                                 landedSeconds: segment.targetSeconds)
         case .outro:
             // Credits start at the chapter start, not wherever
             // in the window the button happened to be pressed
             // (pressing late used to shrink the mark).
+            let beforeEnd = durationSeconds - segment.windowStart
+            guard beforeEnd > 15, beforeEnd < 600,
+                  durationSeconds <= 0
+                    || beforeEnd < durationSeconds / 3
+            else { return }
             store.learnOutroStart(
-                showID: showID,
-                secondsBeforeEnd: durationSeconds
-                    - segment.windowStart)
+                showID: showID, secondsBeforeEnd: beforeEnd)
         }
     }
 
     private func seekPlayback(by delta: Double) {
-        seekPlayback(to: currentSeconds + delta)
+        guard delta.isFinite else { return }
+        // Rapid presses accumulate from the pending target,
+        // not the stale playhead (native seeks are async).
+        let base = pendingSeekTarget != nil
+            && Date().timeIntervalSince(pendingSeekAt) < 2
+            ? pendingSeekTarget! : currentSeconds
+        seekPlayback(to: base + delta)
     }
 
     private func seekPlayback(to seconds: Double) {
-        let target = min(max(seconds, 0),
-                         durationSeconds > 0
-                            ? durationSeconds - 1 : seconds)
+        guard seconds.isFinite else { return }
+        let upper = durationSeconds > 1
+            ? durationSeconds - 1 : max(seconds, 0)
+        let target = wamdaClamped(seconds, 0, upper)
+        pendingSeekTarget = target
+        pendingSeekAt = Date()
         switch engine {
         case .native:
             nativeController.seek(to: target)
@@ -1422,9 +1608,17 @@ struct PlayerView: View {
     /// chapters are not exposed to the host by AetherEngine, so
     /// those fall through to learned marks / defaults honestly.
     private func loadChapterSegments() async {
+        let generation = playbackGeneration
+        // Only the native engine's containers: an AVURLAsset
+        // probe of an MKV remux opens a competing connection
+        // against playback bandwidth and finds no chapters.
         guard request.type == "series", !request.isTrailer,
+              engine == .native,
               let urlString = request.stream.url,
-              let url = URL(string: urlString) else { return }
+              let url = URL(string: urlString),
+              ["mp4", "mov", "m4v", "m3u8"].contains(
+                  url.pathExtension.lowercased())
+        else { return }
         let headers = request.stream.requestHeaders
         let asset = headers.isEmpty
             ? AVURLAsset(url: url)
@@ -1454,7 +1648,8 @@ struct PlayerView: View {
                 ? parsed[index + 1].start
                 : (durationSeconds > 0 ? durationSeconds
                                        : chapter.start + 120)
-            guard end - chapter.start > 8 else { continue }
+            guard end.isFinite, end - chapter.start > 8,
+                  chapter.start < 12 * 3600 else { continue }
             let title = chapter.title
             let kind: SkipSegmentKind?
             if title.contains("recap") || title.contains("previously")
@@ -1478,7 +1673,16 @@ struct PlayerView: View {
                     source: .chapter))
             }
         }
-        if !segments.isEmpty { chapterSegments = segments }
+        guard !Task.isCancelled,
+              generation == playbackGeneration else { return }
+        // Sanitize: window must be non-empty and inside duration.
+        let clean = segments.filter {
+            $0.windowEnd > $0.windowStart
+                && $0.targetSeconds > $0.windowStart
+                && (durationSeconds <= 0
+                    || $0.targetSeconds <= durationSeconds + 5)
+        }
+        if !clean.isEmpty { chapterSegments = clean }
     }
 
 
@@ -1512,7 +1716,8 @@ struct PlayerView: View {
         var probe = URLRequest(url: url)
         probe.setValue("bytes=0-4095", forHTTPHeaderField: "Range")
         probe.timeoutInterval = 10
-        guard let (data, response) = try? await URLSession.shared
+        guard !Task.isCancelled,
+              let (data, response) = try? await URLSession.shared
                 .data(for: probe),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
@@ -1520,13 +1725,31 @@ struct PlayerView: View {
         return true
     }
 
+    /// Single managed sync task: a new request cancels the old,
+    /// and fallback/exit/disappear cancel it (generation guard
+    /// inside syncSubtitles covers tasks already past cancel).
+    private func startSubtitleSync(
+        explicitEmbeddedLabel: String? = nil
+    ) {
+        subtitleSyncTask?.cancel()
+        let generation = playbackGeneration
+        subtitleSyncTask = Task {
+            await syncSubtitles(
+                explicitEmbeddedLabel: explicitEmbeddedLabel,
+                generation: generation)
+        }
+    }
+
     /// Automatic subtitle synchronization on playback start, and
     /// manual re-sync from the player subtitle menu. Shows the
     /// تمت/فشلت مزامنة الترجمة toast either way.
     private func syncSubtitles(
-        explicitEmbeddedLabel: String? = nil
+        explicitEmbeddedLabel: String? = nil,
+        generation: Int? = nil
     ) async {
-        guard !request.isTrailer else { return }
+        let generation = generation ?? playbackGeneration
+        guard !request.isTrailer, !Task.isCancelled,
+              generation == playbackGeneration else { return }
         // Saved offset is already loaded into subtitleOffsetMs and
         // applied by the remux overlay; re-assert persistence so the
         // synced state (track + offset) is what gets remembered.
@@ -1586,6 +1809,9 @@ struct PlayerView: View {
             embeddedSubtitleLabels = await nativeController
                 .embeddedSubtitleLabels()
         }
+        guard !Task.isCancelled,
+              generation == playbackGeneration, !isExiting
+        else { return }
         showSubtitleToast(success: success)
     }
 
@@ -1596,8 +1822,12 @@ struct PlayerView: View {
         matching wanted: String
     ) async -> Bool {
         for _ in 0..<12 {
+            if Task.isCancelled { return false }
             if let activeSubtitleLabel,
-               activeSubtitleLabel.contains(wanted) {
+               activeSubtitleLabel == wanted
+                || activeSubtitleLabel
+                    .components(separatedBy: " · ")
+                    .first == wanted {
                 return true
             }
             try? await Task.sleep(nanoseconds: 250_000_000)
@@ -1657,7 +1887,7 @@ struct PlayerView: View {
                             store.rememberSubtitleChoice(
                                 metaID: metaID, subtitle: nil)
                         }
-                        Task { await syncSubtitles() }
+                        startSubtitleSync()
                     } label: {
                         Label(store.tr("تلقائي (اللغة المفضلة)",
                                        "Automatic (preferred)"),
@@ -1702,7 +1932,7 @@ struct PlayerView: View {
                 .buttonStyle(SnowyGlassFocusButtonStyle(
                     cornerRadius: 12, scale: 1.05))
                 Button {
-                    Task { await syncSubtitles() }
+                    startSubtitleSync()
                 } label: {
                     Label(store.tr("إعادة اختيار الترجمة والتحقق",
                                    "Re-select & Verify Subtitles"),
@@ -1736,14 +1966,14 @@ struct PlayerView: View {
             store.rememberSubtitleChoice(metaID: metaID,
                                          subtitle: subtitle)
         }
-        Task { await syncSubtitles() }
+        startSubtitleSync()
     }
 
     private func chooseEmbeddedSubtitle(_ label: String) {
         chosenSubtitleURL = nil
         // Verified through syncSubtitles (engine must report
         // the track active) — no instant success toast.
-        Task { await syncSubtitles(explicitEmbeddedLabel: label) }
+        startSubtitleSync(explicitEmbeddedLabel: label)
     }
 
     private func pausePlayback() {
@@ -1756,8 +1986,11 @@ struct PlayerView: View {
                                 from source: PlayerEngineKind) {
         // Stale ticks from an engine we already fell back from
         // must not move the playhead/resume or clear banners.
-        guard source == engine, duration > 0,
-              currentTime >= 0 else { return }
+        guard source == engine, !isExiting,
+              duration.isFinite, duration > 0,
+              currentTime.isFinite, currentTime >= 0
+        else { return }
+        let currentTime = min(currentTime, duration)
         if !currentEngineProgressed {
             currentEngineProgressed = true
             // Fallback engine is playing: the "trying…" banner
@@ -1766,7 +1999,7 @@ struct PlayerView: View {
         }
         if !subtitleSyncAttempted, !request.isTrailer {
             subtitleSyncAttempted = true
-            Task { await syncSubtitles() }
+            startSubtitleSync()
         }
         currentSeconds = currentTime
         durationSeconds = duration
@@ -1780,43 +2013,68 @@ struct PlayerView: View {
         }
         if let lastProgressTime {
             let delta = currentTime - lastProgressTime
-            if delta > 0, delta < 20 { watchedSeconds += delta }
+            if delta > 0, delta < 5 { watchedSeconds += delta }
         }
         lastProgressTime = currentTime
-        if sleepOption == .endOfEpisode, duration - currentTime < 8 {
-            sleepOption = .off
-            pausePlayback()
+        // End handling once: sleep-at-end pauses at the end
+        // (not 8 s early); watched/progress settle below.
+        if duration - currentTime <= 1, !didHandleEnd {
+            didHandleEnd = true
+            if sleepOption == .endOfEpisode {
+                sleepOption = .off
+                sleepDeadline = nil
+                pausePlayback()
+            }
+            isPaused = true
+        } else if duration - currentTime > 30 {
+            didHandleEnd = false
         }
-        let fraction = currentTime / duration
+        let fraction = wamdaClamped(currentTime / duration, 0, 1)
         lastFraction = fraction
+        // Throttle store writes: progress ticks every second,
+        // persistence needs ~10 s (flush on exit/fallback).
+        let writeDue = Date().timeIntervalSince(
+                lastProgressWriteAt) >= 10
+            || abs(fraction - lastWrittenFraction) >= 0.02
         if fraction >= 0.95 {
             // Completed: clear the stored resume point instead
             // of saving ~0.97, which reopened the title on its
             // credits and instantly re-completed it. Seeking
             // back below the threshold resumes normal saving.
             resumeSeconds = 0
-            store.setProgress(videoID: request.videoID, fraction: 0,
-                              metaID: request.metaID,
-                              type: request.type,
-                              name: request.title,
-                              poster: request.poster)
-            store.setWatched(videoID: request.videoID, watched: true,
-                             metaID: request.metaID, type: request.type)
+            if writeDue || !didMarkWatched {
+                lastProgressWriteAt = Date()
+                lastWrittenFraction = fraction
+                store.setProgress(
+                    videoID: request.videoID, fraction: 0,
+                    metaID: request.metaID, type: request.type,
+                    name: request.title, poster: request.poster)
+            }
+            if !didMarkWatched {
+                didMarkWatched = true
+                store.setWatched(
+                    videoID: request.videoID, watched: true,
+                    metaID: request.metaID, type: request.type)
+            }
         } else {
             resumeSeconds = currentTime
-            store.setProgress(videoID: request.videoID,
-                              fraction: fraction,
-                              metaID: request.metaID,
-                              type: request.type,
-                              name: request.title,
-                              poster: request.poster)
+            if fraction < 0.9 { didMarkWatched = false }
+            if writeDue {
+                lastProgressWriteAt = Date()
+                lastWrittenFraction = fraction
+                store.setProgress(
+                    videoID: request.videoID, fraction: fraction,
+                    metaID: request.metaID, type: request.type,
+                    name: request.title, poster: request.poster)
+            }
         }
         // Trakt scrobbling, throttled: start once, then a pause
         // checkpoint at most every 60 s while playing. Exit sends the
         // final pause/stop (see onDisappear). Never per-second spam.
         if store.isGuestMode {
             // Guest: local resume only, no Trakt scrobble.
-        } else if !scrobbleStarted, fraction > 0 {
+        } else if !scrobbleStarted, fraction > 0,
+                  traktIdentity != nil {
             scrobbleStarted = true
             lastScrobbleCheckpoint = Date()
             store.trakt.scrobble(.start, identity: traktIdentity,
@@ -1896,7 +2154,7 @@ struct PlayerView: View {
     }
 
     private static func clockText(_ seconds: Double) -> String {
-        let total = Int(seconds)
+        let total = Int(wamdaClamped(seconds, 0, 12 * 3600))
         if total >= 3600 {
             return String(format: "%d:%02d:%02d",
                           total / 3600, (total % 3600) / 60,
@@ -2006,8 +2264,9 @@ struct PlayerView: View {
                         id: \.self) { value in
                     Button((speed == value ? "✓ " : "")
                            + String(format: "%.2gx", value)) {
-                        speed = value
-                        nativeController.setRate(value)
+                        speed = wamdaClamped(value, 0.5, 2,
+                                             fallback: 1)
+                        nativeController.setRate(speed)
                     }
                     .foregroundColor(.white)
                 }
@@ -2129,7 +2388,8 @@ struct PlayerView: View {
             Text(store.tr("إحصائيات التشغيل", "Playback Stats"))
                 .font(.system(size: 27, weight: .bold))
                 .foregroundColor(Color.white)
-            if let bitrate = stats.bitrateMbps {
+            if let bitrate = stats.bitrateMbps,
+               bitrate.isFinite, bitrate > 0 {
                 statLine(store.tr("معدل البت", "Bitrate"),
                          String(format: "%.1f Mbps%@", bitrate,
                                 stats.bitrateIsEstimate
@@ -2149,7 +2409,8 @@ struct PlayerView: View {
             if !stats.dvDetailLabel.isEmpty {
                 statLine("Dolby Vision", stats.dvDetailLabel)
             }
-            if let buffer = stats.bufferSeconds {
+            if let buffer = stats.bufferSeconds,
+               buffer.isFinite, buffer >= 0 {
                 statLine(store.tr("البافر", "Buffer"),
                          String(format: "%.0f s", buffer))
             }
@@ -2336,6 +2597,7 @@ final class NativePlaybackController: ObservableObject {
 
     func setRate(_ rate: Double) {
         guard let player else { return }
+        let rate = wamdaClamped(rate, 0.5, 2, fallback: 1)
         player.defaultRate = Float(rate)
         if player.rate != 0 {
             player.rate = Float(rate)
@@ -2356,8 +2618,10 @@ final class NativePlaybackController: ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        player?.seek(to: CMTime(seconds: seconds,
-                                preferredTimescale: 600))
+        guard seconds.isFinite else { return }
+        player?.seek(to: CMTime(
+            seconds: wamdaClamped(seconds, 0, 12 * 3600),
+            preferredTimescale: 600))
     }
 
     /// Embedded (legible) subtitle options as display labels.
@@ -2435,6 +2699,10 @@ struct NativePlayerView: UIViewControllerRepresentable {
     var speed: Double = 1.0
     var preferredAudioLanguage: String = "original"
     var preferredSubtitleLanguage: String = "original"
+    /// Host chrome visibility drives AVKit's own controls so
+    /// the two never compete / show independently.
+    var controlsVisible: Bool = true
+    var matchContentEnabled: Bool = true
     var onProgress: (Double, Double) -> Void = { _, _ in }
     var onFailure: () -> Void = {}
     var onStats: (PlaybackStats) -> Void = { _ in }
@@ -2463,14 +2731,17 @@ struct NativePlayerView: UIViewControllerRepresentable {
         // stalling-minimisation stays on for smooth start.
         item.preferredMaximumResolution = .zero
         item.preferredPeakBitRate = 0
-        item.preferredForwardBufferDuration = 60
-        item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
+        item.preferredForwardBufferDuration = 30
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = true
         let controller = AVPlayerViewController()
         controller.player = player
-        // Let AVKit drive Match Content on the native path.
-        controller.appliesPreferredDisplayCriteriaAutomatically = true
+        controller.showsPlaybackControls = controlsVisible
+        // Match Content only when the user enabled it (was
+        // forced on, ignoring the setting the remux path honours).
+        controller.appliesPreferredDisplayCriteriaAutomatically =
+            matchContentEnabled
         context.coordinator.observe(player: player, item: item)
         context.coordinator.desiredSpeed = speed
         self.controller?.player = player
@@ -2483,19 +2754,27 @@ struct NativePlayerView: UIViewControllerRepresentable {
                     subtitleLanguage: subtitle)
             }
         }
-        if startPosition > 1 {
-            player.seek(to: CMTime(seconds: startPosition, preferredTimescale: 600))
+        let start = wamdaClamped(startPosition, 0, 12 * 3600)
+        if start > 1 {
+            player.seek(to: CMTime(seconds: start,
+                                   preferredTimescale: 600))
         }
-        player.defaultRate = Float(speed)
+        let rate = wamdaClamped(speed, 0.5, 2, fallback: 1)
+        player.defaultRate = Float(rate)
         player.play()
-        if speed != 1.0 {
-            player.rate = Float(speed)
+        if rate != 1.0 {
+            player.rate = Float(rate)
         }
         return controller
     }
 
     func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
         self.controller?.player = controller.player
+        if controller.showsPlaybackControls != controlsVisible {
+            controller.showsPlaybackControls = controlsVisible
+        }
+        controller.appliesPreferredDisplayCriteriaAutomatically =
+            matchContentEnabled
         // Refresh callbacks so they see current host state,
         // and actually apply speed changes: this used to be a
         // no-op, so the settings default speed (loaded after
@@ -2507,14 +2786,28 @@ struct NativePlayerView: UIViewControllerRepresentable {
         // Apply only when the HOST speed changed, so a rate
         // picked in AVKit's own menu is not fought every
         // re-render.
-        if abs(context.coordinator.desiredSpeed - speed) > 0.001,
+        let rate = wamdaClamped(speed, 0.5, 2, fallback: 1)
+        if abs(context.coordinator.desiredSpeed - rate) > 0.001,
            let player = controller.player {
-            player.defaultRate = Float(speed)
+            player.defaultRate = Float(rate)
             if player.rate != 0 {
-                player.rate = Float(speed)
+                player.rate = Float(rate)
             }
         }
-        context.coordinator.desiredSpeed = speed
+        context.coordinator.desiredSpeed = rate
+        // Re-apply track preferences once ready (make-time
+        // attempt can race item readiness and find no groups).
+        if let host = self.controller {
+            let audio = preferredAudioLanguage
+            let subtitle = preferredSubtitleLanguage
+            context.coordinator.onReady = {
+                Task {
+                    await host.applyPreferredTracks(
+                        audioLanguage: audio,
+                        subtitleLanguage: subtitle)
+                }
+            }
+        }
     }
 
     static func dismantleUIViewController(
@@ -2522,6 +2815,7 @@ struct NativePlayerView: UIViewControllerRepresentable {
     ) {
         coordinator.stop()
         controller.player?.pause()
+        controller.player = nil
     }
 
     final class Coordinator {
@@ -2539,6 +2833,12 @@ struct NativePlayerView: UIViewControllerRepresentable {
         /// Host-chosen speed, re-asserted when the item becomes
         /// ready (AVPlayer can drop a rate set before then).
         var desiredSpeed: Double = 1.0
+        var onReady: (() -> Void)?
+        private var didApplyReady = false
+        private var endObserver: NSObjectProtocol?
+        private var loadStartedAt = Date()
+        private var lastAdvanceAt = Date()
+        private var lastAdvanceTime: Double = -1
 
         init(onProgress: @escaping (Double, Double) -> Void,
              onFailure: @escaping () -> Void,
@@ -2559,9 +2859,15 @@ struct NativePlayerView: UIViewControllerRepresentable {
                     guard let self else { return }
                     if item.status == .readyToPlay,
                        let player = self.player {
-                        player.defaultRate = Float(self.desiredSpeed)
+                        let rate = wamdaClamped(
+                            self.desiredSpeed, 0.5, 2, fallback: 1)
+                        player.defaultRate = Float(rate)
                         if player.rate != 0 {
-                            player.rate = Float(self.desiredSpeed)
+                            player.rate = Float(rate)
+                        }
+                        if !self.didApplyReady {
+                            self.didApplyReady = true
+                            self.onReady?()
                         }
                     }
                     guard item.status == .failed,
@@ -2581,10 +2887,26 @@ struct NativePlayerView: UIViewControllerRepresentable {
                         player.timeControlStatus != .paused)
                 }
             }
+            loadStartedAt = Date()
+            lastAdvanceAt = Date()
+            endObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime,
+                object: item, queue: .main
+            ) { [weak self] _ in
+                guard let self,
+                      let item = self.player?.currentItem
+                else { return }
+                let duration = item.duration.seconds
+                if duration.isFinite, duration > 0 {
+                    self.onProgress(duration, duration)
+                }
+                self.onPlayingChange(false)
+            }
             statsTimer = Timer.scheduledTimer(
                 withTimeInterval: 1, repeats: true
             ) { [weak self] _ in
                 self?.publishStats()
+                self?.watchdog()
             }
             // 1 s tick: at 5 s the host's pause watchdog fired
             // between ticks (emblem blink) and skip windows /
@@ -2595,21 +2917,56 @@ struct NativePlayerView: UIViewControllerRepresentable {
             ) { [weak self] time in
                 guard let self, let item = self.player?.currentItem else { return }
                 let duration = item.duration.seconds
-                if duration.isFinite, duration > 0 {
-                    self.onProgress(time.seconds, duration)
+                if duration.isFinite, duration > 0,
+                   time.seconds.isFinite {
+                    self.onProgress(
+                        wamdaClamped(time.seconds, 0, duration),
+                        duration)
                 }
+            }
+        }
+
+        /// Native hang watchdog (remux already had one): no
+        /// ready item in 45 s, or playhead frozen 60 s while
+        /// supposedly playing, reports failure for fallback.
+        /// Paused/waiting-at-end are exempt.
+        private func watchdog() {
+            guard !didReportFailure, let player,
+                  let item = player.currentItem else { return }
+            let now = player.currentTime().seconds
+            if now.isFinite,
+               abs(now - lastAdvanceTime) > 0.5 {
+                lastAdvanceTime = now
+                lastAdvanceAt = Date()
+            }
+            if item.status != .readyToPlay {
+                if Date().timeIntervalSince(loadStartedAt) > 45 {
+                    didReportFailure = true
+                    onFailure()
+                }
+                return
+            }
+            let duration = item.duration.seconds
+            if player.timeControlStatus != .paused,
+               duration.isFinite, now < duration - 10,
+               Date().timeIntervalSince(lastAdvanceAt) > 60 {
+                didReportFailure = true
+                onFailure()
             }
         }
 
         private func publishStats() {
             guard let player, let item = player.currentItem else { return }
             var stats = PlaybackStats()
-            stats.hdrLabel = hdrHintLabel
+            // Title-parsed hint, not a measured presented
+            // format: label it as source info, honestly.
+            stats.hdrLabel = hdrHintLabel.isEmpty
+                ? "" : hdrHintLabel + " (source)" 
             if let event = item.accessLog()?.events.last {
                 let observed = event.observedBitrate
                 let indicated = event.indicatedBitrate
                 let bitrate = observed > 0 ? observed : indicated
-                if bitrate > 0 {
+                if bitrate.isFinite, bitrate > 0 {
                     stats.bitrateMbps = bitrate / 1_000_000
                     stats.bitrateIsEstimate = observed <= 0
                 }
@@ -2618,7 +2975,8 @@ struct NativePlayerView: UIViewControllerRepresentable {
                 }
             }
             let size = item.presentationSize
-            if size.width > 0 {
+            if size.width.isFinite, size.height.isFinite,
+               size.width > 0, size.height > 0 {
                 stats.resolutionLabel =
                     "\(Int(size.width))×\(Int(size.height))"
             }
@@ -2634,9 +2992,10 @@ struct NativePlayerView: UIViewControllerRepresentable {
                         && now <= $0.start.seconds
                             + $0.duration.seconds + 1
                 }) {
-                stats.bufferSeconds = max(
-                    0, range.start.seconds
-                        + range.duration.seconds - now)
+                let buffer = range.start.seconds
+                    + range.duration.seconds - now
+                stats.bufferSeconds = buffer.isFinite
+                    ? min(max(0, buffer), 3600) : nil
             }
             if let track = item.tracks.first(where: {
                 $0.assetTrack?.mediaType == .video
@@ -2664,6 +3023,12 @@ struct NativePlayerView: UIViewControllerRepresentable {
         }
 
         func stop() {
+            if let endObserver {
+                NotificationCenter.default
+                    .removeObserver(endObserver)
+            }
+            endObserver = nil
+            onReady = nil
             statsTimer?.invalidate()
             statsTimer = nil
             statusObservation?.invalidate()
@@ -2686,6 +3051,19 @@ struct NativePlayerView: UIViewControllerRepresentable {
 final class RemuxEngineHost {
     static let shared = RemuxEngineHost()
     let engine: AetherEngine?
+    /// Lease: only the presentation that most recently claimed
+    /// the shared engine may stop it. An old view disappearing
+    /// after a new title claimed the engine must not stop the
+    /// new playback.
+    private var ownerID: UUID?
+    func claim() -> UUID {
+        let id = UUID()
+        ownerID = id
+        return id
+    }
+    func isOwner(_ id: UUID?) -> Bool {
+        id != nil && id == ownerID
+    }
 
     private init() {
         do {
@@ -2795,11 +3173,16 @@ struct RemuxPlayerView: View {
     /// track lists until this load completes; preference
     /// application and host track reporting wait for it.
     @State private var loadCompleted = false
+    @State private var engineOwnerID: UUID?
+    @State private var seekTask: Task<Void, Never>?
 
     private func stopEngineOnce() {
         guard !didStopEngine else { return }
         didStopEngine = true
-        engine?.stop()
+        seekTask?.cancel()
+        if RemuxEngineHost.shared.isOwner(engineOwnerID) {
+            engine?.stop()
+        }
     }
 
     /// What the time bar / labels show: the scrub target while
@@ -2819,6 +3202,9 @@ struct RemuxPlayerView: View {
                 AetherPlayerSurface(engine: engine)
                     .ignoresSafeArea()
                     .onReceive(engine.$state) { newState in
+                        // Previous title's state replays on the
+                        // shared engine; ignore until our load.
+                        guard loadCompleted else { return }
                         state = newState
                         if newState == .playing {
                             onPlayingChange(true)
@@ -2832,31 +3218,46 @@ struct RemuxPlayerView: View {
                         }
                     }
                     .onReceive(engine.clock.$currentTime) { time in
-                        currentTime = time
-                        let second = Int(time)
+                        guard loadCompleted, time.isFinite
+                        else { return }
+                        currentTime = max(time, 0)
+                        let second = Int(currentTime)
                         if second != lastProgressSecond, duration > 0 {
                             lastProgressSecond = second
-                            onProgress(time, duration)
+                            onProgress(currentTime, duration)
                             publishStats()
                         }
                     }
-                    .onReceive(engine.clock.$sourceTime) { sourceTime = $0 }
+                    .onReceive(engine.clock.$sourceTime) {
+                        if loadCompleted, $0.isFinite {
+                            sourceTime = $0
+                        }
+                    }
                     .onReceive(engine.clock.$bufferedPosition) {
-                        bufferedPosition = $0
+                        guard loadCompleted, $0.isFinite
+                        else { return }
+                        bufferedPosition = max($0, 0)
                         // Stats must keep moving while paused /
                         // buffering (buffer grows, playhead does
                         // not), throttled to whole seconds.
-                        let second = Int($0)
+                        let second = Int(bufferedPosition)
                         if second != lastPublishedBufferSecond {
                             lastPublishedBufferSecond = second
                             publishStats()
                         }
                     }
-                    .onReceive(engine.$duration) { duration = $0 }
+                    .onReceive(engine.$duration) {
+                        if loadCompleted, $0.isFinite, $0 >= 0 {
+                            duration = $0
+                        }
+                    }
                     .onReceive(engine.$videoFormat) {
-                        videoFormatLabel = Self.formatLabel($0)
+                        if loadCompleted {
+                            videoFormatLabel = Self.formatLabel($0)
+                        }
                     }
                     .onReceive(engine.$audioTracks) { tracks in
+                        guard loadCompleted else { return }
                         audioTracks = tracks
                         if loadCompleted {
                             applyAudioPreference(engine,
@@ -2864,6 +3265,7 @@ struct RemuxPlayerView: View {
                         }
                     }
                     .onReceive(engine.$subtitleTracks) { tracks in
+                        guard loadCompleted else { return }
                         subtitleTracks = tracks
                         if loadCompleted {
                             reportSubtitleTracks()
@@ -2872,21 +3274,33 @@ struct RemuxPlayerView: View {
                                 engine, tracks: tracks)
                         }
                     }
-                    .onReceive(engine.$activeAudioTrackIndex) { activeAudioID = $0 }
+                    .onReceive(engine.$activeAudioTrackIndex) {
+                        if loadCompleted { activeAudioID = $0 }
+                    }
                     .onReceive(engine.$activeSubtitleTrackIndex) {
+                        guard loadCompleted else { return }
                         activeSubtitleID = $0
                         if loadCompleted { reportSubtitleTracks() }
                     }
-                    .onReceive(engine.$subtitleCues) { cues = $0 }
-                    .onReceive(engine.$hasFirstFrameReadyForDisplay) {
-                        hasFirstFrame = $0
+                    .onReceive(engine.$subtitleCues) {
+                        if loadCompleted { cues = $0 }
                     }
-                    .task { await load(engine) }
+                    .onReceive(engine.$hasFirstFrameReadyForDisplay) {
+                        if loadCompleted { hasFirstFrame = $0 }
+                    }
+                    .task {
+                        engineOwnerID =
+                            RemuxEngineHost.shared.claim()
+                        await load(engine)
+                    }
                     .onChange(of: speed) { newSpeed in
-                        engine.setRate(Float(newSpeed))
+                        engine.setRate(Float(wamdaClamped(
+                            newSpeed, 0.5, 2, fallback: 1)))
                     }
                     .onChange(of: audioOffsetMs) { newValue in
-                        engine.setAudioDelay(Double(newValue) / 1000)
+                        engine.setAudioDelay(
+                            Double(min(max(newValue, -5000),
+                                       5000)) / 1000)
                     }
                     .onChange(of: pauseCommand) { _ in
                         engine.pause()
@@ -2897,8 +3311,15 @@ struct RemuxPlayerView: View {
                     }
                     .onChange(of: seekNonce) { _ in
                         cancelScrub()
-                        let target = seekTarget
-                        Task { await engine.seek(to: target) }
+                        guard seekTarget.isFinite else { return }
+                        let upper = duration > 1
+                            ? duration - 1 : max(seekTarget, 0)
+                        let target = wamdaClamped(
+                            seekTarget, 0, upper)
+                        seekTask?.cancel()
+                        seekTask = Task {
+                            await engine.seek(to: target)
+                        }
                     }
                     .onChange(of: subtitleSelectionNonce) { _ in
                         applySubtitleSelection(engine)
@@ -2908,6 +3329,7 @@ struct RemuxPlayerView: View {
                     }
                     .onDisappear {
                         scrubCommitTask?.cancel()
+                        seekTask?.cancel()
                         thumbnailProvider.cancel()
                         stopEngineOnce()
                     }
@@ -2934,6 +3356,7 @@ struct RemuxPlayerView: View {
             // (host press observer + focus moves + play/pause).
             .opacity(controlsVisible ? 1 : 0)
             .focusable(controlsVisible)
+            .disabled(!controlsVisible)
             .allowsHitTesting(controlsVisible)
             .animation(.easeOut(duration: 0.25),
                        value: controlsVisible)
@@ -2974,6 +3397,20 @@ struct RemuxPlayerView: View {
                 }
             }
             .task { await loadWatchdog() }
+            .task {
+                // Menus vs auto-hide: while focus rests on a
+                // below-bar menu (audio/subtitles/source), keep
+                // chrome alive so it cannot hide mid-browsing.
+                while !Task.isCancelled {
+                    try? await Task.sleep(
+                        nanoseconds: 2_000_000_000)
+                    if controlsVisible,
+                       let focusedControl,
+                       [8, 9, 10].contains(focusedControl) {
+                        onInteraction()
+                    }
+                }
+            }
         }
     }
 
@@ -2983,15 +3420,29 @@ struct RemuxPlayerView: View {
         loadStartedAt = Date()
         lastAdvanceAt = Date()
         do {
+            let start = wamdaClamped(startPosition, 0, 12 * 3600)
             try await engine.load(
                 url: url,
-                startPosition: startPosition > 1 ? startPosition : 0,
+                startPosition: start > 1 ? start : 0,
                 options: makeLoadOptions())
+            guard !Task.isCancelled,
+                  RemuxEngineHost.shared.isOwner(engineOwnerID)
+            else { return }
+            // Seed from the engine now that publishers are ours.
+            duration = wamdaFinite(engine.duration)
+            currentTime = wamdaFinite(engine.clock.currentTime)
+            hasFirstFrame = engine.hasFirstFrameReadyForDisplay
+            state = engine.state
+            audioTracks = engine.audioTracks
+            subtitleTracks = engine.subtitleTracks
+            activeAudioID = engine.activeAudioTrackIndex
+            activeSubtitleID = engine.activeSubtitleTrackIndex
             loadCompleted = true
             applyTrackPreferences(engine)
             reportSubtitleTracks()
-            if speed != 1.0 {
-                engine.setRate(Float(speed))
+            let rate = wamdaClamped(speed, 0.5, 2, fallback: 1)
+            if rate != 1.0 {
+                engine.setRate(Float(rate))
             }
             publishStats()
         } catch is CancellationError {
@@ -3061,7 +3512,7 @@ struct RemuxPlayerView: View {
         options.httpHeaders = request.stream.requestHeaders
         // Per-title audio offset (lip-sync), adjustable live via
         // engine.setAudioDelay.
-        options.audioDelaySeconds = Double(audioOffsetMs) / 1000
+        options.audioDelaySeconds = Double(min(max(audioOffsetMs, -5000), 5000)) / 1000
 
         // Deep forward buffer for 55–110+ Mbps remux spikes.
         if store.cinemaModeActive {
@@ -3074,7 +3525,15 @@ struct RemuxPlayerView: View {
             options.forwardBufferSegments = settings.bufferSize.forwardBufferSegments
             options.sessionCacheByteBudget = Int(settings.bufferSize.sessionCacheByteBudget)
         }
-        options.retainsSessionCacheAfterStop = true
+        // Caps: maximum preset (75 segments / 4 GB) can starve
+        // tvOS storage/memory on long remuxes; bound both and
+        // do not retain the session cache after stop.
+        options.forwardBufferSegments = min(
+            max(options.forwardBufferSegments, 5), 45)
+        options.sessionCacheByteBudget = min(
+            max(options.sessionCacheByteBudget, 64 * 1024 * 1024),
+            2 * 1024 * 1024 * 1024)
+        options.retainsSessionCacheAfterStop = false
 
         // Display: engine drives the Match Content switch (frame rate +
         // dynamic range) before the item loads — required for reliable
@@ -3112,7 +3571,9 @@ struct RemuxPlayerView: View {
                 url: subtitleURL, name: subtitle.trackName,
                 language: subtitle.lang)
         }
-        options.prepareNativeSubtitles = true
+        // Host draws cues itself; preparing native renditions
+        // for every external file competes with playback.
+        options.prepareNativeSubtitles = false
 
         // Audio for TV speakers: decode TrueHD/DTS internally (the C2
         // cannot), downmix to stereo, lift dialogue. No height rendering.
@@ -3121,7 +3582,7 @@ struct RemuxPlayerView: View {
             options.audioBridgeMode = .surroundCompat
             options.audioShaping = AudioShaping(
                 maxChannels: 2,
-                dialogueGainDB: settings.dialogueBoost ? 6 : 0,
+                dialogueGainDB: settings.dialogueBoost ? 3 : 0,
                 compressor: settings.audioOutput == .tvSpeakersNight
                     ? AudioShaping.Compressor.night : nil,
                 loudnessTargetLUFS: settings.loudnessNormalization ? -23 : nil,
@@ -3129,13 +3590,14 @@ struct RemuxPlayerView: View {
         case .surround:
             options.audioBridgeMode = .surroundCompat
             options.audioShaping = AudioShaping(
-                dialogueGainDB: settings.dialogueBoost ? 4 : 0,
+                dialogueGainDB: settings.dialogueBoost ? 2 : 0,
                 loudnessTargetLUFS: settings.loudnessNormalization ? -23 : nil)
         case .losslessPCM:
             options.audioBridgeMode = .lossless
+            // Lossless means unshaped: no dialogue gain or
+            // loudness processing on this path.
             options.audioShaping = AudioShaping(
-                dialogueGainDB: settings.dialogueBoost ? 4 : 0,
-                loudnessTargetLUFS: settings.loudnessNormalization ? -23 : nil)
+                dialogueGainDB: 0, loudnessTargetLUFS: nil)
         }
         return options
     }
@@ -3215,14 +3677,22 @@ struct RemuxPlayerView: View {
             }
         }
         let language = settings.preferredAudioLanguage
-        let pick = language == "original"
-            ? codecMatches.first
-            : codecMatches.first {
-                wamdaLanguageMatches($0.language,
-                                     preferred: language)
+        let activeLanguage = tracks.first {
+            $0.id == engine.activeAudioTrackIndex
+        }?.language
+        let pick = codecMatches.first {
+                language != "original" && (
+                    wamdaLanguageMatches($0.language,
+                                         preferred: language)
                     || wamdaLanguageMatches($0.name,
-                                            preferred: language)
-            }
+                                            preferred: language))
+            } ?? codecMatches.first {
+                // Keep the engine's chosen language; codec
+                // preference alone must not switch language.
+                activeLanguage != nil
+                    && $0.language == activeLanguage
+            } ?? (language == "original"
+                  ? codecMatches.first : nil)
         // No codec match in the preferred language: keep the
         // engine's language pick instead of switching language
         // for a codec.
@@ -3255,14 +3725,22 @@ struct RemuxPlayerView: View {
             let codec = (track.codec ?? "").lowercased()
             return wanted.contains { codec.contains($0) }
         }
-        let pick = language == "original"
-            ? candidates.first
-            : candidates.first {
-                wamdaLanguageMatches($0.language,
-                                     preferred: language)
+        let pick = candidates.first {
+                language != "original" && (
+                    wamdaLanguageMatches($0.language,
+                                         preferred: language)
                     || wamdaLanguageMatches($0.name,
-                                            preferred: language)
-            }
+                                            preferred: language))
+            } ?? candidates.first {
+                // Engine subtitle fallback is English; format
+                // preference applies within it too.
+                language != "original" && language != "en"
+                    && (wamdaLanguageMatches($0.language,
+                                             preferred: "en")
+                        || wamdaLanguageMatches($0.name,
+                                                preferred: "en"))
+            } ?? (language == "original"
+                  ? candidates.first : nil)
         if let pick, pick.id != engine.activeSubtitleTrackIndex {
             engine.selectSubtitleTrack(index: pick.id)
         }
@@ -3272,13 +3750,8 @@ struct RemuxPlayerView: View {
 
     private var topBar: some View {
         HStack(spacing: 24) {
-            Text(request.title)
-                .font(.system(size: 34, weight: .bold))
-                .foregroundColor(.white)
-                .lineLimit(1)
-                .shadow(color: .black.opacity(0.8), radius: 8, y: 2)
-            // No DV/HDR badge over playback (stats overlay
-            // only), and no accent block beside the title.
+            // Title lives above the time bar only (was
+            // duplicated here and in the transport bar).
             Spacer()
             Button {
                 // Host fades to black, THEN stops the engine
@@ -3313,10 +3786,15 @@ struct RemuxPlayerView: View {
     @ViewBuilder
     private var subtitleOverlay: some View {
         // Subtitle offset: +ms shows subtitles later.
-        let effectiveTime = sourceTime - Double(subtitleOffsetMs) / 1000
-        let active = cues.filter {
-            $0.startTime <= effectiveTime && effectiveTime <= $0.endTime
-        }
+        let offset = Double(min(max(subtitleOffsetMs, -5000),
+                                5000)) / 1000
+        let effectiveTime = wamdaFinite(sourceTime) - offset
+        let active = Array(cues.filter {
+            $0.startTime.isFinite && $0.endTime.isFinite
+                && $0.endTime > $0.startTime
+                && $0.startTime <= effectiveTime
+                && effectiveTime <= $0.endTime
+        }.prefix(2))
         if !active.isEmpty {
             VStack {
                 if store.settings.subtitlePosition != .center { Spacer() }
@@ -3324,11 +3802,16 @@ struct RemuxPlayerView: View {
                     cueView(cue)
                 }
                 if store.settings.subtitlePosition == .lowerThird {
-                    Spacer().frame(height: controlsVisible ? 245 : 110)
+                    Spacer().frame(height: controlsVisible
+                        ? PlayerChromeLayout.skipBottomPaddingVisible + 80
+                        : 150)
                 } else if store.settings.subtitlePosition == .center {
                     Spacer()
                 } else {
-                    Spacer().frame(height: controlsVisible ? 255 : 140)
+                    // Bottom is BELOW lower-third in both states.
+                    Spacer().frame(height: controlsVisible
+                        ? PlayerChromeLayout.skipBottomPaddingVisible
+                        : 64)
                 }
             }
             .padding(.horizontal, 90)
@@ -3341,8 +3824,9 @@ struct RemuxPlayerView: View {
         // Audit fix: host-drawn subtitles honour the chosen
         // subtitle font and the 30–200% text size, on top of the
         // dedicated subtitle-size step (clamped to stay readable).
-        let subtitleScale = store.settings.subtitleScale
-            * store.settings.textScale
+        let subtitleScale = min(max(
+            store.settings.subtitleScale
+                * store.settings.textScale, 0.3), 2.5)
         switch cue.body {
         case .image(let image):
             // PGS bitmap: no font to apply, size still follows.
@@ -3350,7 +3834,7 @@ struct RemuxPlayerView: View {
                 .resizable()
                 .aspectRatio(contentMode: .fit)
                 .frame(maxWidth: 1500,
-                       maxHeight: min(max(220 * subtitleScale, 140), 340))
+                       maxHeight: min(max(220 * subtitleScale, 120), 300))
         case .text, .richText:
             if let text = cue.text, !text.isEmpty {
                 Text(text)
@@ -3360,6 +3844,7 @@ struct RemuxPlayerView: View {
                     .foregroundColor(
                         Color(hex: store.settings.subtitleColorHex) ?? .white)
                     .multilineTextAlignment(.center)
+                    .lineLimit(3)
                     .padding(.horizontal, 24)
                     .padding(.vertical, 10)
                     .background(store.settings.subtitleBackground
@@ -3377,8 +3862,10 @@ struct RemuxPlayerView: View {
     /// back to play/pause.
     private var progressBar: some View {
         let fraction: CGFloat = duration > 0
+            && displayTime.isFinite
             ? CGFloat(min(max(displayTime / duration, 0), 1)) : 0
         let bufferedFraction: CGFloat = duration > 0
+            && bufferedPosition.isFinite
             ? CGFloat(min(max(bufferedPosition / duration, 0), 1)) : 0
         let scrubbing = scrubTarget != nil
         let focused = focusedControl == 0
@@ -3495,8 +3982,9 @@ struct RemuxPlayerView: View {
     }
 
     private static func deltaText(_ delta: Double) -> String {
+        let delta = wamdaFinite(delta)
         let sign = delta < 0 ? "-" : "+"
-        let total = Int(abs(delta).rounded())
+        let total = Int(min(abs(delta).rounded(), 12 * 3600))
         if total >= 3600 {
             return String(format: "%@%d:%02d:%02d", sign,
                           total / 3600, (total % 3600) / 60,
@@ -3808,7 +4296,9 @@ struct RemuxPlayerView: View {
     /// Select / play-pause.
     private func scrub(by baseStep: Double) {
         onInteraction()
-        guard duration > 0 else { return }
+        guard duration.isFinite, duration > 0,
+              baseStep.isFinite, currentTime.isFinite
+        else { return }
         let now = Date()
         let direction: Double = baseStep >= 0 ? 1 : -1
         let interval = now.timeIntervalSince(lastScrubPressAt)
@@ -3861,7 +4351,8 @@ struct RemuxPlayerView: View {
         // outro mark (that inference poisoned the marks).
         scrubGeneration += 1
         let generation = scrubGeneration
-        Task {
+        seekTask?.cancel()
+        seekTask = Task {
             // A hung seek must not pin the preview bubble
             // forever: race it against a 20 s deadline, then
             // drop the preview (the stall watchdog handles a
@@ -3906,28 +4397,52 @@ struct RemuxPlayerView: View {
     private func publishStats() {
         let info = StreamParser.parse(request.stream)
         var stats = PlaybackStats()
-        if let bitrate = info.bitrateMbps {
+        if let bitrate = info.bitrateMbps,
+           bitrate.isFinite, bitrate > 0 {
             stats.bitrateMbps = bitrate
             stats.bitrateIsEstimate = true
-        } else if let sizeGB = info.sizeGB, duration > 0 {
+        } else if let sizeGB = info.sizeGB, sizeGB.isFinite,
+           sizeGB > 0, duration > 0 {
             stats.bitrateMbps = sizeGB * 8192 / duration
             stats.bitrateIsEstimate = true
         }
-        stats.resolutionLabel = info.qualityLabel
+        // Parsed from the stream title, not measured output.
+        stats.resolutionLabel = info.qualityLabel.isEmpty
+            ? "" : info.qualityLabel + " (source)" 
         let audioCodec = audioTracks
             .first { $0.id == activeAudioID }?.codec ?? ""
-        stats.codecLabel = [info.codecLabel, audioCodec]
+        stats.codecLabel = [
+            info.codecLabel.isEmpty ? "" : info.codecLabel + " (source)",
+            audioCodec]
             .filter { !$0.isEmpty }.joined(separator: " + ")
-        stats.hdrLabel = videoFormatLabel
+        // HDR10+ metadata is stripped (C2 has no HDR10+), so
+        // presentation is HDR10 — say so, not "HDR10+".
+        stats.hdrLabel = videoFormatLabel == "HDR10+"
+            ? "HDR10+ → HDR10" : videoFormatLabel
         // FEL handling actually in effect: curve fold into the
         // 8.1 RPU on the native route (DolbyVisionFelCurves),
         // which recovers the FEL brightness effect per scene
         // while Apple's licensed DV decoder does per-pixel work.
         if videoFormatLabel == "Dolby Vision" {
-            stats.dvDetailLabel = info.dvProfileLabel.isEmpty
-                ? store.tr("طي منحنى FEL مفعّل", "FEL curve fold on")
-                : "\(info.dvProfileLabel) — "
+            // FEL fold only exists for Profile 7; P5/P8.1 have
+            // no FEL to fold, and a non-DV panel setting means
+            // DV presentation is not claimed either.
+            let profile = info.dvProfileLabel
+            let isP7 = profile.contains("7")
+                || profile.lowercased().contains("fel")
+            if !store.settings.panelPresentsDolbyVision {
+                stats.dvDetailLabel = store.tr(
+                    "لوحة بدون Dolby Vision في الإعدادات",
+                    "Panel DV off in settings")
+            } else if isP7 {
+                stats.dvDetailLabel = "\(profile) — "
                     + store.tr("طي منحنى FEL", "FEL curve fold")
+            } else {
+                stats.dvDetailLabel = profile.isEmpty
+                    ? store.tr("البروفايل غير معروف من المصدر",
+                               "Profile unknown from source")
+                    : profile
+            }
         }
         // bufferedPosition is on the playback timeline (the
         // progress bar divides it by duration), so buffer
@@ -3935,7 +4450,10 @@ struct RemuxPlayerView: View {
         // source PTS, which can be offset by hours and made
         // this read 0 or a huge span. Unknown before load.
         stats.bufferSeconds = duration > 0
-            ? max(0, bufferedPosition - currentTime) : nil
+            && bufferedPosition.isFinite
+            && currentTime.isFinite
+            ? min(max(0, bufferedPosition - currentTime),
+                  duration) : nil
         // AetherEngine does not publish dropped-frame counts to the
         // host; the overlay shows — rather than inventing a number.
         stats.droppedFrames = nil
@@ -3954,7 +4472,7 @@ struct RemuxPlayerView: View {
 
     private static func formatTime(_ seconds: Double) -> String {
         guard seconds.isFinite, seconds >= 0 else { return "--:--" }
-        let total = Int(seconds)
+        let total = Int(min(seconds, 12 * 3600))
         return String(format: "%d:%02d:%02d",
                       total / 3600, (total % 3600) / 60, total % 60)
     }

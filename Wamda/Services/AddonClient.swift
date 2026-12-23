@@ -81,7 +81,17 @@ struct AddonClient {
         else {
             throw ClientError.invalidManifest(manifestURL)
         }
-        return manifest
+        // Cap declared surfaces: a manifest listing thousands
+        // of catalogs would fan out into thousands of home
+        // rows / search jobs downstream.
+        var capped = manifest
+        if let catalogs = capped.catalogs, catalogs.count > 200 {
+            capped.catalogs = Array(catalogs.prefix(200))
+        }
+        if let resources = capped.resources, resources.count > 50 {
+            capped.resources = Array(resources.prefix(50))
+        }
+        return capped
     }
 
     // MARK: Resources
@@ -135,13 +145,17 @@ struct AddonClient {
         // collide in SwiftUI lists and posters vanish. The cap
         // keeps a runaway catalog from flooding layout/memory;
         // rows/search cap far below this anyway.
-        return response.metas.prefix(1000).compactMap { meta in
+        // Cap AFTER filtering: prefix-then-filter let a
+        // catalog whose first 1000 rows were id-less return
+        // nothing despite valid rows behind them. Lazy so
+        // scanning stops once the cap is filled.
+        return Array(response.metas.lazy.compactMap { meta in
             guard !meta.id.isEmpty, !meta.name.isEmpty
             else { return nil }
             var copy = meta
             copy.sourceManifestURL = addon.manifestURL
             return copy
-        }
+        }.prefix(1000))
     }
 
     func meta(addon: InstalledAddon, type: String, id: String) async throws -> MetaDetail {
@@ -305,21 +319,25 @@ struct AddonClient {
         // trailer in any answer must survive a YouTube-only
         // answer that happened to merge first.
         var recIDs = Set((merged.recommendations ?? []).map(\.id))
+        var recommendations = merged.recommendations ?? []
         for rec in other.recommendations ?? []
-        where recIDs.insert(rec.id).inserted {
-            merged.recommendations = (merged.recommendations ?? [])
-                + [rec]
+        where recommendations.count < 60
+            && recIDs.insert(rec.id).inserted {
+            recommendations.append(rec)
         }
+        merged.recommendations = recommendations
         var trailerKeys = Set((merged.trailerStreams ?? []).map {
             $0.url ?? $0.ytId ?? ""
         })
-        for trailer in other.trailerStreams ?? [] {
+        var trailers = merged.trailerStreams ?? []
+        for trailer in other.trailerStreams ?? []
+        where trailers.count < 20 {
             let key = trailer.url ?? trailer.ytId ?? ""
             if !key.isEmpty, trailerKeys.insert(key).inserted {
-                merged.trailerStreams = (merged.trailerStreams ?? [])
-                    + [trailer]
+                trailers.append(trailer)
             }
         }
+        merged.trailerStreams = trailers
         if merged.imdbRating == nil {
             merged.imdbRating = other.imdbRating
         }
@@ -341,12 +359,12 @@ struct AddonClient {
     static func mergedCast(_ base: [MetaCastCredit],
                            _ other: [MetaCastCredit])
         -> [MetaCastCredit] {
-        var result = base
+        var result = Array(base.prefix(300))
         var indexByName: [String: Int] = [:]
         for (index, credit) in result.enumerated() {
             indexByName[credit.name.lowercased()] = index
         }
-        for credit in other {
+        for credit in other.prefix(300) {
             let key = credit.name.lowercased()
             guard let index = indexByName[key] else {
                 indexByName[key] = result.count
@@ -362,7 +380,7 @@ struct AddonClient {
             result[index].isDirector = result[index].isDirector
                 || credit.isDirector
         }
-        return result
+        return Array(result.prefix(300))
     }
 
     /// Episodes in broadcast order (season, then episode,
@@ -376,7 +394,9 @@ struct AddonClient {
         guard let videos, !videos.isEmpty else { return videos }
         var byKey: [String: MetaVideo] = [:]
         var order: [String] = []
-        for video in videos {
+        // Long-running series pass 1000 episodes; 3000 is a
+        // runaway guard, not a content limit.
+        for video in videos.prefix(3000) {
             let key: String
             if let season = video.season,
                let episode = video.episodeNumber {
@@ -511,10 +531,17 @@ struct AddonClient {
         // Arabic with episodes for a series, the remaining
         // add-ons are cancelled instead of blocking the page.
         // Each add-on also has its own overall deadline.
+        // Bounded concurrency: every installed meta add-on at
+        // once (each retrying up to 4 requests) saturated the
+        // connection pool and starved artwork/streams.
         let fetched = await withTaskGroup(
             of: (Int, MetaDetail?).self
         ) { group in
-            for (index, job) in jobs.enumerated() {
+            var pending = Array(jobs.enumerated()).makeIterator()
+            for _ in 0..<min(6, jobs.count) {
+                guard let (index, job) = pending.next() else {
+                    break
+                }
                 group.addTask {
                     (index, try? await self.withDeadline(18) {
                         try await self.meta(
@@ -525,6 +552,14 @@ struct AddonClient {
             var collected: [(Int, MetaDetail?)] = []
             for await result in group {
                 collected.append(result)
+                if let (index, job) = pending.next() {
+                    group.addTask {
+                        (index, try? await self.withDeadline(18) {
+                            try await self.meta(
+                                addon: job.0, type: type, id: job.1)
+                        })
+                    }
+                }
                 let answers = collected.sorted { $0.0 < $1.0 }
                     .compactMap { $0.1 }
                 if let mergedSoFar = Self.mergedMeta(answers) {
@@ -678,8 +713,12 @@ struct AddonClient {
             url, timeout: 25, maxBytes: 8_000_000)
         // Cap runaway answers: parsing/rendering thousands of
         // streams blocked the detail page; add-ons order best
-        // first, so the tail is never the useful part.
-        return Array(response.streams.prefix(600))
+        // first, so the tail is never the useful part. Filter
+        // target-less rows first so they cannot eat the cap.
+        return Array(response.streams.lazy.filter { stream in
+            stream.isPlayable || stream.isDebridResolvable
+                || !(stream.ytId?.isEmpty ?? true)
+        }.prefix(600))
     }
 
     func subtitles(
@@ -693,7 +732,15 @@ struct AddonClient {
             type: type, id: id, extra: extra)
         let response: SubtitlesResponse = try await get(
             url, timeout: 12, maxBytes: 4_000_000)
-        return Array(response.subtitles.prefix(300))
+        return Array(response.subtitles.lazy.filter { sub in
+            guard let parsed = URL(string: sub.url
+                    .trimmingCharacters(in: .whitespaces)),
+                  let scheme = parsed.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = parsed.host, !host.isEmpty
+            else { return false }
+            return true
+        }.prefix(300))
     }
 
     // MARK: Aggregation helpers
@@ -751,7 +798,11 @@ struct AddonClient {
         return await withTaskGroup(
             of: (Int, InstalledAddon, [AddonStream], Bool).self
         ) { group in
-            for (index, addon) in candidates {
+            var pending = candidates.makeIterator()
+            for _ in 0..<min(8, candidates.count) {
+                guard let (index, addon) = pending.next() else {
+                    break
+                }
                 group.addTask {
                     do {
                         let streams = try await self.streams(
@@ -775,6 +826,18 @@ struct AddonClient {
             }
             for await result in group {
                 collected.append(result)
+                if let (index, addon) = pending.next() {
+                    group.addTask {
+                        do {
+                            let streams = try await self.streams(
+                                addon: addon, type: type,
+                                videoID: videoID)
+                            return (index, addon, streams, false)
+                        } catch {
+                            return (index, addon, [], true)
+                        }
+                    }
+                }
                 if let onPartial {
                     await onPartial(snapshot())
                 }
@@ -807,45 +870,35 @@ struct AddonClient {
                 && (addon.manifest.resource(named: "subtitles")?
                     .matches(type: type, id: videoID) ?? false)
         }
-        return await withTaskGroup(
-            of: (Int, [AddonSubtitle]).self
-        ) { group in
-            for (index, addon) in candidates {
-                group.addTask {
-                    // Some subtitle add-ons require the videoID
-                    // extra, others 404 on unknown extras: try
-                    // with, fall back to plain on failure/empty.
-                    var subs = (try? await self.subtitles(
-                        addon: addon, type: type, id: videoID,
-                        extra: ["videoID": videoID])) ?? []
-                    if subs.isEmpty {
-                        subs = (try? await self.subtitles(
-                            addon: addon, type: type,
-                            id: videoID)) ?? []
-                    }
-                    subs = subs.filter {
-                        !$0.url.trimmingCharacters(
-                            in: .whitespaces).isEmpty
-                    }
-                    for subIndex in subs.indices {
-                        subs[subIndex].source = addon.manifest.name
-                    }
-                    return (index, subs)
-                }
+        let perAddon = await boundedResults(
+            items: candidates, limit: 8
+        ) { entry -> [AddonSubtitle] in
+            let addon = entry.1
+            // Some subtitle add-ons require the videoID
+            // extra, others 404 on unknown extras: try
+            // with, fall back to plain on failure/empty.
+            var subs = (try? await self.subtitles(
+                addon: addon, type: type, id: videoID,
+                extra: ["videoID": videoID])) ?? []
+            if subs.isEmpty {
+                subs = (try? await self.subtitles(
+                    addon: addon, type: type,
+                    id: videoID)) ?? []
             }
-            var collected: [(Int, [AddonSubtitle])] = []
-            for await result in group { collected.append(result) }
-            // Dedupe identical files offered by several
-            // add-ons (same URL+language), first source wins.
-            var seen = Set<String>()
-            return collected.sorted { $0.0 < $1.0 }
-                .flatMap { $0.1 }
-                .filter {
-                    seen.insert(
-                        $0.url + "|" + $0.lang.lowercased()
-                    ).inserted
-                }
+            for subIndex in subs.indices {
+                subs[subIndex].source = addon.manifest.name
+            }
+            return subs
         }
+        // Dedupe identical files offered by several
+        // add-ons (same URL+language), first source wins.
+        // Total cap after dedupe.
+        var seen = Set<String>()
+        return Array(perAddon.flatMap { $0 }.filter {
+            seen.insert(
+                $0.url + "|" + $0.lang.lowercased()
+            ).inserted
+        }.prefix(600))
     }
 
     /// Parallel search across every search-capable catalog of the
@@ -863,33 +916,29 @@ struct AddonClient {
                 order += 1
             }
         }
-        let perCatalog = await withTaskGroup(
-            of: (Int, [MetaPreview]).self
-        ) { group in
-            for (index, addon, catalog) in jobs {
-                group.addTask {
-                    let items = (try? await self.catalog(
-                        addon: addon, type: catalog.type,
-                        catalogID: catalog.id,
-                        extra: ["search": term])) ?? []
-                    return (index, items)
-                }
-            }
-            var collected: [(Int, [MetaPreview])] = []
-            for await result in group { collected.append(result) }
-            return collected.sorted { $0.0 < $1.0 }
+        // Cap search fan-out: catalogs beyond the first 60
+        // search-capable ones are not queried (installed
+        // order), and each contributes at most 200 rows.
+        let perCatalog = await boundedResults(
+            items: Array(jobs.prefix(60)), limit: 8
+        ) { job -> [MetaPreview] in
+            let items = (try? await self.catalog(
+                addon: job.1, type: job.2.type,
+                catalogID: job.2.id,
+                extra: ["search": term])) ?? []
+            return Array(items.prefix(200))
         }
         // Dedupe by id, but a later catalog's Arabic version of
         // the same title replaces an earlier English one
         // (item 21) instead of first-answer-wins.
         var indexByID: [String: Int] = [:]
         var found: [MetaPreview] = []
-        for (_, items) in perCatalog {
+        for items in perCatalog {
             for item in items {
                 if let index = indexByID[item.id] {
                     found[index] = Self.mergedPreview(
                         found[index], item)
-                } else {
+                } else if found.count < 500 {
                     indexByID[item.id] = found.count
                     found.append(item)
                 }
@@ -917,26 +966,50 @@ struct AddonClient {
                   }) else { return nil }
             return (row, addon)
         }
-        return await withTaskGroup(
-            of: (String, [MetaPreview]?).self
-        ) { group in
-            for (row, addon) in jobs {
-                group.addTask {
-                    guard let type = row.catalogType,
-                          let catalogID = row.catalogID,
-                          let items = try? await self.catalog(
-                            addon: addon, type: type,
-                            catalogID: catalogID) else {
-                        return (row.id, nil)
-                    }
-                    return (row.id, Array(items.prefix(perRowCap)))
+        let fetched = await boundedResults(
+            items: jobs, limit: 8
+        ) { job -> (String, [MetaPreview]?) in
+            guard let type = job.0.catalogType,
+                  let catalogID = job.0.catalogID,
+                  let items = try? await self.catalog(
+                    addon: job.1, type: type,
+                    catalogID: catalogID) else {
+                return (job.0.id, nil)
+            }
+            return (job.0.id,
+                    Array(items.prefix(max(0, perRowCap))))
+        }
+        var result: [String: [MetaPreview]] = [:]
+        for (rowID, items) in fetched {
+            if let items { result[rowID] = items }
+        }
+        return result
+    }
+
+    /// Bounded-concurrency map preserving input order: at
+    /// most `limit` jobs run at once, however many add-ons /
+    /// catalogs / rows the user has configured. Unbounded
+    /// task groups fired every request simultaneously.
+    func boundedResults<Item, Output>(
+        items: [Item], limit: Int,
+        work: @escaping (Item) async -> Output
+    ) async -> [Output] {
+        await withTaskGroup(of: (Int, Output).self) { group in
+            var pending = Array(items.enumerated()).makeIterator()
+            for _ in 0..<min(limit, items.count) {
+                guard let (index, item) = pending.next() else {
+                    break
+                }
+                group.addTask { (index, await work(item)) }
+            }
+            var collected: [(Int, Output)] = []
+            for await result in group {
+                collected.append(result)
+                if let (index, item) = pending.next() {
+                    group.addTask { (index, await work(item)) }
                 }
             }
-            var result: [String: [MetaPreview]] = [:]
-            for await (rowID, items) in group {
-                if let items { result[rowID] = items }
-            }
-            return result
+            return collected.sorted { $0.0 < $1.0 }.map(\.1)
         }
     }
 
@@ -1017,7 +1090,15 @@ struct AddonClient {
         timeout: Double = 15,
         maxBytes: Int = 8_000_000
     ) async throws -> T {
-        guard let url = URL(string: urlString) else {
+        // Scheme validation: only http(s) with a host is an
+        // add-on endpoint. file:/data:/ftp: URLs (pasted or
+        // baked into a manifest) must never be fetched.
+        let trimmed = urlString.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else {
             throw ClientError.badURL(urlString)
         }
         var request = URLRequest(url: url)
@@ -1034,11 +1115,17 @@ struct AddonClient {
                              forHTTPHeaderField: "Accept-Language")
         }
         request.timeoutInterval = timeout
-        let session = self.session
         let (data, response): (Data, URLResponse)
         do {
+            // Overall deadline (not just idle timeout) around
+            // the whole transfer; the delegate enforces the
+            // byte cap DURING the download and cancels as soon
+            // as it is exceeded, instead of buffering an
+            // unbounded body and checking afterwards.
             (data, response) = try await withDeadline(timeout) {
-                try await session.data(for: request)
+                try await self.downloadCapped(
+                    request, maxBytes: maxBytes,
+                    urlString: urlString)
             }
         } catch let error as ClientError {
             if case .timedOut = error {
@@ -1049,18 +1136,141 @@ struct AddonClient {
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw ClientError.httpStatus(http.statusCode, urlString)
         }
-        // Size cap before decode: an add-on (or a wrong URL
-        // serving a media file / error page) must not hand the
-        // JSON decoder tens of megabytes on the detail path.
-        if data.count > maxBytes
-            || response.expectedContentLength > Int64(maxBytes) {
-            throw ClientError.tooLarge(urlString)
-        }
         guard !data.isEmpty else { throw ClientError.emptyResponse }
         do {
             return try JSONDecoder().decode(T.self, from: data)
         } catch {
             throw ClientError.badResponse(urlString)
         }
+    }
+
+    /// Streaming download with a hard byte cap. A delegate
+    /// session (same configuration as `session`) receives the
+    /// body in chunks; exceeding `maxBytes` — by declared
+    /// Content-Length or by bytes actually received — cancels
+    /// the task immediately. Cancellation of the surrounding
+    /// task (deadline, page dismissed) cancels the transfer.
+    private func downloadCapped(
+        _ request: URLRequest, maxBytes: Int, urlString: String
+    ) async throws -> (Data, URLResponse) {
+        let delegate = CappedDownloadDelegate(
+            maxBytes: maxBytes, urlString: urlString)
+        let downloadSession = URLSession(
+            configuration: session.configuration,
+            delegate: delegate, delegateQueue: nil)
+        let task = downloadSession.dataTask(with: request)
+        defer { downloadSession.finishTasksAndInvalidate() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.continuation = continuation
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+}
+
+/// Delegate for `downloadCapped`: accumulates at most
+/// `maxBytes`, rejects non-http(s) redirects, and resumes the
+/// continuation exactly once.
+private final class CappedDownloadDelegate: NSObject,
+    URLSessionDataDelegate, @unchecked Sendable {
+    private let maxBytes: Int
+    private let urlString: String
+    private let lock = NSLock()
+    private var data = Data()
+    private var response: URLResponse?
+    private var finished = false
+    var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+
+    init(maxBytes: Int, urlString: String) {
+        self.maxBytes = maxBytes
+        self.urlString = urlString
+    }
+
+    private func finish(
+        _ result: Result<(Data, URLResponse), Error>) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let continuation = self.continuation
+        lock.unlock()
+        continuation?.resume(with: result)
+    }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        lock.lock()
+        self.response = response
+        lock.unlock()
+        if response.expectedContentLength > Int64(maxBytes) {
+            completionHandler(.cancel)
+            finish(.failure(
+                AddonClient.ClientError.tooLarge(urlString)))
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask,
+        didReceive chunk: Data
+    ) {
+        lock.lock()
+        data.append(chunk)
+        let overCap = data.count > maxBytes
+        lock.unlock()
+        if overCap {
+            dataTask.cancel()
+            finish(.failure(
+                AddonClient.ClientError.tooLarge(urlString)))
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        // Redirects stay on http(s) with a host, same rule as
+        // the initial URL.
+        guard let url = request.url,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        lock.lock()
+        let collected = data
+        let response = self.response
+        lock.unlock()
+        if let error {
+            // Our own cap/deadline cancellation already
+            // finished (or will finish) with the real error;
+            // finish() ignores duplicates.
+            finish(.failure(error))
+            return
+        }
+        guard let response else {
+            finish(.failure(AddonClient.ClientError.emptyResponse))
+            return
+        }
+        finish(.success((collected, response)))
     }
 }

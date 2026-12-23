@@ -280,6 +280,8 @@ final class AppStore: ObservableObject {
     private var lastRotationAt: [String: Date] = [:]
     private var lastWrittenPayloads: [String: Data] = [:]
 
+    private static let addonRefsKeychainKey = "addons.refs"
+
     /// Durable add-on identity (see Keys.addonRefs).
     private struct AddonRef: Codable {
         var manifestURL: String
@@ -434,18 +436,34 @@ final class AppStore: ObservableObject {
         guard !addons.isEmpty else { return }
         let client = addonClient
         let targets = addons
+        // Bounded concurrency: 100 installed add-ons must not
+        // become 100 simultaneous manifest fetches at launch.
         let fetched = await withTaskGroup(
             of: (String, AddonManifest?).self
         ) { group in
-            for target in targets {
+            var collected: [(String, AddonManifest?)] = []
+            var nextIndex = 0
+            while nextIndex < min(6, targets.count) {
+                let target = targets[nextIndex]
+                nextIndex += 1
                 group.addTask {
                     (target.manifestURL,
                      try? await client.fetchManifest(
                         manifestURL: target.manifestURL))
                 }
             }
-            var collected: [(String, AddonManifest?)] = []
-            for await result in group { collected.append(result) }
+            for await result in group {
+                collected.append(result)
+                if nextIndex < targets.count {
+                    let target = targets[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        (target.manifestURL,
+                         try? await client.fetchManifest(
+                            manifestURL: target.manifestURL))
+                    }
+                }
+            }
             return collected
         }
         var changed = false
@@ -555,11 +573,19 @@ final class AppStore: ObservableObject {
         guard url.scheme == "wamda" else { return }
         // Top Shelf deep link: wamda://title/<type>/<metaID>
         if url.host == "title" {
+            // Kids isolation: a Top Shelf / external deep link
+            // must not open an arbitrary title inside a kids
+            // profile (the shelf is cleared for kids anyway).
+            guard !activeProfile.isKidsProfile else { return }
             let parts = url.pathComponents.filter { $0 != "/" }
             if parts.count >= 2,
                parts[0] == "movie" || parts[0] == "series" {
                 let metaID = parts.dropFirst().joined(separator: "/")
                     .removingPercentEncoding ?? parts[1]
+                guard !metaID.isEmpty, metaID.count <= 200,
+                      !metaID.contains(where: {
+                          $0.isWhitespace || $0.isNewline
+                      }) else { return }
                 // Reuse library/watchlist/continue metadata when known.
                 let known = (activeProfile.library
                     + activeProfile.watchlist)
@@ -605,12 +631,14 @@ final class AppStore: ObservableObject {
         var titleEnglish: String
     }
 
-    /// Profiles that can unlock leaving a kids profile / its settings:
-    /// any non-kids profile with a PIN, plus the kids profile's own.
+    /// Profiles that can unlock leaving a kids profile / its
+    /// settings: NON-kids profiles with a PIN only. The kids
+    /// profile's own PIN is not a parent credential — a child
+    /// who knows it could otherwise leave kids mode freely.
     private func parentPINProfileIDs() -> [String] {
         profiles.filter {
             ProfileSecurity.hasPIN(profileID: $0.id)
-                && (!$0.isKidsProfile || $0.id == activeProfileID)
+                && !$0.isKidsProfile
         }.map { $0.id }
     }
 
@@ -663,18 +691,44 @@ final class AppStore: ObservableObject {
 
     /// Verify a PIN against the pending challenge; performs the
     /// gated action on success.
+    private var pinChallengeFailures = 0
+
     @discardableResult
     func verifyPINChallenge(_ pin: String) -> Bool {
         guard let challenge = pinChallenge else { return false }
-        guard ProfileSecurity.verify(
-            pin: pin, anyOf: challenge.acceptedProfileIDs) else {
+        guard let matched = ProfileSecurity.matchingProfile(
+            pin: pin, anyOf: challenge.acceptedProfileIDs)
+        else {
+            pinChallengeFailures += 1
+            if pinChallengeFailures >= 5 {
+                // Dismiss the challenge; ProfileSecurity's
+                // persisted lockout governs the next attempt.
+                pinChallenge = nil
+                pinChallengeFailures = 0
+            }
             return false
         }
-        pinChallenge = nil
+        pinChallengeFailures = 0
         switch challenge.purpose {
         case .switchProfile(let id):
+            // Leaving kids with a parent PIN does not waive
+            // the TARGET profile's own PIN: if the entered
+            // PIN was not the target's, challenge for it next.
+            if matched != id,
+               ProfileSecurity.hasPIN(profileID: id),
+               let target = profiles.first(
+                   where: { $0.id == id }) {
+                pinChallenge = PINChallenge(
+                    purpose: .switchProfile(id),
+                    acceptedProfileIDs: [id],
+                    titleArabic: "أدخل الرقم السري لملف \(target.name)",
+                    titleEnglish: "Enter PIN for \(target.name)")
+                return true
+            }
+            pinChallenge = nil
             switchProfile(to: id)
         case .unlockSettings:
+            pinChallenge = nil
             kidsSettingsUnlocked = true
         }
         return true
@@ -694,6 +748,12 @@ final class AppStore: ObservableObject {
     }
 
     func setKidsProfile(profileID: String, isKids: Bool) {
+        // Turning kids mode OFF for the active kids profile
+        // requires the settings unlock, whoever calls this.
+        if !isKids, profileID == activeProfileID,
+           activeProfile.isKidsProfile, !kidsSettingsUnlocked {
+            return
+        }
         guard let index = profiles.firstIndex(
             where: { $0.id == profileID }) else { return }
         var updated = profiles
@@ -706,9 +766,6 @@ final class AppStore: ObservableObject {
               profiles.contains(where: { $0.id == id }) else {
             return
         }
-        ProfileSecurity.removePIN(profileID: id)
-        UserDefaults.standard.removeObject(
-            forKey: "wamda.trakt.lastSync." + id)
         let wasActive = activeProfileID == id
         profiles.removeAll { $0.id == id }
         if wasActive, let first = profiles.first {
@@ -716,7 +773,15 @@ final class AppStore: ObservableObject {
             // active id to differ from; it does (deleted id).
             switchProfile(to: first.id)
         }
-        flushPersistence(forceRotation: true)
+        // Verify the deletion persisted BEFORE destroying the
+        // profile's PIN: if the write failed the profile can
+        // resurrect on next launch, and it must not come back
+        // with its PIN silently gone.
+        if flushPersistence(forceRotation: true) {
+            ProfileSecurity.removePIN(profileID: id)
+            UserDefaults.standard.removeObject(
+                forKey: "wamda.trakt.lastSync." + id)
+        }
         publishTopShelf(force: true)
     }
 
@@ -1297,7 +1362,7 @@ final class AppStore: ObservableObject {
                 }
             }
 
-            for entry in watchedMovies {
+            for entry in watchedMovies.prefix(10_000) {
                 guard let movie = entry["movie"] as? [String: Any],
                       let identity = Self.identity(from: movie)
                 else { continue }
@@ -1305,17 +1370,21 @@ final class AppStore: ObservableObject {
                     identity,
                     at: Self.epoch(entry["last_watched_at"]))
             }
-            for entry in watchedShows {
+            for entry in watchedShows.prefix(5_000) {
                 guard let show = entry["show"] as? [String: Any],
                       let showIdentity = Self.identity(from: show)
                 else { continue }
-                for season in entry["seasons"]
-                    as? [[String: Any]] ?? [] {
+                var episodeBudget = 2_000
+                for season in (entry["seasons"]
+                    as? [[String: Any]] ?? []).prefix(200) {
                     guard let seasonNumber =
-                        (season["number"] as? NSNumber)?.intValue
+                        (season["number"] as? NSNumber)?.intValue,
+                          (0...100).contains(seasonNumber)
                     else { continue }
-                    for episode in season["episodes"]
-                        as? [[String: Any]] ?? [] {
+                    for episode in (season["episodes"]
+                        as? [[String: Any]] ?? []).prefix(500) {
+                        episodeBudget -= 1
+                        guard episodeBudget >= 0 else { break }
                         guard let episodeNumber =
                             (episode["number"] as? NSNumber)?
                                 .intValue,
@@ -1372,12 +1441,21 @@ final class AppStore: ObservableObject {
     private static func parseTraktPlayback(_ entry: [String: Any])
         -> (identity: TraktIdentity, fraction: Double,
             pausedAt: Double, name: String)? {
-        let percent = (entry["progress"] as? NSNumber)?.doubleValue ?? 0
+        let rawPercent = (entry["progress"] as? NSNumber)?
+            .doubleValue ?? 0
+        guard rawPercent.isFinite else { return nil }
+        let percent = rawPercent
+        // Future-dated paused_at would outrank every local
+        // write forever; reject absurd timestamps.
         let pausedAt = epoch(entry["paused_at"]) ?? 0
+        guard pausedAt > 0,
+              pausedAt <= Date().timeIntervalSince1970 + 86_400
+        else { return nil }
         if let movie = entry["movie"] as? [String: Any],
            let identity = identity(from: movie) {
             return (identity, min(max(percent / 100, 0), 1), pausedAt,
-                    movie["title"] as? String ?? identity.localVideoID)
+                    String((movie["title"] as? String
+                        ?? identity.localVideoID).prefix(300)))
         }
         if let show = entry["show"] as? [String: Any],
            let episode = entry["episode"] as? [String: Any],
@@ -1385,8 +1463,9 @@ final class AppStore: ObservableObject {
            let number = (episode["number"] as? NSNumber)?.intValue,
            let identity = identity(from: show, season: season,
                                    episode: number) {
-            let showTitle = show["title"] as? String
-                ?? identity.localMetaID
+            let showTitle = String(
+                (show["title"] as? String
+                    ?? identity.localMetaID).prefix(260))
             return (identity, min(max(percent / 100, 0), 1), pausedAt,
                     "\(showTitle) S\(season) E\(number)")
         }
@@ -1451,8 +1530,25 @@ final class AppStore: ObservableObject {
     /// Stremio/Nuvio account sync is verified and implemented.
     func importAddon(manifestURL rawURL: String) async throws {
         let url = Self.normalizedManifestURL(rawURL)
-        let manifest = try await addonClient.fetchManifest(
-            manifestURL: url)
+        // Scheme/host validation: only http(s) manifest URLs
+        // with a real host and no embedded credentials are
+        // ever fetched or stored.
+        guard SecretRedactor.isAcceptableWebURL(url) else {
+            throw AccountError.server(
+                "رابط manifest غير صالح — لازم يكون رابط https كامل لإضافة.")
+        }
+        let manifest: AddonManifest
+        do {
+            manifest = try await addonClient.fetchManifest(
+                manifestURL: url)
+        } catch {
+            // Add-on client errors can echo the manifest URL,
+            // whose path/query carry the user's config keys.
+            throw AccountError.server(SecretRedactor.scrub(
+                (error as? LocalizedError)?.errorDescription
+                    ?? error.localizedDescription,
+                secrets: [url, rawURL]))
+        }
         // AppStore is @MainActor, so this async method already
         // resumes on the main actor after the await above.
         if let index = addons.firstIndex(where: {
@@ -1485,8 +1581,13 @@ final class AppStore: ObservableObject {
     /// (`…/configure` -> `…/manifest.json`). Query strings
     /// (baked config) are preserved.
     static func normalizedManifestURL(_ raw: String) -> String {
-        var url = raw.trimmingCharacters(
-            in: .whitespacesAndNewlines)
+        var url = String(raw.trimmingCharacters(
+            in: .whitespacesAndNewlines).prefix(4_096))
+        // Fragments are never sent to a server and only
+        // confuse identity/dedupe.
+        if let fragment = url.firstIndex(of: "#") {
+            url = String(url[..<fragment])
+        }
         if url.lowercased().hasPrefix("stremio://") {
             url = "https://" + String(url.dropFirst(
                 "stremio://".count))
@@ -1686,8 +1787,24 @@ final class AppStore: ObservableObject {
             var profile = input
             profile.settings = sanitizedSettings(input.settings)
             pruneProgress(of: &profile)
+            let now = Date().timeIntervalSince1970
             profile.continueItems = profile.continueItems
-                .filter { $0.progress > 0 && $0.progress < 0.95 }
+                .filter {
+                    $0.progress.isFinite
+                        && $0.progress > 0 && $0.progress < 0.95
+                        && $0.updatedAt.isFinite
+                        && $0.updatedAt > 0
+                        && $0.updatedAt <= now + 86_400
+                        && now - $0.updatedAt
+                            <= 180 * 24 * 60 * 60
+                }
+            profile.personalRatings = profile.personalRatings
+                .filter { (1...5).contains($0.value) }
+            profile.watchHistory = profile.watchHistory.filter {
+                $0.date.isFinite && $0.date > 0
+                    && $0.date <= now + 86_400
+                    && $0.seconds.isFinite
+            }
             return profile
         }
         var profile = input
@@ -1797,10 +1914,42 @@ final class AppStore: ObservableObject {
         settings.autoMaxQualityRank = min(
             max(settings.autoMaxQualityRank,
                 settings.autoMinQualityRank), 4)
-        // Home rows: dedupe ids, cap, drop rows with no target.
+        settings.contentQualityRank = min(
+            max(settings.contentQualityRank, 0), 4)
+        settings.contentHDRFilter = String(
+            settings.contentHDRFilter.prefix(40))
+        // Hex colours: anything else is corrupt/imported junk
+        // that renderers would have to defend against.
+        func validHex(_ value: String?) -> String? {
+            guard let value else { return nil }
+            let hex = value.hasPrefix("#")
+                ? String(value.dropFirst()) : value
+            guard hex.count == 6,
+                  hex.allSatisfy({ $0.isHexDigit })
+            else { return nil }
+            return "#" + hex.uppercased()
+        }
+        settings.accentHex = validHex(settings.accentHex)
+        settings.backgroundHex = validHex(settings.backgroundHex)
+        settings.subtitleColorHex =
+            validHex(settings.subtitleColorHex) ?? "#FFFFFF"
+        settings.preferredAudioLanguage = String(
+            settings.preferredAudioLanguage.prefix(16))
+        settings.preferredSubtitleLanguage = String(
+            settings.preferredSubtitleLanguage.prefix(16))
+        // Home rows: dedupe ids, cap, bound string fields.
         var seenRows = Set<String>()
-        settings.homeRows = Array(settings.homeRows.filter {
-            seenRows.insert($0.id).inserted
+        settings.homeRows = Array(settings.homeRows.compactMap {
+            row -> HomeRowConfig? in
+            guard seenRows.insert(row.id).inserted,
+                  row.id.count <= 4_200 else { return nil }
+            var row = row
+            row.title = String(row.title.prefix(120))
+            if let url = row.addonManifestURL,
+               !SecretRedactor.isAcceptableWebURL(url) {
+                return nil
+            }
+            return row
         }.prefix(200))
         return settings
     }
@@ -1811,23 +1960,45 @@ final class AppStore: ObservableObject {
     /// URLs carry baked config in the query (API keys, debrid
     /// tokens), and homeRows embed those URLs verbatim — the
     /// old export leaked them into a shareable JSON file.
+    /// Redact a manifest URL for export. Config keys live in
+    /// the PATH as often as the query (…/<config>/manifest.json
+    /// is the standard AIOStreams/Torrentio shape), so every
+    /// path segment except a trailing manifest.json/configure
+    /// is replaced. Scheme+host+shape survive, which is what
+    /// import matching needs; the secret does not.
     private static func redactedURL(_ raw: String?) -> String? {
-        guard let raw else { return nil }
-        var url = raw
-        if let fragment = url.firstIndex(of: "#") {
-            url = String(url[..<fragment])
+        guard let raw,
+              var components = URLComponents(string: raw),
+              let scheme = components.scheme,
+              let host = components.host else {
+            return nil
         }
-        if let query = url.firstIndex(of: "?") {
-            url = String(url[..<query])
+        components.query = nil
+        components.fragment = nil
+        components.user = nil
+        components.password = nil
+        let segments = components.path.split(
+            separator: "/", omittingEmptySubsequences: true)
+            .map(String.init)
+        let redactedSegments = segments.map { segment -> String in
+            if segment == "manifest.json"
+                || segment == "configure" {
+                return segment
+            }
+            // Short, plainly non-secret segments (a version or
+            // a word) may stay; anything long or token-shaped
+            // is treated as config.
+            let tokenShaped = segment.count > 24
+                || segment.contains(where: {
+                    $0 == "=" || $0 == "%" || $0 == "+"
+                })
+            return tokenShaped ? "redacted" : segment
         }
-        // user:password@host credentials, if any.
-        if let schemeEnd = url.range(of: "://"),
-           let at = url[schemeEnd.upperBound...]
-               .firstIndex(of: "@") {
-            url = String(url[..<schemeEnd.upperBound])
-                + String(url[url.index(after: at)...])
-        }
-        return url
+        components.path = "/" + redactedSegments
+            .joined(separator: "/")
+        _ = scheme
+        _ = host
+        return components.string
     }
 
     /// Export active profile settings as pretty JSON. No
@@ -1842,9 +2013,10 @@ final class AppStore: ObservableObject {
             var row = row
             row.addonManifestURL = Self.redactedURL(
                 row.addonManifestURL)
-            // Row ids embed the full manifest URL too.
-            if let url = row.addonManifestURL,
-               row.id.contains("?") || row.id.contains("#") {
+            // Row ids embed the full manifest URL too —
+            // always rebuild from the redacted form (path
+            // config included), not only when ?/# appear.
+            if let url = row.addonManifestURL {
                 let parts = row.id.split(
                     separator: "|", omittingEmptySubsequences: false)
                 if parts.count >= 4 {
@@ -1952,10 +2124,74 @@ final class AppStore: ObservableObject {
             default: return "other"
             }
         }
+        // Account-affecting keys never import: a settings
+        // file must not silently enable Trakt sync, switch
+        // the debrid provider, or change the active account
+        // provider on this device.
+        let accountKeys: Set<String> = [
+            "traktSyncEnabled", "traktScrobbleEnabled",
+            "traktPullEnabled", "traktPushWatchedEnabled",
+            "traktWatchlistEnabled", "tmdbSyncEnabled",
+            "debridProvider", "debridAutoResolve",
+            "activeProvider", "episodeNotificationsEnabled"
+        ]
+        // Enum-typed string fields: an unknown raw value
+        // would decode through the tolerant decoder as the
+        // factory default, silently resetting the field.
+        // Skip values that are not real cases.
+        let enumValues: [String: Set<String>] = [
+            "language": Set(AppLanguage.allCases.map(\.rawValue)),
+            "theme": Set(AppTheme.allCases.map(\.rawValue)),
+            "navigationStyle": Set(
+                NavigationStyle.allCases.map(\.rawValue)),
+            "posterShape": Set(
+                PosterShape.allCases.map(\.rawValue)),
+            "posterSize": Set(
+                PosterSize.allCases.map(\.rawValue)),
+            "posterQuality": Set(
+                PosterQuality.allCases.map(\.rawValue)),
+            "fontChoice": Set(
+                FontChoice.allCases.map(\.rawValue)),
+            "subtitleFontChoice": Set(
+                FontChoice.allCases.map(\.rawValue)),
+            "detailLayout": Set(
+                DetailLayout.allCases.map(\.rawValue)),
+            "playerPreference": Set(
+                PlayerPreference.allCases.map(\.rawValue)),
+            "preferredQuality": Set(
+                QualityPreference.allCases.map(\.rawValue)),
+            "bufferSize": Set(
+                BufferSizeChoice.allCases.map(\.rawValue)),
+            "kidsMaxCertification": Set(
+                KidsMaxCertification.allCases.map(\.rawValue)),
+            "streamSortOrder": Set(
+                StreamSortOrder.allCases.map(\.rawValue)),
+            "clockPosition": Set(
+                ClockPosition.allCases.map(\.rawValue))
+        ]
         var appliedKeys = 0
         for (key, value) in object {
+            guard !accountKeys.contains(key) else { continue }
             guard merged[key] != nil
                     || knownKeys.contains(key) else { continue }
+            if let allowed = enumValues[key],
+               let text = value as? String,
+               !allowed.contains(text) {
+                continue
+            }
+            if let number = value as? NSNumber,
+               jsonKind(value) == "number" {
+                // Overflow/absurd magnitudes reset Int fields
+                // through the tolerant decoder; skip them.
+                let magnitude = number.doubleValue
+                guard magnitude.isFinite,
+                      abs(magnitude) <= 10_000_000 else {
+                    continue
+                }
+            }
+            if let text = value as? String, text.count > 4_096 {
+                continue
+            }
             if let current = merged[key] {
                 let currentKind = jsonKind(current)
                 let newKind = jsonKind(value)
@@ -2013,6 +2249,28 @@ final class AppStore: ObservableObject {
             }
             return row
         }
+        // Backup the current settings before overwriting:
+        // an import the user regrets (or a file that was not
+        // what they thought) must be recoverable. Written to
+        // the settings-backup file and verified; if no store
+        // accepts it, the import does not proceed.
+        let backupJSON = exportSettingsJSON()
+        var backupVerified = false
+        for url in Self.fileURLs("wamda-settings-backup.json") {
+            do {
+                try backupJSON.write(to: url, atomically: true,
+                                     encoding: .utf8)
+                if (try? String(contentsOf: url,
+                                encoding: .utf8)) == backupJSON {
+                    backupVerified = true
+                }
+            } catch {
+                continue
+            }
+        }
+        guard backupVerified else {
+            throw SettingsImportError.notSettings
+        }
         settings = decoded
         cinemaModeActive = settings.cinemaModeEnabled
         refreshCatalogRows()
@@ -2059,9 +2317,12 @@ final class AppStore: ObservableObject {
     }
 
     func importSettingsFromFile() throws {
-        // Newest readable copy wins (Caches/App Group first,
-        // legacy Documents last).
-        var best: (modified: Date, text: String)? = nil
+        // Candidates newest-first; a corrupt newest copy
+        // falls through to an older valid one instead of
+        // failing the whole import. importSettingsJSON
+        // throws before touching settings, so retrying with
+        // the next candidate is safe.
+        var candidates: [(modified: Date, text: String)] = []
         for url in Self.settingsFileURLs() {
             guard let attributes = try? FileManager.default
                     .attributesOfItem(atPath: url.path),
@@ -2073,14 +2334,22 @@ final class AppStore: ObservableObject {
                   let text = try? String(
                     contentsOf: url, encoding: .utf8)
             else { continue }
-            if best == nil || modified > best!.modified {
-                best = (modified, text)
-            }
+            candidates.append((modified, text))
         }
-        guard let best else {
+        guard !candidates.isEmpty else {
             throw CocoaError(.fileNoSuchFile)
         }
-        try importSettingsJSON(best.text)
+        var lastError: Error = SettingsImportError.notSettings
+        for candidate in candidates.sorted(
+            by: { $0.modified > $1.modified }) {
+            do {
+                try importSettingsJSON(candidate.text)
+                return
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
     }
 
     // MARK: Persistence
@@ -2093,13 +2362,57 @@ final class AppStore: ObservableObject {
     /// thread. Writes coalesce over 0.4 s; `flushPersistence()`
     /// forces an immediate write (app backgrounding, structural
     /// changes). No-op until init armed persistence.
+    /// Pre-encoded payload+envelope from the off-main path.
+    struct PreEncodedPayload {
+        var payload: Data
+        var envelope: Data
+    }
+
     private func persist() {
         guard isPersistenceArmed else { return }
         persistTask?.cancel()
         persistTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled, let self else { return }
+            // Encode + compress OFF the main actor: progress
+            // ticks coalesce here, and encoding the whole
+            // profile graph on main janked playback UI.
+            // Explicit flushPersistence() stays synchronous
+            // for structural changes/backgrounding.
+            let snapshotProfiles = self.profiles
+            let snapshotAddons = self.addons
+            let pruned = snapshotProfiles.map {
+                Self.prunedProfile($0)
+            }
+            let addonsSnapshot = Array(
+                snapshotAddons.prefix(100))
+            let encoded = await Task.detached(
+                priority: .utility) {
+                () -> (PreEncodedPayload?,
+                       PreEncodedPayload?) in
+                func encode<T: Encodable>(
+                    _ value: T) -> PreEncodedPayload? {
+                    guard let payload = try? JSONEncoder()
+                            .encode(value),
+                          let envelope = Self.encodeEnvelope(
+                            payload: payload)
+                    else { return nil }
+                    return PreEncodedPayload(
+                        payload: payload, envelope: envelope)
+                }
+                return (encode(pruned), encode(addonsSnapshot))
+            }.value
             guard !Task.isCancelled else { return }
-            self?.flushPersistence()
+            if self.profiles == snapshotProfiles,
+               self.addons == snapshotAddons {
+                self.flushPersistence(
+                    preEncodedProfiles: encoded.0,
+                    preEncodedAddons: encoded.1)
+            } else {
+                // Changed while encoding: reschedule rather
+                // than writing a stale snapshot over newer data.
+                self.persist()
+            }
         }
     }
 
@@ -2112,7 +2425,10 @@ final class AppStore: ObservableObject {
     /// failed write was never retried and the loss only showed
     /// after the next launch. Safe to call any time.
     @discardableResult
-    func flushPersistence(forceRotation: Bool = false) -> Bool {
+    func flushPersistence(
+        forceRotation: Bool = false,
+        preEncodedProfiles: PreEncodedPayload? = nil,
+        preEncodedAddons: PreEncodedPayload? = nil) -> Bool {
         guard isPersistenceArmed else { return false }
         persistTask?.cancel()
         persistTask = nil
@@ -2136,7 +2452,8 @@ final class AppStore: ObservableObject {
             backupFileName: Keys.profilesBackupFile,
             forceRotation: forceRotation,
             allowOverwriteBlocked: profilesAreMeaningful,
-            defaultsBudget: 260_000)
+            defaultsBudget: 260_000,
+            preEncoded: preEncodedProfiles)
         if let previous = defaults.string(
             forKey: Keys.activeProfileID),
            previous != activeProfileID {
@@ -2151,18 +2468,32 @@ final class AppStore: ObservableObject {
             backupFileName: Keys.addonsBackupFile,
             forceRotation: forceRotation,
             allowOverwriteBlocked: !addons.isEmpty,
-            defaultsBudget: 140_000)
-        // The tiny refs list is written on every flush and is
-        // never size-blocked: it alone can rebuild the add-ons.
+            defaultsBudget: 140_000,
+            preEncoded: preEncodedAddons)
+        // The refs list alone can rebuild the add-ons, and
+        // manifest URLs carry config keys — so refs live in
+        // the Keychain when they fit, and the plaintext
+        // defaults copy is removed only after the Keychain
+        // write verifies. Oversized refs (many long config
+        // URLs) fall back to defaults rather than failing.
         var refsOK = true
         if let refsData = try? JSONEncoder().encode(
             addons.prefix(100).map {
                 AddonRef(manifestURL: $0.manifestURL,
                          isEnabled: $0.isEnabled)
-            }) {
-            defaults.set(refsData, forKey: Keys.addonRefs)
-            refsOK = defaults.data(forKey: Keys.addonRefs)
-                == refsData
+            }),
+           let refsText = String(data: refsData,
+                                 encoding: .utf8) {
+            if refsData.count <= 48_000,
+               KeychainStore.save(refsText,
+                                  for: Self.addonRefsKeychainKey) {
+                defaults.removeObject(forKey: Keys.addonRefs)
+                refsOK = true
+            } else {
+                defaults.set(refsData, forKey: Keys.addonRefs)
+                refsOK = defaults.data(forKey: Keys.addonRefs)
+                    == refsData
+            }
         } else {
             refsOK = false
         }
@@ -2233,6 +2564,14 @@ final class AppStore: ObservableObject {
         topShelfPublishTask?.cancel()
         topShelfPublishTask = nil
         lastTopShelfPublish = Date()
+        // Kids isolation: the Top Shelf is visible outside
+        // the app without any PIN, so a kids profile
+        // publishes an empty shelf (clearing any adult
+        // profile's items left from before the switch).
+        if activeProfile.isKidsProfile {
+            TopShelfShared.publish(items: [])
+            return
+        }
         var seenTitles = Set<String>()
         let items = activeProfile.continueItems
             .filter { $0.progress > 0 && $0.progress < 0.95 }
@@ -2270,39 +2609,58 @@ final class AppStore: ObservableObject {
         var payload: String  // base64
     }
 
-    private static func encodeEnvelope(payload: Data) -> Data? {
+    nonisolated private static func encodeEnvelope(
+        payload: Data, minSavedAt: Double = 0) -> Data? {
         let squeezed = compress(payload)
         let useCompressed = squeezed != nil
             && squeezed!.count < payload.count
         let body = useCompressed ? squeezed! : payload
+        // Monotonic savedAt: if the clock moved backwards,
+        // a fresh save must still outrank the previous
+        // generation in newest-copy selection.
+        let savedAt = max(Date().timeIntervalSince1970,
+                          minSavedAt)
         let envelope = PersistEnvelope(
-            v: 3, savedAt: Date().timeIntervalSince1970,
+            v: 3, savedAt: savedAt,
             rawCount: payload.count, compressed: useCompressed,
             payload: body.base64EncodedString())
         return try? JSONEncoder().encode(envelope)
     }
 
     /// (savedAt, payload) for envelope or legacy bare JSON.
-    private static func decodeEnvelope(
+    nonisolated private static func decodeEnvelope(
         _ data: Data) -> (savedAt: Double, payload: Data)? {
+        guard data.count <= 20_000_000 else { return nil }
         if let envelope = try? JSONDecoder().decode(
             PersistEnvelope.self, from: data),
            envelope.v >= 3,
+           envelope.rawCount > 0,
+           envelope.rawCount < 16_000_000,
+           envelope.payload.count <= 22_000_000,
            let body = Data(base64Encoded: envelope.payload) {
+            // Clamp savedAt: a far-future stamp (clock skew /
+            // corrupt copy) would win newest-copy selection
+            // forever over every later real save.
+            let ceiling = Date().timeIntervalSince1970 + 60
+            let savedAt = envelope.savedAt.isFinite
+                ? min(max(envelope.savedAt, 0), ceiling) : 0
             if envelope.compressed {
                 guard let raw = decompress(
                     body, rawCount: envelope.rawCount) else {
                     return nil
                 }
-                return (envelope.savedAt, raw)
+                return (savedAt, raw)
             }
-            return (envelope.savedAt, body)
+            guard body.count == envelope.rawCount else {
+                return nil
+            }
+            return (savedAt, body)
         }
         // Legacy bare payload (pre-v3): oldest possible.
         return (0, data)
     }
 
-    private static func compress(_ data: Data) -> Data? {
+    nonisolated private static func compress(_ data: Data) -> Data? {
         guard !data.isEmpty else { return nil }
         var destination = Data(count: data.count + 64)
         let written = destination.withUnsafeMutableBytes {
@@ -2324,7 +2682,7 @@ final class AppStore: ObservableObject {
         return destination
     }
 
-    private static func decompress(
+    nonisolated private static func decompress(
         _ data: Data, rawCount: Int) -> Data? {
         guard rawCount > 0, rawCount < 16_000_000 else {
             return nil
@@ -2380,7 +2738,8 @@ final class AppStore: ObservableObject {
         _ value: T, key: String, backupKey: String,
         fileName: String, backupFileName: String,
         forceRotation: Bool, allowOverwriteBlocked: Bool,
-        defaultsBudget: Int) -> Bool {
+        defaultsBudget: Int,
+        preEncoded: PreEncodedPayload? = nil) -> Bool {
         let wasBlocked = blockedPersistenceKeys.contains(key)
         if wasBlocked, !allowOverwriteBlocked {
             // Stored bytes exist but decoded nowhere and the
@@ -2388,27 +2747,74 @@ final class AppStore: ObservableObject {
             // to overwrite recoverable data. Not a failure.
             return true
         }
-        guard let payload = try? JSONEncoder().encode(value),
-              let envelope = Self.encodeEnvelope(payload: payload)
-        else { return false }
-        // Identical payload already verified in a store:
-        // nothing to write.
+        let payload: Data
+        var envelope: Data
+        if let preEncoded {
+            payload = preEncoded.payload
+            envelope = preEncoded.envelope
+        } else {
+            guard let encoded = try? JSONEncoder().encode(value),
+                  let wrapped = Self.encodeEnvelope(
+                    payload: encoded)
+            else { return false }
+            payload = encoded
+            envelope = wrapped
+        }
+        // Monotonic savedAt against the stored generations.
+        let existingSavedAt = [key, backupKey].compactMap {
+            defaults.data(forKey: $0)
+                .flatMap { Self.decodeEnvelope($0)?.savedAt }
+        }.max() ?? 0
+        if let current = Self.decodeEnvelope(envelope),
+           current.savedAt <= existingSavedAt,
+           let rewrapped = Self.encodeEnvelope(
+               payload: payload,
+               minSavedAt: existingSavedAt + 0.001) {
+            envelope = rewrapped
+        }
+        // Identical payload: skip only when a store STILL
+        // holds a decodable copy of it. The old shortcut
+        // trusted lastWrittenPayloads alone, so an externally
+        // purged store was never rewritten.
         if lastWrittenPayloads[key] == payload {
-            if wasBlocked {
-                blockedPersistenceKeys.remove(key)
+            var stillStored = false
+            for candidateKey in [key, backupKey] {
+                if let data = defaults.data(forKey: candidateKey),
+                   Self.decodeEnvelope(data)?.payload == payload {
+                    stillStored = true
+                }
             }
-            return true
+            if !stillStored {
+                for url in Self.fileURLs(fileName) {
+                    if let data = try? Data(contentsOf: url),
+                       data.count <= 20_000_000,
+                       Self.decodeEnvelope(data)?.payload
+                           == payload {
+                        stillStored = true
+                    }
+                }
+            }
+            if stillStored {
+                if wasBlocked {
+                    blockedPersistenceKeys.remove(key)
+                }
+                return true
+            }
         }
 
         // Rotate the previous generation into the backup slots
         // BEFORE overwriting — at most every 2 minutes during
         // progress churn, always on structural flushes. Only a
-        // decodable previous envelope is worth keeping, and the
-        // defaults backup only when the aggregate budget
-        // (including the incoming primary) still fits.
-        let lastRotation = lastRotationAt[key] ?? .distantPast
-        if forceRotation
-            || Date().timeIntervalSince(lastRotation) > 120 {
+        // decodable previous envelope is worth keeping.
+        // Verify-before-delete: a backup slot is never removed
+        // or overwritten until its replacement is verified,
+        // and a file whose backup rotation failed is not
+        // overwritten at all (its previous generation stays).
+        let rotating = forceRotation
+            || Date().timeIntervalSince(
+                lastRotationAt[key] ?? .distantPast) > 120
+        var unrotatedFiles: Set<String> = []
+        if rotating {
             if let previous = defaults.data(forKey: key),
                previous != envelope,
                Self.decodeEnvelope(previous) != nil {
@@ -2419,42 +2825,46 @@ final class AppStore: ObservableObject {
                     defaults.set(previous, forKey: backupKey)
                     if defaults.data(forKey: backupKey)
                         != previous {
-                        defaults.removeObject(forKey: backupKey)
+                        // Restore is impossible (the old backup
+                        // is already replaced in defaults), but
+                        // do not compound it by deleting: leave
+                        // whatever landed; load falls through
+                        // generations by timestamp.
                     }
-                } else {
-                    defaults.removeObject(forKey: backupKey)
                 }
+                // Over budget: keep the existing backup until
+                // the new primary verifies (trimmed below).
                 lastRotationAt[key] = Date()
             }
             for url in Self.fileURLs(fileName) {
                 let backupURL = url.deletingLastPathComponent()
                     .appendingPathComponent(backupFileName)
-                if let previous = try? Data(contentsOf: url),
-                   previous != envelope,
-                   Self.decodeEnvelope(previous) != nil {
-                    try? previous.write(to: backupURL,
-                                        options: [.atomic])
+                guard let previous = try? Data(contentsOf: url),
+                      previous.count <= 20_000_000,
+                      previous != envelope,
+                      Self.decodeEnvelope(previous) != nil
+                else { continue }
+                do {
+                    try previous.write(to: backupURL,
+                                       options: [.atomic])
+                    if (try? Data(contentsOf: backupURL))
+                        != previous {
+                        unrotatedFiles.insert(url.path)
+                    }
+                } catch {
+                    unrotatedFiles.insert(url.path)
                 }
             }
         }
 
+        // Files first: defaults primary is removed (oversized
+        // case) only after a file copy verifies, so the sole
+        // durable copy is never deleted before its replacement
+        // exists. File copies are purgeable on tvOS and are
+        // never the only copy when defaults can hold the blob.
         var verified = false
-        // Defaults copy only inside both the per-payload and
-        // aggregate budgets; an oversized blob is REMOVED from
-        // defaults (a purged domain loses every key, incl. the
-        // tiny refs) and lives in the file copies.
-        if envelope.count <= defaultsBudget,
-           defaultsBytesUsed(excluding: key) + envelope.count
-               <= Self.defaultsAggregateBudget {
-            defaults.set(envelope, forKey: key)
-            verified = defaults.data(forKey: key) == envelope
-            if !verified {
-                defaults.removeObject(forKey: key)
-            }
-        } else {
-            defaults.removeObject(forKey: key)
-        }
-        for url in Self.fileURLs(fileName) {
+        for url in Self.fileURLs(fileName)
+        where !unrotatedFiles.contains(url.path) {
             do {
                 try envelope.write(to: url, options: [.atomic])
                 if (try? Data(contentsOf: url)) == envelope {
@@ -2464,7 +2874,34 @@ final class AppStore: ObservableObject {
                 continue
             }
         }
+        if envelope.count <= defaultsBudget,
+           defaultsBytesUsed(excluding: key) + envelope.count
+               <= Self.defaultsAggregateBudget {
+            defaults.set(envelope, forKey: key)
+            if defaults.data(forKey: key) == envelope {
+                verified = true
+            } else if verified {
+                // File copy verified; a defaults copy that
+                // does not read back is worse than none (it
+                // could shadow by timestamp), so remove it.
+                defaults.removeObject(forKey: key)
+            }
+            // If nothing verified, keep whatever defaults
+            // holds: it may be the previous generation.
+        } else if verified {
+            // Oversized for defaults but verified in a file:
+            // now it is safe to drop the defaults blob so the
+            // domain stays inside the tvOS budget.
+            defaults.removeObject(forKey: key)
+        }
         if verified {
+            // Trim an over-budget defaults backup only now
+            // that the new primary is verified somewhere.
+            if defaultsBytesUsed(excluding: backupKey)
+                + (defaults.data(forKey: backupKey)?.count ?? 0)
+                > Self.defaultsAggregateBudget {
+                defaults.removeObject(forKey: backupKey)
+            }
             lastWrittenPayloads[key] = payload
             if wasBlocked {
                 blockedPersistenceKeys.remove(key)
@@ -2499,13 +2936,40 @@ final class AppStore: ObservableObject {
     }
 
     private static func loadAddonRefs() -> [AddonRef] {
-        guard let data = UserDefaults.standard.data(
-                forKey: Keys.addonRefs),
-              let refs = try? JSONDecoder().decode(
-                [AddonRef].self, from: data) else { return [] }
+        // Keychain copy first (current home), defaults copy
+        // merged after (legacy / oversized fallback). Each
+        // source decodes per-entry: one malformed ref must
+        // not lose the rest.
+        func decodeRefs(_ data: Data?) -> [AddonRef] {
+            guard let data, data.count <= 512_000 else {
+                return []
+            }
+            if let refs = try? JSONDecoder().decode(
+                [AddonRef].self, from: data) {
+                return refs
+            }
+            guard let array = try? JSONSerialization.jsonObject(
+                    with: data) as? [Any] else { return [] }
+            var result: [AddonRef] = []
+            for entry in array.prefix(200) {
+                guard let object = entry as? [String: Any],
+                      let url = object["manifestURL"] as? String
+                else { continue }
+                result.append(AddonRef(
+                    manifestURL: url,
+                    isEnabled: object["isEnabled"] as? Bool
+                        ?? true))
+            }
+            return result
+        }
+        let keychainData = KeychainStore.load(
+            addonRefsKeychainKey).map { Data($0.utf8) }
+        let defaultsData = UserDefaults.standard.data(
+            forKey: Keys.addonRefs)
         var seen = Set<String>()
-        return Array(refs.filter {
-            !$0.manifestURL.isEmpty
+        return Array((decodeRefs(keychainData)
+            + decodeRefs(defaultsData)).filter {
+            SecretRedactor.isAcceptableWebURL($0.manifestURL)
                 && seen.insert($0.manifestURL).inserted
         }.prefix(100))
     }
@@ -2523,24 +2987,36 @@ final class AppStore: ObservableObject {
         var sawBytes = false
         var rawCandidates: [Data] = []
         func consider(_ data: Data?) {
-            guard let data, !data.isEmpty else { return }
+            guard let data, !data.isEmpty,
+                  data.count <= 20_000_000 else {
+                if let data, !data.isEmpty { sawBytes = true }
+                return
+            }
             sawBytes = true
             rawCandidates.append(data)
             if let decoded = decodeEnvelope(data) {
                 candidates.append(decoded)
             }
         }
+        func considerFile(_ url: URL) {
+            // Size-check before reading a file into memory.
+            let size = (try? FileManager.default
+                .attributesOfItem(atPath: url.path))?[.size]
+                as? NSNumber
+            guard let size else { return }
+            if size.intValue > 20_000_000 {
+                sawBytes = true
+                return
+            }
+            consider(try? Data(contentsOf: url))
+        }
         let defaults = UserDefaults.standard
         consider(defaults.data(forKey: key))
         consider(defaults.data(forKey: backupKey))
-        for url in fileURLs(fileName) {
-            consider(try? Data(contentsOf: url))
-        }
-        for url in fileURLs(backupFileName) {
-            consider(try? Data(contentsOf: url))
-        }
+        for url in fileURLs(fileName) { considerFile(url) }
+        for url in fileURLs(backupFileName) { considerFile(url) }
         if let legacy = legacyDocumentsURL(legacyFileName) {
-            consider(try? Data(contentsOf: legacy))
+            considerFile(legacy)
         }
         // Newest first; a corrupt newest falls through to the
         // previous generation instead of resetting.
@@ -2587,10 +3063,81 @@ final class AppStore: ObservableObject {
         return false
     }
 
+    /// Partial-decode preprocessing: dictionary-typed profile
+    /// fields decode tolerantly as a WHOLE in the models, so
+    /// one bad entry (a string where a number belongs) wipes
+    /// the entire progress/ratings/offsets dictionary. Filter
+    /// dictionary entries to plausible value types first, and
+    /// drop non-object array elements, so the rest survives.
+    private static func sanitizedPersistedJSON(
+        _ data: Data) -> Data {
+        guard data.count <= 16_000_000,
+              var array = try? JSONSerialization.jsonObject(
+                with: data) as? [Any] else { return data }
+        let numberDicts: Set<String> = [
+            "progress", "progressUpdatedAt", "personalRatings",
+            "subtitleOffsetsMs", "audioOffsetsMs"
+        ]
+        let objectDicts: Set<String> = [
+            "serverMemory", "skipMarks"
+        ]
+        let stringArrays: Set<String> = [
+            "watchedVideoIDs", "watchlistSyncedIDs"
+        ]
+        for index in array.indices {
+            guard var object = array[index] as? [String: Any]
+            else { continue }
+            for (field, value) in object {
+                if numberDicts.contains(field),
+                   let dict = value as? [String: Any] {
+                    object[field] = dict.filter { entry in
+                        // NSNumber bridging makes `is Bool`
+                        // true for 0/1; check the ObjC type.
+                        guard let number = entry.value
+                                as? NSNumber else { return false }
+                        return String(
+                            cString: number.objCType) != "c"
+                    }
+                } else if objectDicts.contains(field),
+                          let dict = value as? [String: Any] {
+                    object[field] = dict.filter {
+                        $0.value is [String: Any]
+                    }
+                } else if field == "verdicts",
+                          let dict = value as? [String: Any] {
+                    object[field] = dict.filter {
+                        $0.value is String
+                    }
+                } else if stringArrays.contains(field),
+                          let list = value as? [Any] {
+                    object[field] = list.filter { $0 is String }
+                }
+            }
+            // Add-on entries: manifest catalogs/resources must
+            // be arrays of objects.
+            if var manifest = object["manifest"]
+                as? [String: Any] {
+                for field in ["catalogs", "resources", "config"] {
+                    if let list = manifest[field] as? [Any] {
+                        manifest[field] = list.filter {
+                            $0 is [String: Any]
+                                || $0 is String
+                        }
+                    }
+                }
+                object["manifest"] = manifest
+            }
+            array[index] = object
+        }
+        return (try? JSONSerialization.data(
+            withJSONObject: array)) ?? data
+    }
+
     /// Decode, dropping undecodable array elements instead of
     /// failing the whole collection.
     private static func decodeLossy<T: Decodable>(
-        _ type: T.Type, from data: Data) -> T? {
+        _ type: T.Type, from rawData: Data) -> T? {
+        let data = sanitizedPersistedJSON(rawData)
         if let direct = try? JSONDecoder().decode(type, from: data) {
             return direct
         }

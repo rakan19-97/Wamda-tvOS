@@ -49,6 +49,7 @@ enum CalendarService {
     @MainActor
     static func load(store: AppStore, days: Int = 14) async
         -> CalendarLoadResult {
+        let days = min(max(days, 1), 33)
         let now = Date()
         let horizon = now.addingTimeInterval(
             Double(days) * 24 * 3600)
@@ -59,21 +60,27 @@ enum CalendarService {
         // Posters Trakt doesn't provide, from the user's own data.
         var posterByID: [String: String] = [:]
         for item in store.myListItems {
-            if let poster = item.poster {
+            if let poster = item.poster,
+               SecretRedactor.isAcceptableWebURL(poster) {
                 posterByID[item.metaID] = poster
             }
         }
         for item in store.activeProfile.continueItems {
             if let poster = item.poster,
+               SecretRedactor.isAcceptableWebURL(poster),
                posterByID[item.metaID] == nil {
                 posterByID[item.metaID] = poster
             }
         }
 
-        // Trakt calendar
-        if store.trakt.isConnected {
-            let errorBefore = store.trakt.lastError
-            for entry in await store.trakt.fetchCalendar(days: days) {
+        // Trakt calendar. Kids isolation: the Trakt account
+        // is the adult's — its calendar never shows in a kids
+        // profile. Local followed shows are the profile's own.
+        if store.trakt.isConnected,
+           !store.activeProfile.isKidsProfile {
+            let fetched = await store.trakt
+                .fetchCalendarResult(days: days)
+            for entry in fetched.entries.prefix(500) {
                 guard entry.airDate >= now.addingTimeInterval(-24 * 3600),
                       entry.airDate <= horizon else { continue }
                 entries.append(CalendarEntry(
@@ -84,12 +91,8 @@ enum CalendarService {
                     poster: posterByID[entry.metaID],
                     source: "Trakt"))
             }
-            // fetchCalendar records failures in lastError instead of
-            // throwing; only surface an error this load produced.
-            if entries.isEmpty,
-               let error = store.trakt.lastError,
-               error != errorBefore {
-                result.traktError = error
+            if entries.isEmpty {
+                result.traktError = fetched.error
             }
         }
 
@@ -153,10 +156,20 @@ enum CalendarService {
         let dayFormatter = DateFormatter()
         dayFormatter.dateFormat = "yyyy-MM-dd"
         dayFormatter.locale = Locale(identifier: "en_US_POSIX")
-        for entry in entries {
+        for var entry in entries.prefix(1_000) {
+            entry.showName = String(entry.showName.prefix(200))
+            entry.episodeLabel = String(
+                entry.episodeLabel.prefix(200))
+            if let poster = entry.poster,
+               !SecretRedactor.isAcceptableWebURL(poster) {
+                entry.poster = nil
+            }
             let episodeKey = entry.episodeLabel
                 .components(separatedBy: " — ").first ?? ""
-            let key = entry.metaID + "|" + episodeKey + "|"
+            // Type is part of identity: tmdb:123 the movie and
+            // tmdb:123 the series are different titles.
+            let key = entry.type + "|" + entry.metaID + "|"
+                + episodeKey + "|"
                 + dayFormatter.string(from: entry.airDate)
             if let existing = byKey[key] {
                 if existing.poster == nil, entry.poster != nil {
@@ -166,9 +179,9 @@ enum CalendarService {
                 byKey[key] = entry
             }
         }
-        result.entries = byKey.values.sorted {
+        result.entries = Array(byKey.values.sorted {
             $0.airDate < $1.airDate
-        }
+        }.prefix(300))
         return result
     }
 
@@ -185,7 +198,10 @@ enum CalendarService {
         client: AddonClient,
         now: Date, horizon: Date) async -> [CalendarEntry] {
         var detail: MetaDetail?
-        for addon in addons {
+        // Cap candidate add-ons per show: trying every
+        // installed add-on sequentially for 30 shows is a
+        // request storm against add-on servers.
+        for addon in addons.prefix(6) {
             guard let resource = addon.manifest.resource(named: "meta"),
                   resource.matches(type: item.type, id: item.metaID)
             else { continue }
@@ -197,20 +213,29 @@ enum CalendarService {
         }
         guard let detail else { return [] }
         var entries: [CalendarEntry] = []
-        for video in detail.videos ?? [] {
+        for video in (detail.videos ?? []).prefix(500) {
             guard let released = video.released,
+                  released.count <= 64,
                   let date = parseDate(released),
                   date >= now.addingTimeInterval(-24 * 3600),
                   date <= horizon else { continue }
-            var label = video.displayTitle
+            var label = String(video.displayTitle.prefix(160))
             if let season = video.season,
-               let episode = video.episodeNumber {
+               let episode = video.episodeNumber,
+               (0...100).contains(season),
+               (1...10_000).contains(episode) {
                 label = "S\(season) E\(episode) — \(label)"
             }
             entries.append(CalendarEntry(
                 metaID: item.metaID, type: item.type,
-                showName: detail.name, episodeLabel: label,
-                airDate: date, poster: detail.poster ?? item.poster,
+                showName: String(detail.name.prefix(200)),
+                episodeLabel: label,
+                airDate: date,
+                poster: [detail.poster, item.poster]
+                    .compactMap { $0 }
+                    .first {
+                        SecretRedactor.isAcceptableWebURL($0)
+                    },
                 source: "إضافاتك"))
         }
         return entries
@@ -219,6 +244,7 @@ enum CalendarService {
     static func parseDate(_ text: String) -> Date? {
         let trimmed = text.trimmingCharacters(
             in: .whitespacesAndNewlines)
+        guard trimmed.count <= 64 else { return nil }
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let date = iso.date(from: trimmed) { return date }
@@ -234,7 +260,12 @@ enum CalendarService {
             let formatter = DateFormatter()
             formatter.dateFormat = format
             formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            // Date-only values are calendar days in the
+            // user's timezone; parsing them as UTC midnight
+            // showed episodes on the previous local evening.
+            formatter.timeZone = format == "yyyy-MM-dd"
+                ? TimeZone.current
+                : TimeZone(secondsFromGMT: 0)
             if let date = formatter.date(from: trimmed) {
                 return date
             }
@@ -290,12 +321,15 @@ enum CalendarService {
         center.removePendingNotificationRequests(withIdentifiers: ours)
         guard enabled, await authorizationGranted() else { return }
 
-        for entry in entries.prefix(40) where entry.airDate > Date() {
+        var seenIdentifiers = Set<String>()
+        for entry in entries.prefix(40)
+        where entry.airDate > Date().addingTimeInterval(60)
+            && seenIdentifiers.insert(entry.id).inserted {
             let content = UNMutableNotificationContent()
-            content.title = entry.showName
+            content.title = String(entry.showName.prefix(120))
             content.body = entry.episodeLabel.isEmpty
                 ? "حلقة جديدة متاحة الآن في Wamda"
-                : "حلقة جديدة: \(entry.episodeLabel)"
+                : "حلقة جديدة: \(String(entry.episodeLabel.prefix(160)))"
             content.sound = .default
             let components = Calendar.current.dateComponents(
                 [.year, .month, .day, .hour, .minute],

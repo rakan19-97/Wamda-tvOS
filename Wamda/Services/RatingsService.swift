@@ -157,7 +157,8 @@ enum RatingsService {
             let age = Date().timeIntervalSince1970 - entry.fetchedAt
             let limit = entry.complete && !entry.ratings.isEmpty
                 ? maxAge : partialMaxAge
-            if age > limit { cached = nil }
+            // Future-dated entries (clock moved) never expire.
+            if age > limit || age < -3_600 { cached = nil }
         }
         var remote = cached?.ratings ?? []
         if cached == nil {
@@ -299,19 +300,40 @@ enum RatingsService {
 
     /// IMDb id for OMDb: explicit imdb_id, tt… meta id, or TMDB
     /// external_ids for tmdb:… titles (needs the TMDB token).
+    /// Strict tt + 7...10 digits; anything else must never
+    /// be interpolated into a request path/query.
+    private static func validIMDbID(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let id = raw.trimmingCharacters(in: .whitespaces)
+            .lowercased()
+        guard id.hasPrefix("tt") else { return nil }
+        let digits = id.dropFirst(2)
+        guard (7...10).contains(digits.count),
+              digits.allSatisfy({ $0.isNumber }) else { return nil }
+        return id
+    }
+
+    private static func validTMDBID(_ raw: String) -> Int? {
+        guard raw.hasPrefix("tmdb:") else { return nil }
+        let head = raw.dropFirst(5).split(separator: ":").first
+        guard let head, let value = Int(head),
+              (1...999_999_999).contains(value) else { return nil }
+        return value
+    }
+
     private static func resolvedIMDbID(meta: MetaDetail) async
         -> String? {
-        if let imdbID = meta.resolvedIMDbID { return imdbID }
-        guard meta.id.hasPrefix("tmdb:"),
-              let tmdbID = Int(meta.id.dropFirst(5)),
+        if let imdbID = validIMDbID(meta.resolvedIMDbID) {
+            return imdbID
+        }
+        guard let tmdbID = validTMDBID(meta.id),
               let token = KeychainStore.load(
                 KeychainStore.Keys.tmdbToken), !token.isEmpty
         else { return nil }
         let kind = meta.type == "series" ? "tv" : "movie"
         let json = await tmdbGET(
             path: "/\(kind)/\(tmdbID)/external_ids", token: token)
-        let imdbID = json?["imdb_id"] as? String
-        return (imdbID?.hasPrefix("tt") == true) ? imdbID : nil
+        return validIMDbID(json?["imdb_id"] as? String)
     }
 
     // MARK: TMDB (user token from Keychain; Bearer read token or v3 key)
@@ -322,19 +344,19 @@ enum RatingsService {
               !token.isEmpty else { return nil }
         let kind = meta.type == "series" ? "tv" : "movie"
         var tmdbID: Int?
-        if meta.id.hasPrefix("tmdb:") {
-            tmdbID = Int(meta.id.dropFirst(5))
-        } else if meta.id.hasPrefix("tt") {
+        if let parsed = validTMDBID(meta.id) {
+            tmdbID = parsed
+        } else if let imdbID = validIMDbID(meta.id) {
             // Resolve IMDb -> TMDB via /find.
             if let json = await tmdbGET(
-                path: "/find/\(meta.id)?external_source=imdb_id",
+                path: "/find/\(imdbID)?external_source=imdb_id",
                 token: token) {
                 let key = meta.type == "series"
                     ? "tv_results" : "movie_results"
                 let first = (json[key] as? [[String: Any]])?.first
                 tmdbID = (first?["id"] as? NSNumber)?.intValue
                 if let vote = (first?["vote_average"] as? NSNumber)?
-                    .doubleValue, vote > 0 {
+                    .doubleValue, vote > 0, vote <= 10 {
                     return vote
                 }
             }
@@ -343,7 +365,8 @@ enum RatingsService {
               let json = await tmdbGET(
                 path: "/\(kind)/\(tmdbID)", token: token),
               let vote = (json["vote_average"] as? NSNumber)?
-                .doubleValue, vote > 0 else { return nil }
+                .doubleValue, vote > 0, vote <= 10
+        else { return nil }
         return vote
     }
 
@@ -358,14 +381,22 @@ enum RatingsService {
             request.setValue("Bearer \(token)",
                              forHTTPHeaderField: "Authorization")
         } else {
+            // Encode strictly: .urlQueryAllowed leaves & and =
+            // raw, so a pasted key could inject parameters.
+            var allowed = CharacterSet.alphanumerics
+            allowed.insert(charactersIn: "-._~")
+            guard let encoded = token.addingPercentEncoding(
+                withAllowedCharacters: allowed) else { return nil }
             urlString += (path.contains("?") ? "&" : "?")
-                + "api_key=\(token)"
+                + "api_key=\(encoded)"
             guard let url = URL(string: urlString) else { return nil }
             request = URLRequest(url: url)
         }
         request.timeoutInterval = 8
-        guard let (data, response) = try? await URLSession.shared
-                .data(for: request),
+        // Bounded + ephemeral/no-cache (BoundedHTTP): a URL
+        // carrying api_key must never land in a shared cache.
+        guard let (data, response) = try? await BoundedHTTP.data(
+                for: request, limit: 1_000_000),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data)
                 as? [String: Any] else { return nil }
@@ -376,19 +407,18 @@ enum RatingsService {
 
     private static func omdbRatings(imdbID: String) async
         -> [TitleRating] {
-        guard imdbID.hasPrefix("tt"),
+        guard let imdbID = validIMDbID(imdbID),
               let key = KeychainStore.load(
                 KeychainStore.Keys.omdbAPIKey),
               !key.isEmpty,
-              let encoded = key.addingPercentEncoding(
-                withAllowedCharacters: .urlQueryAllowed),
+              let encoded = strictQueryEncode(key),
               let url = URL(string:
                 "https://www.omdbapi.com/?i=\(imdbID)&apikey=\(encoded)")
         else { return [] }
         var request = URLRequest(url: url)
         request.timeoutInterval = 8
-        guard let (data, response) = try? await URLSession.shared
-                .data(for: request),
+        guard let (data, response) = try? await BoundedHTTP.data(
+                for: request, limit: 1_000_000),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data)
                 as? [String: Any],
@@ -397,8 +427,10 @@ enum RatingsService {
         var result: [TitleRating] = []
         for entry in (json["Ratings"] as? [[String: Any]]) ?? [] {
             guard let source = entry["Source"] as? String,
-                  let value = entry["Value"] as? String,
-                  value != "N/A", !value.isEmpty else { continue }
+                  let rawValue = entry["Value"] as? String,
+                  rawValue != "N/A",
+                  let value = validatedDisplay(rawValue)
+            else { continue }
             if source == "Internet Movie Database" {
                 // OMDb value looks like "8.8/10".
                 result.append(TitleRating(
@@ -413,17 +445,50 @@ enum RatingsService {
         }
         if !result.contains(where: { $0.source == .imdb }),
            let imdb = json["imdbRating"] as? String,
-           imdb != "N/A" {
+           let value = Double(imdb), value > 0, value <= 10 {
             result.append(TitleRating(
-                source: .imdb, display: "\(imdb)/10"))
+                source: .imdb,
+                display: String(format: "%.1f/10", value)))
         }
         if !result.contains(where: { $0.source == .metacritic }),
            let metascore = json["Metascore"] as? String,
-           metascore != "N/A" {
+           let value = Int(metascore), (0...100).contains(value) {
             result.append(TitleRating(
-                source: .metacritic, display: "\(metascore)/100"))
+                source: .metacritic, display: "\(value)/100"))
         }
         return result
+    }
+
+    private static func strictQueryEncode(_ value: String)
+        -> String? {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return value.addingPercentEncoding(
+            withAllowedCharacters: allowed)
+    }
+
+    /// OMDb display values are shown verbatim; accept only
+    /// the numeric shapes OMDb actually returns ("8.8/10",
+    /// "87%", "74/100") so a hostile/broken payload cannot
+    /// put arbitrary text in the ratings row.
+    private static func validatedDisplay(_ raw: String)
+        -> String? {
+        let value = raw.trimmingCharacters(in: .whitespaces)
+        guard value.count <= 12 else { return nil }
+        if value.hasSuffix("%"),
+           let number = Int(value.dropLast()),
+           (0...100).contains(number) {
+            return "\(number)%"
+        }
+        let parts = value.split(separator: "/")
+        if parts.count == 2,
+           let score = Double(parts[0]),
+           let scale = Double(parts[1]),
+           scale == 10 || scale == 100,
+           score >= 0, score <= scale {
+            return value
+        }
+        return nil
     }
 
     // MARK: Connection tests (Settings -> Rating Sources)
@@ -441,15 +506,14 @@ enum RatingsService {
                 KeychainStore.Keys.omdbAPIKey), !key.isEmpty else {
             return .notLinked
         }
-        guard let encoded = key.addingPercentEncoding(
-                withAllowedCharacters: .urlQueryAllowed),
+        guard let encoded = strictQueryEncode(key),
               let url = URL(string:
                 "https://www.omdbapi.com/?i=tt0111161&apikey=\(encoded)")
         else { return .failed("bad key format") }
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
-        guard let (data, response) = try? await URLSession.shared
-                .data(for: request) else {
+        guard let (data, response) = try? await BoundedHTTP.data(
+                for: request, limit: 1_000_000) else {
             return .failed("network")
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -459,10 +523,14 @@ enum RatingsService {
             return .failed("HTTP \(status)")
         }
         if (json["Response"] as? String) == "False" {
-            return .failed(json["Error"] as? String
-                           ?? "OMDb rejected the key")
+            return .failed(SecretRedactor.scrub(
+                json["Error"] as? String
+                    ?? "OMDb rejected the key",
+                secrets: [key]))
         }
-        let imdb = json["imdbRating"] as? String ?? "?"
+        let imdb = (json["imdbRating"] as? String)
+            .flatMap(Double.init)
+            .map { String(format: "%.1f", $0) } ?? "?"
         return .ok("IMDb \(imdb)/10")
     }
 
@@ -493,13 +561,54 @@ enum RatingsService {
 
     private static func loadCache() -> [String: CacheEntry] {
         guard let data = UserDefaults.standard.data(forKey: cacheKey),
-              let decoded = try? JSONDecoder().decode(
-                [String: CacheEntry].self, from: data) else { return [:] }
-        return decoded
+              data.count <= 512_000 else { return [:] }
+        if let decoded = try? JSONDecoder().decode(
+            [String: CacheEntry].self, from: data) {
+            return sanitizedCache(decoded)
+        }
+        // Per-entry tolerant: one corrupt entry must not wipe
+        // the whole cache (and trigger a refetch storm).
+        guard let object = try? JSONSerialization.jsonObject(
+                with: data) as? [String: Any] else { return [:] }
+        var result: [String: CacheEntry] = [:]
+        for (key, value) in object.prefix(600) {
+            guard let entryData = try? JSONSerialization.data(
+                    withJSONObject: value),
+                  let entry = try? JSONDecoder().decode(
+                    CacheEntry.self, from: entryData)
+            else { continue }
+            result[key] = entry
+        }
+        return sanitizedCache(result)
+    }
+
+    private static func sanitizedCache(
+        _ cache: [String: CacheEntry]) -> [String: CacheEntry] {
+        var result: [String: CacheEntry] = [:]
+        for (key, entry) in cache.prefix(600) {
+            guard key.count <= 300,
+                  entry.fetchedAt.isFinite,
+                  entry.fetchedAt > 0 else { continue }
+            var seen = Set<TitleRating.Source>()
+            let ratings = entry.ratings.filter {
+                $0.display.count <= 16
+                    && seen.insert($0.source).inserted
+            }
+            result[key] = CacheEntry(
+                ratings: Array(ratings.prefix(5)),
+                fetchedAt: entry.fetchedAt,
+                complete: entry.complete)
+        }
+        return result
     }
 
     private static func saveCache(_ cache: [String: CacheEntry]) {
-        if let data = try? JSONEncoder().encode(cache) {
+        // Ratings share the tvOS defaults budget with the
+        // profiles/add-ons that actually matter: never write
+        // an oversized cache blob.
+        if let data = try? JSONEncoder().encode(
+                sanitizedCache(cache)),
+           data.count <= 120_000 {
             UserDefaults.standard.set(data, forKey: cacheKey)
         }
     }

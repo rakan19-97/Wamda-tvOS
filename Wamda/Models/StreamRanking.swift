@@ -94,13 +94,26 @@ enum StreamParser {
     /// labelled REMUX. Signals now have to appear as whole
     /// release-name tokens (or token phrases), in order.
     static func parse(_ stream: AddonStream) -> StreamInfo {
+        // Cap each field: add-on descriptions can be kilobytes
+        // of prose/file lists, and parse runs per stream per
+        // render. Signals live in the release name / first
+        // lines; 2000 chars per field is generous.
         let text = [stream.name, stream.title, stream.description]
-            .compactMap { $0 }.joined(separator: " ")
+            .compactMap { $0 }
+            .map { String($0.prefix(2000)) }
+            .joined(separator: " ")
         let tokens = tokenize(text)
+        let tokenSet = Set(tokens)
         func has(_ phrases: [String]) -> Bool {
             phrases.contains { phrase in
-                containsPhrase(tokens, phrase.split(separator: " ")
-                    .map(String.init))
+                // Single-token phrases (the overwhelming
+                // majority) are a set lookup, not a scan.
+                if !phrase.contains(" ") {
+                    return tokenSet.contains(phrase)
+                }
+                return containsPhrase(
+                    tokens, phrase.split(separator: " ")
+                        .map(String.init))
             }
         }
         var info = StreamInfo()
@@ -229,6 +242,11 @@ enum StreamParser {
             ("FLAC", ["flac"]),
             ("Opus", ["opus"]),
         ]
+        var firstIndexByToken: [String: Int] = [:]
+        for (index, token) in tokens.enumerated()
+        where firstIndexByToken[token] == nil {
+            firstIndexByToken[token] = index
+        }
         var foundAudio: [(label: String, position: Int)] = []
         for format in audioFormats {
             // A plainer format never duplicates a richer one
@@ -244,8 +262,10 @@ enum StreamParser {
                foundAudio.contains(where: {
                    $0.label == "E-AC-3" }) { continue }
             let positions = format.needles.compactMap { needle in
-                phraseIndex(tokens, needle.split(separator: " ")
-                    .map(String.init))
+                needle.contains(" ")
+                    ? phraseIndex(tokens, needle.split(
+                        separator: " ").map(String.init))
+                    : firstIndexByToken[needle]
             }
             if let position = positions.min() {
                 foundAudio.append((format.label, position))
@@ -292,19 +312,25 @@ enum StreamParser {
         // "uncached" must win over the "cached" inside it.
         info.isUncachedHint = has(["uncached", "not cached"])
             || text.contains("⌛") || text.contains("⏳")
+        // "instant" alone is marketing prose ("instant
+        // streaming"), not a cache state.
         info.isCachedHint = !info.isUncachedHint
-            && (has(["cached", "instant"]) || text.contains("⚡"))
+            && (has(["cached"]) || text.contains("⚡"))
+        // Bare "cam" is a title word as often as a source
+        // (the film "Cam"); camrip/hdcam carry the signal.
         info.isLowQualitySource = has([
-            "hdcam", "camrip", "cam", "hdts", "telesync",
+            "hdcam", "camrip", "hdts", "telesync",
             "screener", "dvdscr", "workprint"])
             // A bare "ts" token only counts with no stated
             // resolution beside it (initials/title words).
             || (has(["ts"]) && info.qualityRank == 0)
 
         // Language hints (best-effort from title text)
+        // Bare "ar"/"en" are aspect-ratio / initials tokens
+        // in release names, not language evidence.
         let languageWords: [(String, [String])] = [
-            ("ar", ["arabic", "عربي", "ar", "ara"]),
-            ("en", ["english", "eng", "en"]),
+            ("ar", ["arabic", "عربي", "ara"]),
+            ("en", ["english", "eng"]),
             ("multi", ["multi", "dual audio", "dual-audio"])
         ]
         for (code, words) in languageWords where has(words) {
@@ -344,9 +370,14 @@ enum StreamParser {
         guard !phrase.isEmpty, phrase.count <= tokens.count
         else { return nil }
         for start in 0...(tokens.count - phrase.count)
-        where Array(tokens[start..<(start + phrase.count)])
-            == phrase {
-            return start
+        where tokens[start] == phrase[0] {
+            var matched = true
+            for offset in 1..<phrase.count
+            where tokens[start + offset] != phrase[offset] {
+                matched = false
+                break
+            }
+            if matched { return start }
         }
         return nil
     }
@@ -360,12 +391,23 @@ enum StreamParser {
     /// tokens lose the dot. A rating ("5.1/10"), a size
     /// ("5.1 GB") or a version is not a channel layout;
     /// "DD5.1" (no separator) still counts.
+    // Regexes compiled once: parse() runs per stream, and
+    // recompiling three patterns each time dominated it.
+    nonisolated(unsafe) private static let channelsRegex =
+        try? NSRegularExpression(
+            pattern: #"(?<![0-9.])(7\.1|5\.1|2\.1|2\.0|1\.0)(?![0-9./])(?!\s*(?:GB|MB|GiB|MiB|%))"#,
+            options: [.caseInsensitive])
+    nonisolated(unsafe) private static let sizeRegex =
+        try? NSRegularExpression(
+            pattern: #"(\d+(?:[.,]\d+)?)\s*(GiB|GB|MiB|MB|قيقا|غيغا|جيجا|ميغا)(?![A-Za-z])"#,
+            options: [.caseInsensitive])
+    nonisolated(unsafe) private static let bitrateRegex =
+        try? NSRegularExpression(
+            pattern: #"(\d+(?:[.,]\d+)?)\s*(Mbps|Mb/s|Mbit)"#,
+            options: [.caseInsensitive])
+
     private static func parseChannels(_ text: String) -> String {
-        let pattern =
-            #"(?<![0-9.])(7\.1|5\.1|2\.1|2\.0|1\.0)(?![0-9./])"#
-            + #"(?!\s*(?:GB|MB|GiB|MiB|%))"#
-        guard let regex = try? NSRegularExpression(
-                pattern: pattern, options: [.caseInsensitive]),
+        guard let regex = channelsRegex,
               let match = regex.firstMatch(
                 in: text, range: NSRange(text.startIndex..., in: text)),
               let range = Range(match.range(at: 1), in: text)
@@ -410,7 +452,9 @@ enum StreamParser {
             ("Netflix", ["netflix", "nf"]),
             ("Disney+", ["disney+", "disney plus", "dsnp"]),
             ("Apple TV+", ["apple tv+", "apple tv plus", "atvp"]),
-            ("Prime Video", ["prime video", "amazon", "amzn"]),
+            // Bare "amazon" is prose ("available on Amazon")
+            // as often as a source tag; amzn is the tag.
+            ("Prime Video", ["prime video", "amzn"]),
             ("Max", ["hbo max", "hmax"]),
             ("Hulu", ["hulu"]),
             ("Paramount+", ["paramount+", "paramount plus",
@@ -423,7 +467,15 @@ enum StreamParser {
         }
         for (index, token) in tokens.enumerated() where token == "ma" {
             let previous = index > 0 ? tokens[index - 1] : ""
-            if !previous.hasPrefix("dts") {
+            // "MA" is the Movies Anywhere source tag only in
+            // release-tag position (MA.WEB-DL / MA.WEBRip);
+            // elsewhere it is a word/initials, and after DTS
+            // it is DTS-HD MA audio.
+            let next = index + 1 < tokens.count
+                ? tokens[index + 1] : ""
+            if !previous.hasPrefix("dts"),
+               ["web-dl", "webdl", "webrip", "web-rip"]
+                   .contains(next) {
                 return "Movies Anywhere"
             }
         }
@@ -435,11 +487,7 @@ enum StreamParser {
         // The unit must end the token: "25 Mbps" is a bitrate,
         // not 25 MB. When several sizes are stated (sample +
         // main file), the largest is the stream's size.
-        let pattern =
-            #"(\d+(?:[.,]\d+)?)\s*(GiB|GB|MiB|MB|قيقا|غيغا|جيجا|ميغا)(?![A-Za-z])"#
-        guard let regex = try? NSRegularExpression(
-            pattern: pattern, options: [.caseInsensitive])
-        else { return nil }
+        guard let regex = sizeRegex else { return nil }
         var best: Double?
         for match in regex.matches(
             in: text, range: NSRange(text.startIndex..., in: text)) {
@@ -453,7 +501,9 @@ enum StreamParser {
             let unit = text[unitRange].lowercased()
             let gb = unit.hasPrefix("m") || unit.hasPrefix("مي")
                 ? value / 1024 : value
-            if gb > 0, gb < 1000 {
+            // A single stream file past ~250 GB is a storage/
+            // bundle figure in prose, not this stream's size.
+            if gb > 0, gb < 250 {
                 best = max(best ?? 0, gb)
             }
         }
@@ -461,16 +511,16 @@ enum StreamParser {
     }
 
     private static func parseBitrateMbps(_ text: String) -> Double? {
-        let pattern = #"(\d+(?:[.,]\d+)?)\s*(Mbps|Mb/s|Mbit)"#
-        guard let regex = try? NSRegularExpression(
-            pattern: pattern, options: [.caseInsensitive]),
+        guard let regex = bitrateRegex,
               let match = regex.firstMatch(
                 in: text, range: NSRange(text.startIndex..., in: text)),
               let valueRange = Range(match.range(at: 1), in: text),
               let value = Double(text[valueRange]
                 .replacingOccurrences(of: ",", with: "."))
         else { return nil }
-        return value
+        // Past ~200 Mbps it is a connection-speed figure in
+        // prose, not a stream bitrate.
+        return value > 0 && value < 200 ? value : nil
     }
 }
 

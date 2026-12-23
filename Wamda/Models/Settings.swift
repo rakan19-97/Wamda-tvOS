@@ -11,11 +11,77 @@ import SwiftUI
 extension KeyedDecodingContainer {
     func tolerant<T: Decodable>(_ type: T.Type, forKey key: K,
                                 default fallback: T) -> T {
-        ((try? decodeIfPresent(type, forKey: key)) ?? nil) ?? fallback
+        tolerantOptional(type, forKey: key) ?? fallback
     }
+    /// Also coerces the representation drift seen in add-on JSON
+    /// and hand-edited/imported saves: numbers as strings
+    /// ("2020", "8.7"), bools as "true"/1, strings as numbers,
+    /// a lone string where a [String] belongs. Strict-typed
+    /// decode failing used to drop the whole field (or, for
+    /// lossy arrays, the whole element).
     func tolerantOptional<T: Decodable>(_ type: T.Type,
                                         forKey key: K) -> T? {
-        ((try? decodeIfPresent(type, forKey: key)) ?? nil)
+        if let value = (try? decodeIfPresent(type, forKey: key)) ?? nil {
+            return value
+        }
+        // Coercions only; each is type-checked so unrelated
+        // fields still fall back to their default.
+        if type == Bool.self {
+            if let text = (try? decodeIfPresent(
+                    String.self, forKey: key)) ?? nil {
+                switch text.trimmingCharacters(
+                    in: .whitespaces).lowercased() {
+                case "true", "yes", "1": return (true as Any) as? T
+                case "false", "no", "0": return (false as Any) as? T
+                default: return nil
+                }
+            }
+            if let number = (try? decodeIfPresent(
+                    Double.self, forKey: key)) ?? nil {
+                return ((number != 0) as Any) as? T
+            }
+        } else if type == Int.self {
+            if let number = (try? decodeIfPresent(
+                    Double.self, forKey: key)) ?? nil,
+               number.isFinite, abs(number) < 9.0e15 {
+                return (Int(number.rounded()) as Any) as? T
+            }
+            if let text = (try? decodeIfPresent(
+                    String.self, forKey: key)) ?? nil,
+               let number = Double(text.trimmingCharacters(
+                    in: .whitespaces)), number.isFinite, abs(number) < 9.0e15 {
+                return (Int(number.rounded()) as Any) as? T
+            }
+        } else if type == Double.self {
+            if let text = (try? decodeIfPresent(
+                    String.self, forKey: key)) ?? nil,
+               let number = Double(text.trimmingCharacters(
+                    in: .whitespaces)
+                    .replacingOccurrences(of: ",", with: ".")),
+               number.isFinite {
+                return (number as Any) as? T
+            }
+        } else if type == String.self {
+            if let number = (try? decodeIfPresent(
+                    Double.self, forKey: key)) ?? nil,
+               number.isFinite {
+                return ((number == number.rounded()
+                    && abs(number) < 9.0e15
+                    ? String(Int(number)) : String(number))
+                    as Any) as? T
+            }
+            if let flag = (try? decodeIfPresent(
+                    Bool.self, forKey: key)) ?? nil {
+                return (String(flag) as Any) as? T
+            }
+        } else if type == [String].self {
+            if let single = (try? decodeIfPresent(
+                    String.self, forKey: key)) ?? nil,
+               !single.isEmpty {
+                return ([single] as Any) as? T
+            }
+        }
+        return nil
     }
     /// Lossy array: one undecodable element is dropped, the rest load.
     func tolerantLossy<T: Decodable>(_ type: [T].Type, forKey key: K)
@@ -30,11 +96,18 @@ struct LossyArray<Element: Decodable>: Decodable {
     init(from decoder: Decoder) throws {
         var container = try decoder.unkeyedContainer()
         var result: [Element] = []
+        // Result cap: a runaway/hostile array (catalog, cast,
+        // streams…) must not materialise unbounded models.
+        // Elements past the cap are still consumed (the
+        // container has to advance) but not retained; the
+        // response byte caps bound the decode work itself.
+        let cap = 5_000
         while !container.isAtEnd {
             // Failable wrapper always advances the container, even
             // when the element itself fails to decode.
             if let element = try container
-                .decode(Failable<Element>.self).value {
+                .decode(Failable<Element>.self).value,
+               result.count < cap {
                 result.append(element)
             }
         }
@@ -1002,6 +1075,19 @@ struct CustomizationSettings: Codable, Hashable {
             hideSpoilers = false
         }
         hideSpoilersMigrationApplied = true
+        // Range-clamp numerics: tolerant decoding accepts the
+        // value, but a corrupt/imported save must not hand
+        // layout/player math an absurd magnitude.
+        oledBlackIntensity = min(max(oledBlackIntensity, 0), 1)
+        maxStreamSizeGB = min(max(maxStreamSizeGB, 0), 500)
+        subtitleOffsetMs = min(max(subtitleOffsetMs, -60_000), 60_000)
+        audioOffsetMs = min(max(audioOffsetMs, -60_000), 60_000)
+        defaultPlaybackSpeed = min(max(defaultPlaybackSpeed, 0.25), 4)
+        screensaverMinutes = min(max(screensaverMinutes, 0), 240)
+        dayThemeStartHour = min(max(dayThemeStartHour, 0), 23)
+        eveningThemeStartHour = min(max(eveningThemeStartHour, 0), 23)
+        autoMinQualityRank = min(max(autoMinQualityRank, 0), 4)
+        autoMaxQualityRank = min(max(autoMaxQualityRank, 0), 4)
     }
 }
 
@@ -1462,8 +1548,8 @@ extension ContinueItem {
         type = c.tolerant(String.self, forKey: .type, default: "movie")
         name = c.tolerant(String.self, forKey: .name, default: "")
         poster = c.tolerantOptional(String.self, forKey: .poster)
-        progress = c.tolerant(Double.self, forKey: .progress,
-                              default: 0)
+        progress = min(max(c.tolerant(Double.self, forKey: .progress,
+                              default: 0), 0), 1)
         updatedAt = c.tolerant(Double.self, forKey: .updatedAt,
                                default: 0)
     }
@@ -1494,7 +1580,8 @@ extension WatchEvent {
         type = c.tolerant(String.self, forKey: .type, default: "movie")
         name = c.tolerant(String.self, forKey: .name, default: "")
         genres = c.tolerant([String].self, forKey: .genres, default: [])
-        seconds = c.tolerant(Double.self, forKey: .seconds, default: 0)
+        seconds = min(max(c.tolerant(Double.self, forKey: .seconds,
+                                     default: 0), 0), 86_400)
         completed = c.tolerant(Bool.self, forKey: .completed,
                                default: false)
         date = c.tolerant(Double.self, forKey: .date, default: 0)

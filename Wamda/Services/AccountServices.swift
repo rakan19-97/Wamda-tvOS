@@ -22,9 +22,17 @@ enum KeychainStore {
     /// Success is verified by reading the value back, so a
     /// "saved" key that is not actually readable (access-group
     /// mismatch after re-signing) is reported as failure.
+    /// Secrets are short; a huge value is a bug or hostile
+    /// input, and oversized Keychain items fail unpredictably.
+    static let maxValueBytes = 65_536
+
     @discardableResult
     static func save(_ value: String, for key: String) -> Bool {
+        guard !key.isEmpty, key.count <= 200 else { return false }
         guard !value.isEmpty else { return delete(key) }
+        guard value.utf8.count <= maxValueBytes else {
+            return false
+        }
         let data = Data(value.utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -69,6 +77,7 @@ enum KeychainStore {
         guard SecItemCopyMatching(query as CFDictionary, &item)
                 == errSecSuccess,
               let data = item as? Data,
+              data.count <= maxValueBytes,
               let value = String(data: data, encoding: .utf8),
               !value.isEmpty else { return nil }
         return value
@@ -110,6 +119,226 @@ enum KeychainStore {
         static let traktTokenExpiry = "sync.trakt.tokenExpiry"
         static let tmdbToken = "sync.tmdb.token"
         static let omdbAPIKey = "ratings.omdb.apiKey"
+    }
+}
+
+
+// MARK: - Secret redaction & bounded HTTP (shared by services)
+//
+// Server error bodies and URLError descriptions can echo back
+// request URLs (manifest URLs carry baked API keys in path AND
+// query), tokens, or credentials. Anything shown to the user or
+// stored in a status string goes through `scrub` first.
+
+enum SecretRedactor {
+    static func scrub(_ text: String,
+                      secrets: [String] = []) -> String {
+        var result = text
+        for secret in secrets where secret.count >= 4 {
+            result = result.replacingOccurrences(
+                of: secret, with: "•••")
+        }
+        let patterns: [(String, String)] = [
+            // Any URL (path segments carry config keys too).
+            ("(?i)\\b[a-z][a-z0-9+.-]*://\\S+", "[رابط]"),
+            ("(?i)\\bmagnet:\\?\\S+", "[رابط]"),
+            // key=value / key: value credential pairs.
+            ("(?i)\\b(api[_-]?key|apikey|token|authkey|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|secret|authorization)\\b\\s*[:=]\\s*\\S+",
+             "$1=•••"),
+            ("(?i)\\bBearer\\s+\\S+", "Bearer •••"),
+            // Long opaque tokens (keys/hashes) standing alone.
+            ("\\b[A-Za-z0-9_\\-]{32,}\\b", "•••"),
+            ("\\b[0-9a-fA-F]{40}\\b", "•••")
+        ]
+        for (pattern, replacement) in patterns {
+            guard let regex = try? NSRegularExpression(
+                pattern: pattern) else { continue }
+            result = regex.stringByReplacingMatches(
+                in: result,
+                range: NSRange(result.startIndex...,
+                               in: result),
+                withTemplate: replacement)
+        }
+        result = result.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if result.count > 240 {
+            result = String(result.prefix(240)) + "…"
+        }
+        return result.isEmpty ? "خطأ غير معروف" : result
+    }
+
+    /// Strict URL shape for user/account-supplied endpoints:
+    /// http(s) only, a real host, no embedded credentials,
+    /// bounded length, no whitespace/control characters.
+    static func isAcceptableWebURL(_ raw: String,
+                                   requireHTTPS: Bool = false)
+        -> Bool {
+        let value = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard value.count >= 12, value.count <= 4_096,
+              !value.contains(where: {
+                  $0.isWhitespace || $0.isNewline
+              }),
+              let components = URLComponents(string: value),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "https"
+                || (scheme == "http" && !requireHTTPS),
+              let host = components.host, !host.isEmpty,
+              components.user == nil,
+              components.password == nil
+        else { return false }
+        return true
+    }
+}
+
+/// Bounded response download: URLSession.data(for:) buffers
+/// the whole body with no cap, so a hostile/broken endpoint
+/// can exhaust memory with a multi-GB "JSON" response. This
+/// cancels as soon as `limit` is exceeded, rejects non-HTTPS
+/// redirects, and strips credential headers when a redirect
+/// crosses hosts.
+enum BoundedHTTP {
+    enum Failure: Error {
+        case tooLarge
+        case insecureRedirect
+    }
+
+    static func data(for request: URLRequest,
+                     limit: Int) async throws
+        -> (Data, URLResponse) {
+        let delegate = Delegate(limit: limit)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.requestCachePolicy =
+            .reloadIgnoringLocalCacheData
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest =
+            request.timeoutInterval > 0
+                ? request.timeoutInterval : 30
+        configuration.timeoutIntervalForResource =
+            max(configuration.timeoutIntervalForRequest * 2, 30)
+        let session = URLSession(
+            configuration: configuration, delegate: delegate,
+            delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        return try await delegate.run(session: session,
+                                      request: request)
+    }
+
+    private final class Delegate: NSObject,
+        URLSessionDataDelegate, @unchecked Sendable {
+        private let limit: Int
+        private var buffer = Data()
+        private var response: URLResponse?
+        private var continuation:
+            CheckedContinuation<(Data, URLResponse), Error>?
+        private var finished = false
+        private let lock = NSLock()
+
+        init(limit: Int) { self.limit = limit }
+
+        private var task: URLSessionDataTask?
+
+        func run(session: URLSession,
+                 request: URLRequest) async throws
+            -> (Data, URLResponse) {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation {
+                    continuation in
+                    lock.lock()
+                    self.continuation = continuation
+                    let dataTask = session.dataTask(
+                        with: request)
+                    task = dataTask
+                    lock.unlock()
+                    dataTask.resume()
+                }
+            } onCancel: {
+                lock.lock()
+                let dataTask = task
+                lock.unlock()
+                dataTask?.cancel()
+            }
+        }
+
+        private func finish(
+            _ result: Result<(Data, URLResponse), Error>) {
+            lock.lock()
+            guard !finished else { lock.unlock(); return }
+            finished = true
+            let pending = continuation
+            continuation = nil
+            lock.unlock()
+            pending?.resume(with: result)
+        }
+
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void) {
+            guard let url = request.url,
+                  url.scheme?.lowercased() == "https" else {
+                finish(.failure(Failure.insecureRedirect))
+                completionHandler(nil)
+                return
+            }
+            var next = request
+            if url.host?.lowercased()
+                != task.originalRequest?.url?.host?
+                    .lowercased() {
+                // Credentials never cross hosts on redirect.
+                next.setValue(nil,
+                              forHTTPHeaderField: "Authorization")
+                next.setValue(nil,
+                              forHTTPHeaderField: "trakt-api-key")
+            }
+            completionHandler(next)
+        }
+
+        func urlSession(
+            _ session: URLSession, dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping
+                (URLSession.ResponseDisposition) -> Void) {
+            lock.lock()
+            self.response = response
+            lock.unlock()
+            if response.expectedContentLength > Int64(limit) {
+                finish(.failure(Failure.tooLarge))
+                completionHandler(.cancel)
+                return
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession,
+                        dataTask: URLSessionDataTask,
+                        didReceive data: Data) {
+            lock.lock()
+            buffer.append(data)
+            let over = buffer.count > limit
+            lock.unlock()
+            if over {
+                finish(.failure(Failure.tooLarge))
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession,
+                        task: URLSessionTask,
+                        didCompleteWithError error: Error?) {
+            lock.lock()
+            let data = buffer
+            let finalResponse = response ?? task.response
+            lock.unlock()
+            if let error {
+                finish(.failure(error))
+            } else if let finalResponse {
+                finish(.success((data, finalResponse)))
+            } else {
+                finish(.failure(URLError(.badServerResponse)))
+            }
+        }
     }
 }
 
@@ -179,6 +408,11 @@ protocol AccountService {
 struct StremioAccountService: AccountService {
     let provider: AccountProvider = .stremio
     private static let baseURL = "https://api.strem.io"
+    /// One login at a time across all instances: two racing
+    /// logins could interleave authKey/label writes from
+    /// different accounts.
+    private static let loginLock = NSLock()
+    private static var loginInFlight = false
 
     var state: AccountConnectionState {
         guard KeychainStore.load(KeychainStore.Keys.stremioAuthKey) != nil
@@ -193,31 +427,74 @@ struct StremioAccountService: AccountService {
     @discardableResult
     func login(email: String, password: String) async throws -> String {
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedEmail.isEmpty, !password.isEmpty else {
+        guard !trimmedEmail.isEmpty, trimmedEmail.count <= 320,
+              !password.isEmpty, password.count <= 1_024 else {
             throw AccountError.needsCredentials(.stremio)
+        }
+        Self.loginLock.lock()
+        if Self.loginInFlight {
+            Self.loginLock.unlock()
+            throw AccountError.server(
+                "جارٍ ربط حساب Stremio بالفعل — انتظر لحظة.")
+        }
+        Self.loginInFlight = true
+        Self.loginLock.unlock()
+        defer {
+            Self.loginLock.lock()
+            Self.loginInFlight = false
+            Self.loginLock.unlock()
         }
         let json = try await Self.post(
             path: "/api/login",
             body: ["email": trimmedEmail, "password": password])
         guard let result = json["result"] as? [String: Any],
-              let authKey = result["authKey"] as? String, !authKey.isEmpty
+              let authKey = result["authKey"] as? String,
+              !authKey.isEmpty, authKey.count <= 4_096
         else {
             throw AccountError.invalidCredentials
         }
         var label = trimmedEmail
         if let user = result["user"] as? [String: Any],
-           let userEmail = user["email"] as? String, !userEmail.isEmpty {
+           let userEmail = user["email"] as? String,
+           !userEmail.isEmpty, userEmail.count <= 320 {
             label = userEmail
         }
+        // Atomic-ish swap: label first (state keys off the
+        // authKey, so a label alone never reads as connected),
+        // then the authKey. On failure the previous account's
+        // pair is restored instead of leaving a new label on
+        // an old key (or vice versa).
+        let previousKey = KeychainStore.load(
+            KeychainStore.Keys.stremioAuthKey)
+        let previousLabel = KeychainStore.load(
+            KeychainStore.Keys.stremioAccountLabel)
+        func rollback() {
+            if let previousLabel {
+                KeychainStore.save(
+                    previousLabel,
+                    for: KeychainStore.Keys.stremioAccountLabel)
+            } else {
+                KeychainStore.delete(
+                    KeychainStore.Keys.stremioAccountLabel)
+            }
+            if let previousKey {
+                KeychainStore.save(
+                    previousKey,
+                    for: KeychainStore.Keys.stremioAuthKey)
+            } else {
+                KeychainStore.delete(
+                    KeychainStore.Keys.stremioAuthKey)
+            }
+        }
+        guard KeychainStore.save(
+                label,
+                for: KeychainStore.Keys.stremioAccountLabel)
+        else { throw AccountError.keychainWriteFailed }
         guard KeychainStore.save(
                 authKey, for: KeychainStore.Keys.stremioAuthKey)
-        else { throw AccountError.keychainWriteFailed }
-        // The label is cosmetic; failing to store it must not
-        // discard a working authKey, but a stale label from a
-        // previous account must not survive either.
-        if !KeychainStore.save(
-            label, for: KeychainStore.Keys.stremioAccountLabel) {
-            KeychainStore.delete(KeychainStore.Keys.stremioAccountLabel)
+        else {
+            rollback()
+            throw AccountError.keychainWriteFailed
         }
         return label
     }
@@ -242,7 +519,11 @@ struct StremioAccountService: AccountService {
             }
             let url = raw.trimmingCharacters(
                 in: .whitespacesAndNewlines)
-            guard !url.isEmpty, seen.insert(url).inserted else {
+            // Account-supplied URLs are untrusted input:
+            // http(s) with a real host, no embedded
+            // credentials, bounded length.
+            guard SecretRedactor.isAcceptableWebURL(url),
+                  seen.insert(url).inserted else {
                 continue
             }
             urls.append(url)
@@ -253,13 +534,22 @@ struct StremioAccountService: AccountService {
         return urls
     }
 
-    /// Best-effort server logout, then always clear the Keychain.
-    func logout() async {
+    /// Server logout (revokes the authKey), then clear the
+    /// Keychain. True only when the server confirmed AND the
+    /// local key is gone; local clearing happens either way
+    /// because the user asked to disconnect.
+    @discardableResult
+    func logout() async -> Bool {
+        var revoked = true
         if let authKey = KeychainStore.load(KeychainStore.Keys.stremioAuthKey) {
-            _ = try? await Self.post(
-                path: "/api/logout", body: ["authKey": authKey])
+            do {
+                _ = try await Self.post(
+                    path: "/api/logout", body: ["authKey": authKey])
+            } catch {
+                revoked = false
+            }
         }
-        disconnect()
+        return disconnect() && revoked
     }
 
     @discardableResult
@@ -289,9 +579,13 @@ struct StremioAccountService: AccountService {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            (data, response) = try await BoundedHTTP.data(
+                for: request, limit: 2_000_000)
+        } catch BoundedHTTP.Failure.tooLarge {
+            throw AccountError.server("استجابة الخادم كبيرة بشكل غير معتاد")
         } catch {
-            throw AccountError.network(error.localizedDescription)
+            throw AccountError.network(SecretRedactor.scrub(
+                error.localizedDescription))
         }
         let json = (try? JSONSerialization.jsonObject(with: data))
             as? [String: Any] ?? [:]
@@ -300,7 +594,8 @@ struct StremioAccountService: AccountService {
             if path == "/api/login" {
                 throw AccountError.invalidCredentials
             }
-            throw AccountError.server(message)
+            throw AccountError.server(
+                SecretRedactor.scrub(message))
         }
         if let http = response as? HTTPURLResponse,
            !(200...299).contains(http.statusCode) {

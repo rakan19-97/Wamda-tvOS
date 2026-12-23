@@ -99,9 +99,28 @@ struct SettingsView: View {
     /// Lets Select on a section move focus into its content, and
     /// lets the text-size stepper hand focus back up/down.
     @FocusState private var contentFocus: String?
+    @FocusState private var kidsUnlockFocused: Bool
     /// Two-step import guard: first press arms, second confirms.
     @State private var importArmed = false
-    @State private var mounted = false
+    /// Staged mount (entry-crash fix): 0 = clear frame only,
+    /// 1 = sidebar alone (claims sideFocus), 2 = content pane
+    /// joins one cycle later. Mounting sidebar + content +
+    /// avatar grid + every row's material in the single update
+    /// that tore Home down exited before Settings appeared
+    /// (breadcrumb: press:settings, section:settings,
+    /// settings:mount, then nothing).
+    @State private var mountStage = 0
+    /// False until Settings has been on screen ~1 s: rows use
+    /// a plain fill (no ultraThinMaterial, no shadow) until
+    /// then, so the first content frame is cheap.
+    @State private var contentSettled = false
+    /// Deferred focus claims check this: a claim queued just
+    /// before leaving Settings must not fire into a torn-down
+    /// view (stale-focus pattern).
+    @State private var settingsAlive = false
+    /// Avatar grid decodes 14 embedded images; it mounts only
+    /// after the Profiles pane has settled (see profilesSection).
+    @State private var avatarGridReady = false
 
     /// Trakt engine, owned by AppStore (which created the shared
     /// instance on the main actor at launch). Read lazily here --
@@ -113,6 +132,55 @@ struct SettingsView: View {
     private var trakt: TraktService {
         _ = traktTick
         return store.trakt
+    }
+
+    // MARK: Duplicate-ID guards
+    // Saved data can carry duplicate ids (double import,
+    // profile restore). ForEach/focus ids must stay unique or
+    // SwiftUI diffing/focus misbehaves; first copy wins.
+
+    @MainActor
+    private var uniqueProfiles: [Profile] {
+        var seen = Set<String>()
+        return store.profiles.filter { seen.insert($0.id).inserted }
+    }
+
+    @MainActor
+    private var uniqueAddons: [InstalledAddon] {
+        var seen = Set<String>()
+        return store.addons.filter {
+            seen.insert($0.manifestURL).inserted
+        }
+    }
+
+    @MainActor
+    private var uniqueAvatars: [ProfileAvatar] {
+        var seen = Set<String>()
+        return ProfileAvatars.all.filter {
+            seen.insert($0.id).inserted
+        }
+    }
+
+    @MainActor
+    private var uniqueHomeRows: [HomeRowConfig] {
+        var seen = Set<String>()
+        return store.settings.homeRows.filter {
+            seen.insert($0.id).inserted
+        }
+    }
+
+    /// Card background for the initial Settings frame: plain
+    /// themed fill + hairline, NO ultraThinMaterial and NO
+    /// shadow (dozens of materials/shadows compiling in the
+    /// entry frame is part of the exit). Once settled, the
+    /// approved frosted glass takes over in place.
+    @MainActor
+    private func initialCard(cornerRadius: CGFloat)
+        -> SettingsInitialCard {
+        SettingsInitialCard(
+            settled: contentSettled,
+            cornerRadius: cornerRadius,
+            fill: store.palette.surfaceElevated)
     }
 
     // MARK: Main-actor binding guards
@@ -147,11 +215,11 @@ struct SettingsView: View {
 
     var body: some View {
         Group {
-            if !mounted {
+            if mountStage == 0 {
                 // Lightweight first frame: mounting the full
-                // 4500-line two-pane tree in the same update
-                // as Home teardown/chrome disable exited the
-                // app before Settings ever appeared.
+                // two-pane tree in the same update as Home
+                // teardown/chrome removal exited the app
+                // before Settings ever appeared.
                 Color.clear
                     .frame(maxWidth: .infinity,
                            maxHeight: .infinity)
@@ -167,13 +235,67 @@ struct SettingsView: View {
         // five minutes in Settings relocks too (the PIN is
         // asked again next entry).
         .task {
-            CrashBreadcrumb.mark("settings:mount")
+            // Re-appear of an already-staged view (sheet
+            // dismissal) must not unmount/remount content.
+            guard mountStage == 0 else { return }
+            // Finer trail: if it still exits, the last mark
+            // names the exact stage/section/counts involved.
+            CrashBreadcrumb.mark(
+                "settings:mount section="
+                + selectedSection.rawValue
+                + " kids="
+                + (store.activeProfile.isKidsProfile
+                   ? "1" : "0")
+                + " profiles=\(uniqueProfiles.count)"
+                + " addons=\(uniqueAddons.count)")
             try? await Task.sleep(nanoseconds: 80_000_000)
-            mounted = true
+            guard !Task.isCancelled else { return }
+            // Stage 1: sidebar alone. It claims sideFocus
+            // (defaultFocus + onAppear claim) while no content
+            // focusable exists to compete with it.
+            mountStage = 1
+            CrashBreadcrumb.mark(
+                "settings:sidebar section="
+                + selectedSection.rawValue)
+            try? await Task.sleep(nanoseconds: 160_000_000)
+            guard !Task.isCancelled else { return }
+            // Stage 2: content pane joins a full cycle after
+            // the sidebar took focus.
+            mountStage = 2
+            CrashBreadcrumb.mark(
+                "settings:content section="
+                + selectedSection.rawValue)
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            contentSettled = true
+            avatarGridReady = true
+            CrashBreadcrumb.mark("settings:settled")
         }
+        .onAppear { settingsAlive = true }
         .onDisappear {
+            settingsAlive = false
             if store.activeProfile.isKidsProfile {
                 store.kidsSettingsUnlocked = false
+            }
+        }
+        .onChange(of: store.kidsSettingsUnlocked) { _, unlocked in
+            // Unlocking must re-stage like entry: the PIN sheet
+            // dismissing + full content mounting in one update
+            // is the same exit pattern. Sidebar first again.
+            guard unlocked, mountStage >= 2 else { return }
+            mountStage = 1
+            contentSettled = false
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.18) {
+                guard settingsAlive,
+                      store.kidsSettingsUnlocked else { return }
+                mountStage = 2
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 1.0) {
+                    guard settingsAlive else { return }
+                    contentSettled = true
+                    avatarGridReady = true
+                }
             }
         }
         .task(id: store.kidsSettingsUnlocked) {
@@ -235,7 +357,9 @@ struct SettingsView: View {
             .buttonStyle(SettingsGlassFocusButtonStyle(
                 cornerRadius: SettingsMetrics.chipRadius,
                 scale: 1.04))
+            .focused($kidsUnlockFocused)
         }
+        .defaultFocus($kidsUnlockFocused, true)
         .padding(.horizontal, SettingsMetrics.sideMargin)
         .padding(.vertical, SettingsMetrics.verticalMargin)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -250,7 +374,15 @@ struct SettingsView: View {
     private var settingsScroll: some View {
         HStack(alignment: .top, spacing: 0) {
             sectionList
-            sectionContent
+            if mountStage >= 2 {
+                sectionContent
+            } else {
+                // Stage 1: sidebar only, claiming focus while
+                // no content focusable exists yet.
+                Color.clear
+                    .frame(maxWidth: .infinity,
+                           maxHeight: .infinity)
+            }
         }
         // 90 side margin inside whatever region RootView gives
         // Settings (it already insets for its own chrome); the
@@ -262,11 +394,14 @@ struct SettingsView: View {
         // is the same chip: same height, radius, focus scale.
         // Buttons with an explicit style keep theirs.
         .buttonStyle(SettingsChipButtonStyle())
+        .environment(\.settingsContentSettled, contentSettled)
         .sheet(item: $activePopup) { popup in
             popupView(popup)
         }
         .onAppear {
-            CrashBreadcrumb.mark("settings:appear")
+            CrashBreadcrumb.mark(
+                "settings:appear stage=\(mountStage) section="
+                + selectedSection.rawValue)
             // Deferred: mutating state (incl. the store's
             // @Published request) synchronously inside onAppear
             // publishes during the view/focus update that the
@@ -274,6 +409,7 @@ struct SettingsView: View {
             // the crash path on entry. One runloop later the
             // focus move has settled and this is a plain update.
             DispatchQueue.main.async {
+                guard settingsAlive else { return }
                 if let requested = store.requestedSettingsSection,
                    let target = SettingsSection(
                        rawValue: requested) {
@@ -316,8 +452,10 @@ struct SettingsView: View {
                   let target = SettingsSection(
                       rawValue: requested) else { return }
             DispatchQueue.main.async {
-                // Drop stale requests superseded meanwhile.
-                guard store.requestedSettingsSection == requested
+                // Drop stale requests superseded meanwhile,
+                // and claims queued before leaving Settings.
+                guard settingsAlive,
+                      store.requestedSettingsSection == requested
                 else { return }
                 selectedSection = target
                 store.requestedSettingsSection = nil
@@ -354,7 +492,7 @@ struct SettingsView: View {
             popupReturnFocusID = nil
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + 0.35) {
-                guard activePopup == nil,
+                guard settingsAlive, activePopup == nil,
                       target.hasPrefix(
                         selectedSection.rawValue + ".")
                 else { return }
@@ -398,7 +536,11 @@ struct SettingsView: View {
                             // single focus transfer into content
                             // (remembered row, else first control;
                             // arrows scroll from the first press).
+                            CrashBreadcrumb.mark(
+                                "settings:press:"
+                                + section.rawValue)
                             DispatchQueue.main.async {
+                                guard settingsAlive else { return }
                                 // Clear the old section's content
                                 // focus BEFORE the pane rebuilds:
                                 // a FocusState still pointing at a
@@ -407,6 +549,7 @@ struct SettingsView: View {
                                 // the Appearance/Extras entry-crash
                                 // pattern (items 14/16). Then switch,
                                 // then the single deferred transfer.
+                                contentFocus = nil
                                 selectedSection = section
                                 enterContent(section)
                             }
@@ -445,12 +588,15 @@ struct SettingsView: View {
         }
         .frame(width: SettingsMetrics.sidebarWidth)
         .frame(maxHeight: .infinity)
-        .frostedGlass(cornerRadius: 24, opacity: 0.45)
+        .modifier(initialCard(cornerRadius: 24))
         .focusSection()
-        // No defaultFocus and no focus-preview switching:
-        // browsing the list must not rebuild the content
-        // pane; pressing a section switches and enters it.
-        // Competing focus owners on entry exited the app.
+        // Sidebar is the single initial focus owner: it is
+        // mounted a full cycle before the content pane, and
+        // defaultFocus + the onAppear claim agree on the
+        // selected section. No focus-preview switching:
+        // browsing the list must not rebuild the content pane;
+        // pressing a section switches and enters it.
+        .defaultFocus($sideFocus, selectedSection)
     }
 
     @MainActor
@@ -485,7 +631,11 @@ struct SettingsView: View {
             }
             .focusSection()
             .onChange(of: selectedSection) { _, section in
-                CrashBreadcrumb.mark("settings:" + section.rawValue)
+                CrashBreadcrumb.mark(
+                    "settings:section:" + section.rawValue
+                    + " profiles=\(uniqueProfiles.count)"
+                    + " addons=\(uniqueAddons.count)"
+                    + " homeRows=\(uniqueHomeRows.count)")
                 // Restore the remembered row's scroll position,
                 // or start a first visit at the top. Async so
                 // the new section's rows exist before scrolling;
@@ -495,7 +645,8 @@ struct SettingsView: View {
                 // the scroll position and section state.)
                 let target = lastContentFocus[section]
                 DispatchQueue.main.async {
-                    guard selectedSection == section else { return }
+                    guard settingsAlive,
+                          selectedSection == section else { return }
                     if let target {
                         proxy.scrollTo(target, anchor: .center)
                     } else {
@@ -510,9 +661,25 @@ struct SettingsView: View {
     /// Where focus lands when entering a section's content:
     /// the row the user last focused there, else its first
     /// control. Nil only for About, which has no controls.
+    /// Focus IDs that are text/secure fields. Landing on one
+    /// as the entry focus pops the tvOS keyboard unasked
+    /// (Add-ons used to open straight into the manifest
+    /// field), so entry/restore skips them; the user arrows
+    /// onto a field deliberately.
+    private static let textFieldFocusIDs: Set<String> = [
+        "profiles.newProfileName", "addons.manifestField",
+        "sync.traktClientID", "sync.tmdbField",
+        "extras.currentPinField", "extras.pinField"
+    ]
+
     @MainActor
     private func entryFocusID(_ section: SettingsSection) -> String? {
-        lastContentFocus[section] ?? firstContentFocusID(section)
+        if let remembered = lastContentFocus[section],
+           !Self.textFieldFocusIDs.contains(remembered),
+           !remembered.hasSuffix(".field") {
+            return remembered
+        }
+        return firstContentFocusID(section)
     }
 
     /// Single focus owner: claiming one pane explicitly
@@ -533,14 +700,20 @@ struct SettingsView: View {
 
     @MainActor
     private func enterContent(_ section: SettingsSection) {
-        guard let target = entryFocusID(section) else { return }
+        guard let target = entryFocusID(section) else {
+            // No safe first control (About / empty Add-ons):
+            // focus stays on the sidebar section row.
+            claimSideFocus(section)
+            return
+        }
         // Deferred one runloop: callers run inside button-press
         // or section-switch updates, and assigning focus while
         // the focus engine is mid-update fights the sidebar's
         // own focus state. The guard drops the transfer if the
         // user already moved to another section meanwhile.
         DispatchQueue.main.async {
-            guard selectedSection == section else { return }
+            guard settingsAlive,
+                  selectedSection == section else { return }
             claimContentFocus(target)
         }
     }
@@ -561,7 +734,11 @@ struct SettingsView: View {
         case .extras: return "extras.popup.streamSort"
         case .sync: return "sync.row.Trakt Sync"
         case .accounts: return "accounts.popup.activeProvider"
-        case .addons: return "addons.manifestField"
+        // First add-on's toggle, never the manifest text
+        // field; no add-ons = stay on the sidebar.
+        case .addons:
+            return uniqueAddons.isEmpty
+                ? nil : "addons.firstToggle"
         case .importExport: return "importExport.export"
         case .about: return nil
         }
@@ -679,9 +856,8 @@ struct SettingsView: View {
         .padding(.horizontal, 26)
         .padding(.vertical, 18)
         .frame(minHeight: SettingsMetrics.rowMinHeight)
-        .frostedGlass(
-            cornerRadius: SettingsMetrics.cardRadius,
-            opacity: 0.55)
+        .modifier(initialCard(
+            cornerRadius: SettingsMetrics.cardRadius))
         .id(resolvedFocusID)
     }
 
@@ -742,6 +918,7 @@ struct SettingsView: View {
             // The opening row is remembered and both focus
             // owners resign before the sheet claims focus.
             DispatchQueue.main.async {
+                guard settingsAlive else { return }
                 popupReturnFocusID = returnFocusID
                 contentFocus = nil
                 sideFocus = nil
@@ -761,9 +938,8 @@ struct SettingsView: View {
             .frame(width: SettingsMetrics.valueChipWidth,
                    alignment: .leading)
             .frame(minHeight: SettingsMetrics.chipMinHeight)
-            .frostedGlass(
-                cornerRadius: SettingsMetrics.chipRadius,
-                opacity: 0.55)
+            .modifier(initialCard(
+                cornerRadius: SettingsMetrics.chipRadius))
         }
         .buttonStyle(SettingsGlassFocusButtonStyle(
             cornerRadius: SettingsMetrics.chipRadius, scale: 1.03))
@@ -776,7 +952,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             sectionTitle("الملفات الشخصية", "Profiles")
             HStack(spacing: 24) {
-                ForEach(store.profiles) { profile in
+                ForEach(uniqueProfiles) { profile in
                     Button {
                         store.requestSwitchProfile(to: profile.id)
                     } label: {
@@ -794,9 +970,8 @@ struct SettingsView: View {
                         .foregroundColor(store.palette.primaryText)
                         .padding(24)
                         .frame(minWidth: 168)
-                        .frostedGlass(
-                            cornerRadius: SettingsMetrics.cardRadius,
-                            opacity: 0.55)
+                        .modifier(initialCard(
+                            cornerRadius: SettingsMetrics.cardRadius))
                     }
                     // Explicit style: profile cards are not chips.
                     .buttonStyle(SettingsGlassFocusButtonStyle(
@@ -805,7 +980,7 @@ struct SettingsView: View {
                     .settingsFocus(
                         $contentFocus,
                         equals: "profiles.firstProfile",
-                        when: profile.id == store.profiles.first?.id)
+                        when: profile.id == uniqueProfiles.first?.id)
                 }
             }
             HStack(spacing: 24) {
@@ -841,6 +1016,14 @@ struct SettingsView: View {
                 "صورة الملف الحالي — صورك الخاصة، والملفات الجديدة تاخذ صورة تلقائيًا",
                 "Current profile picture — your own avatars; new profiles get one automatically")
 
+            // Deferred avatar grid: each cell decodes an
+            // embedded 480px image on first render; doing all
+            // 14 in the entry frame (Profiles is the default
+            // section) is exactly the heavy first mount being
+            // staged away. Placeholder keeps layout height.
+            if !avatarGridReady {
+                Color.clear.frame(height: 360)
+            } else {
             // Adaptive columns: 5 across in the narrowest
             // (sidebar-navigation) content width, more when
             // the top bar gives Settings the full width.
@@ -850,14 +1033,17 @@ struct SettingsView: View {
                                    spacing: 20)],
                 alignment: .leading, spacing: 20
             ) {
-                ForEach(ProfileAvatars.all) { avatar in
+                ForEach(Array(uniqueAvatars.enumerated()),
+                        id: \.element.id) { index, avatar in
                     let isSelected = store.activeProfile.avatarID == avatar.id
                     Button {
                         store.setAvatar(profileID: store.activeProfileID,
                                         avatarID: avatar.id)
                     } label: {
                         VStack(spacing: 8) {
-                            ProfileAvatarView(avatar: avatar, size: 96)
+                            DeferredAvatarView(
+                                avatar: avatar, size: 96,
+                                delay: Double(index) * 0.03)
                                 .overlay(
                                     Circle()
                                         .stroke(
@@ -871,14 +1057,14 @@ struct SettingsView: View {
                         }
                         .padding(14)
                         .frame(maxWidth: .infinity)
-                        .frostedGlass(
-                            cornerRadius: SettingsMetrics.cardRadius,
-                            opacity: 0.55)
+                        .modifier(initialCard(
+                            cornerRadius: SettingsMetrics.cardRadius))
                     }
                     .buttonStyle(SettingsGlassFocusButtonStyle(
                         cornerRadius: SettingsMetrics.cardRadius,
                         scale: 1.04))
                 }
+            }
             }
         }
     }
@@ -1183,7 +1369,7 @@ struct SettingsView: View {
                 "Reorder or hide rows. Catalog rows come from your add-ons; custom rows can point at any catalog."))
                 .foregroundColor(store.palette.secondaryText)
 
-            ForEach(store.settings.homeRows) { rowConfig in
+            ForEach(uniqueHomeRows) { rowConfig in
                 let index = store.settings.homeRows.firstIndex(where: { $0.id == rowConfig.id }) ?? 0
                 HStack(spacing: 24) {
                     Text(rowConfig.title)
@@ -1246,9 +1432,7 @@ struct SettingsView: View {
                 .padding(.horizontal, 26)
                 .padding(.vertical, 18)
                 .frame(minHeight: SettingsMetrics.rowMinHeight)
-                .frostedGlass(
-                    cornerRadius: SettingsMetrics.cardRadius,
-                    opacity: 0.55)
+                .modifier(initialCard(cornerRadius: SettingsMetrics.cardRadius))
                 .id("home.homeRow.\(rowConfig.id)")
             }
         }
@@ -1271,9 +1455,12 @@ struct SettingsView: View {
             profileID: store.activeProfileID) else {
             return true
         }
+        // Per-profile keys, matching RootView's PIN pad:
+        // failures against one profile never lock another.
+        let suffix = "." + store.activeProfileID
         let defaults = UserDefaults.standard
         let lockUntil = defaults.double(
-            forKey: "wamda.pinLockUntil")
+            forKey: "wamda.pinLockUntil" + suffix)
         if lockUntil > Date().timeIntervalSince1970 {
             statusMessage = store.tr(
                 "محاولات كثيرة خاطئة — انتظر دقيقة وجرّب ثانية",
@@ -1284,20 +1471,22 @@ struct SettingsView: View {
             pin: currentPinInput,
             profileID: store.activeProfileID) {
             defaults.removeObject(
-                forKey: "wamda.pinFailedAttempts")
-            defaults.removeObject(forKey: "wamda.pinLockUntil")
+                forKey: "wamda.pinFailedAttempts" + suffix)
+            defaults.removeObject(
+                forKey: "wamda.pinLockUntil" + suffix)
             return true
         }
         let attempts = defaults.integer(
-            forKey: "wamda.pinFailedAttempts") + 1
+            forKey: "wamda.pinFailedAttempts" + suffix) + 1
         if attempts >= 5 {
             defaults.set(Date().addingTimeInterval(60)
                             .timeIntervalSince1970,
-                         forKey: "wamda.pinLockUntil")
-            defaults.set(0, forKey: "wamda.pinFailedAttempts")
+                         forKey: "wamda.pinLockUntil" + suffix)
+            defaults.set(0,
+                         forKey: "wamda.pinFailedAttempts" + suffix)
         } else {
             defaults.set(attempts,
-                         forKey: "wamda.pinFailedAttempts")
+                         forKey: "wamda.pinFailedAttempts" + suffix)
         }
         statusMessage = store.tr(
             "الرقم السري الحالي غير صحيح",
@@ -1343,9 +1532,7 @@ struct SettingsView: View {
                     .padding(.horizontal, 28)
                     .padding(.vertical, 14)
                     .frame(minHeight: SettingsMetrics.chipMinHeight)
-                    .frostedGlass(
-                        cornerRadius: SettingsMetrics.chipRadius,
-                        opacity: 0.55)
+                    .modifier(initialCard(cornerRadius: SettingsMetrics.chipRadius))
                     .environment(\.layoutDirection, .leftToRight)
                 }
                 .buttonStyle(SettingsGlassFocusButtonStyle(
@@ -1799,9 +1986,7 @@ struct SettingsView: View {
         .padding(.horizontal, 26)
         .padding(.vertical, 22)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .frostedGlass(
-            cornerRadius: SettingsMetrics.cardRadius,
-            opacity: 0.55)
+        .modifier(initialCard(cornerRadius: SettingsMetrics.cardRadius))
         .id("accounts.debrid.\(provider.rawValue)")
     }
 
@@ -1870,7 +2055,7 @@ struct SettingsView: View {
                 Text(store.tr("ما في إضافات مثبتة بعد.", "No add-ons installed yet."))
                     .foregroundColor(store.palette.secondaryText)
             } else {
-                ForEach(store.addons) { addon in
+                ForEach(uniqueAddons) { addon in
                     HStack(spacing: 24) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(addon.manifest.name)
@@ -1897,6 +2082,11 @@ struct SettingsView: View {
                             }
                         ))
                         .frame(width: 260)
+                        .settingsFocus(
+                            $contentFocus,
+                            equals: "addons.firstToggle",
+                            when: addon.manifestURL
+                                == uniqueAddons.first?.manifestURL)
                         Button(store.tr("حذف", "Remove"), role: .destructive) {
                             store.removeAddon(manifestURL: addon.manifestURL)
                         }
@@ -1904,9 +2094,7 @@ struct SettingsView: View {
                     .padding(.horizontal, 26)
                     .padding(.vertical, 18)
                     .frame(minHeight: SettingsMetrics.rowMinHeight)
-                    .frostedGlass(
-                        cornerRadius: SettingsMetrics.cardRadius,
-                        opacity: 0.55)
+                    .modifier(initialCard(cornerRadius: SettingsMetrics.cardRadius))
                 }
             }
         }
@@ -2156,9 +2344,7 @@ struct SettingsView: View {
         .padding(.horizontal, 26)
         .padding(.vertical, 18)
         .frame(minHeight: SettingsMetrics.rowMinHeight)
-        .frostedGlass(
-            cornerRadius: SettingsMetrics.cardRadius,
-            opacity: 0.55)
+        .modifier(initialCard(cornerRadius: SettingsMetrics.cardRadius))
     }
 
     // MARK: About & open-source licenses
@@ -2584,9 +2770,7 @@ struct SettingsView: View {
                 .frame(width: SettingsMetrics.valueChipWidth,
                        alignment: .leading)
                 .frame(minHeight: SettingsMetrics.chipMinHeight)
-                .frostedGlass(
-                    cornerRadius: SettingsMetrics.chipRadius,
-                    opacity: 0.55)
+                .modifier(initialCard(cornerRadius: SettingsMetrics.chipRadius))
             }
             .buttonStyle(SettingsGlassFocusButtonStyle(
                 cornerRadius: SettingsMetrics.chipRadius,
@@ -3495,9 +3679,7 @@ extension SettingsView {
                             .padding(.horizontal, 24)
                             .padding(.vertical, 14)
                             .frame(minHeight: SettingsMetrics.chipMinHeight)
-                            .frostedGlass(
-                                cornerRadius: SettingsMetrics.chipRadius,
-                                opacity: 0.55)
+                            .modifier(initialCard(cornerRadius: SettingsMetrics.chipRadius))
                     }
                     .buttonStyle(SettingsGlassFocusButtonStyle(
                         cornerRadius: SettingsMetrics.chipRadius,
@@ -4540,6 +4722,8 @@ private struct SettingsChipButtonStyle: ButtonStyle {
 
     private struct ChipBody: View {
         @EnvironmentObject private var store: AppStore
+        @Environment(\.settingsContentSettled)
+        private var contentSettled
         @Environment(\.isFocused) private var isFocused
         @Environment(\.isEnabled) private var isEnabled
         let configuration: ButtonStyleConfiguration
@@ -4557,9 +4741,10 @@ private struct SettingsChipButtonStyle: ButtonStyle {
                 .padding(.horizontal, 28)
                 .padding(.vertical, 14)
                 .frame(minHeight: SettingsMetrics.chipMinHeight)
-                .frostedGlass(
+                .modifier(SettingsInitialCard(
+                    settled: contentSettled,
                     cornerRadius: SettingsMetrics.chipRadius,
-                    opacity: 0.55)
+                    fill: store.palette.surfaceElevated))
                 .overlay(
                     RoundedRectangle(
                         cornerRadius: SettingsMetrics.chipRadius,
@@ -4575,6 +4760,90 @@ private struct SettingsChipButtonStyle: ButtonStyle {
                 .animation(.easeOut(duration: 0.18), value: isFocused)
                 .animation(.easeOut(duration: 0.12),
                            value: configuration.isPressed)
+        }
+    }
+}
+
+/// True once Settings' first frame has settled; chip
+/// buttons read it to stay material/shadow-free until then.
+private struct SettingsSettledKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var settingsContentSettled: Bool {
+        get { self[SettingsSettledKey.self] }
+        set { self[SettingsSettledKey.self] = newValue }
+    }
+}
+
+/// Avatar cell that decodes its embedded image only after a
+/// short stagger, showing the gradient/symbol placeholder
+/// meanwhile, so the grid never decodes every image in one
+/// frame. Cancellation (leaving Profiles) stops the reveal.
+private struct DeferredAvatarView: View {
+    let avatar: ProfileAvatar
+    let size: CGFloat
+    let delay: Double
+    @State private var revealed = false
+
+    var body: some View {
+        Group {
+            if revealed {
+                ProfileAvatarView(avatar: avatar, size: size)
+            } else {
+                ZStack {
+                    Circle().fill(LinearGradient(
+                        colors: [
+                            Color(hex: avatar.gradientStartHex)
+                                ?? .gray,
+                            Color(hex: avatar.gradientEndHex)
+                                ?? .black],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing))
+                    Image(systemName: avatar.symbol)
+                        .font(.system(size: size * 0.44,
+                                      weight: .semibold))
+                        .foregroundColor(.white)
+                }
+                .frame(width: size, height: size)
+            }
+        }
+        .task(id: avatar.id) {
+            revealed = false
+            let nanos = UInt64(max(delay, 0) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled else { return }
+            revealed = true
+        }
+    }
+}
+
+/// See SettingsView.initialCard: light plain card until
+/// Settings settles, then frosted glass.
+private struct SettingsInitialCard: ViewModifier {
+    let settled: Bool
+    let cornerRadius: CGFloat
+    let fill: Color
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if settled {
+            content.frostedGlass(cornerRadius: cornerRadius,
+                                 opacity: 0.55)
+        } else {
+            content
+                .background(
+                    RoundedRectangle(
+                        cornerRadius: cornerRadius,
+                        style: .continuous)
+                        .fill(fill.opacity(0.55)))
+                .overlay(
+                    RoundedRectangle(
+                        cornerRadius: cornerRadius,
+                        style: .continuous)
+                        .stroke(Color.white.opacity(0.14),
+                                lineWidth: 1))
         }
     }
 }
