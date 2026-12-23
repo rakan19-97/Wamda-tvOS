@@ -622,8 +622,11 @@ struct DetailView: View {
                 imdbID: detail?.resolvedIMDbID
                     ?? preview.resolvedIMDbID)
         }
-        let isEpisodic = preview.type == "series"
-            || detail?.type == "series" || !videos.isEmpty
+        let isEpisodic = AddonResource.canonicalType(
+                preview.type) == "series"
+            || AddonResource.canonicalType(
+                detail?.type ?? "") == "series"
+            || !videos.isEmpty
         if isEpisodic { return nil }
         // Movies: stream add-ons key by IMDb tt… even when
         // the catalog/meta ID is tmdb:/etc. Episodes already
@@ -633,11 +636,36 @@ struct DetailView: View {
             ?? preview.resolvedIMDbID ?? preview.id
     }
 
+    /// Canonical type for stream/subtitle requests: tv/show/
+    /// tvshow -> series, film -> movie (detail wins over
+    /// preview, as before).
+    private var canonicalStreamType: String {
+        AddonResource.canonicalType(detail?.type ?? preview.type)
+    }
+
+    /// Candidate stream IDs in try order: primary request ID,
+    /// then preview/detail/active-video IDs, deduped. Stream
+    /// add-ons key by different forms (tt… vs tmdb:… vs the
+    /// raw episode id); alternates are tried sequentially
+    /// only while no playable/debrid stream has arrived.
+    private var candidateStreamIDs: [String] {
+        var ids: [String] = []
+        for candidate in [streamRequestID, preview.id,
+                          detail?.id, activeVideo?.id] {
+            guard let candidate else { continue }
+            let trimmed = candidate.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !ids.contains(trimmed) {
+                ids.append(trimmed)
+            }
+        }
+        return ids
+    }
+
     /// The other ID form (catalog/meta ID vs IMDb ID), tried
-    /// only when the primary form returns no streams at all.
+    /// only when the primary form returns no usable streams.
     private var alternateStreamRequestID: String? {
-        let alternate = activeVideo?.id ?? preview.id
-        return alternate == streamRequestID ? nil : alternate
+        candidateStreamIDs.dropFirst().first
     }
 
     /// Episode after the active one, for تخطي النهاية والحلقة التالية.
@@ -953,7 +981,7 @@ struct DetailView: View {
         // known (nil), and switching episode cancels/restarts.
         // The retry token lets the streams retry button re-run
         // the same episode's load.
-        .task(id: "\(streamRequestID ?? "-")|\(streamsRetryToken)|\(store.activeProfileID)") {
+        .task(id: "\(canonicalStreamType)|\(streamRequestID ?? "-")|\(streamsRetryToken)|\(store.activeProfileID)") {
             await loadStreams()
         }
     }
@@ -3526,7 +3554,7 @@ struct DetailView: View {
         }
         guard let requestedID = streamRequestID else {
             streamDiagnostics =
-                "no-episode-id type=\(preview.type)"
+                "no-episode-id type=\(canonicalStreamType) candidates=[\(candidateStreamIDs.joined(separator: ","))]"
             // Series with no episode selected/known yet: issue
             // no series-level request (see streamRequestID).
             streamGroups = []
@@ -3540,7 +3568,7 @@ struct DetailView: View {
         }
         guard !store.enabledAddons.isEmpty else {
             streamDiagnostics =
-                "no-enabled-addons id=\(requestedID)"
+                "no-enabled-addons type=\(canonicalStreamType) id=\(requestedID) candidates=[\(candidateStreamIDs.joined(separator: ","))]"
             pendingAutoPlayNext = false
             pendingStreamFocus = false
             streamGroups = []
@@ -3556,7 +3584,7 @@ struct DetailView: View {
         streamsFailed = false
         streamDiagnostics = ""
         CrashBreadcrumb.mark(
-            "streams:start id=\(requestedID) type=\(detail?.type ?? preview.type) addons=\(store.enabledAddons.count)")
+            "streams:start id=\(requestedID) type=\(canonicalStreamType) candidates=[\(candidateStreamIDs.joined(separator: ","))] addons=\(store.enabledAddons.count)")
         // Previous episode's streams/subtitles must not stay
         // playable while this episode loads.
         streamGroups = []
@@ -3576,7 +3604,8 @@ struct DetailView: View {
         subtitleTask?.cancel()
         subtitleTask = Task { @MainActor in
             let fetched = await client.allSubtitles(
-                addons: store.enabledAddons, type: preview.type,
+                addons: store.enabledAddons,
+                type: canonicalStreamType,
                 videoID: requestedID)
             guard stillCurrent(requestedID) else { return }
             // Picker identity is the URL: duplicates collided.
@@ -3594,7 +3623,7 @@ struct DetailView: View {
                 }
                 let available = await DiscoveryService
                     .arabicSubtitlesAvailable(
-                        store: store, type: preview.type,
+                        store: store, type: canonicalStreamType,
                         videoIDs: ids)
                 guard stillCurrent(requestedID) else {
                     return
@@ -3606,9 +3635,10 @@ struct DetailView: View {
         // Play work on the first answers.
         let result = await client.allStreamsResult(
             addons: store.enabledAddons,
-            type: detail?.type ?? preview.type,
+            type: canonicalStreamType,
             videoID: requestedID,
             alternateVideoID: alternateStreamRequestID,
+            candidateVideoIDs: candidateStreamIDs,
             onPartial: { groups in
                 guard stillCurrent(requestedID) else { return }
                 streamGroups = groups
@@ -3621,7 +3651,7 @@ struct DetailView: View {
             && result.candidates > 0
             && result.failures >= result.candidates
         streamDiagnostics =
-            "id=\(requestedID) addons=\(result.candidates) failures=\(result.failures) — "
+            "type=\(canonicalStreamType) id=\(requestedID) candidates=[\(candidateStreamIDs.joined(separator: ","))] addons=\(result.candidates) failures=\(result.failures) — "
             + result.diagnostics
         CrashBreadcrumb.mark(
             "streams:done id=\(requestedID) groups=\(result.groups.count) total=\(result.groups.reduce(0) { $0 + $1.streams.count }) failures=\(result.failures)/\(result.candidates)")

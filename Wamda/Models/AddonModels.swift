@@ -78,16 +78,24 @@ struct AddonResource: Codable, Hashable {
         return true
     }
 
+    /// Canonical stream/meta type: add-ons spell series as
+    /// tv/show/tvshow and movie as film; requests and matching
+    /// must use one spelling or tt-only stream add-ons that
+    /// declare "series" never match a "tv" title (and vice versa).
+    static func canonicalType(_ value: String) -> String {
+        switch value.trimmingCharacters(
+            in: .whitespacesAndNewlines).lowercased() {
+        case "series", "tv", "show", "tvshow": return "series"
+        case "movie", "film": return "movie"
+        default:
+            return value.trimmingCharacters(
+                in: .whitespacesAndNewlines).lowercased()
+        }
+    }
+
     static func typesMatch(_ declared: String,
                            _ wanted: String) -> Bool {
-        func canonical(_ value: String) -> String {
-            switch value.lowercased() {
-            case "series", "tv", "show", "tvshow": return "series"
-            case "movie", "film": return "movie"
-            default: return value.lowercased()
-            }
-        }
-        return canonical(declared) == canonical(wanted)
+        canonicalType(declared) == canonicalType(wanted)
     }
 }
 
@@ -146,7 +154,30 @@ struct AddonManifest: Codable, Hashable {
     }
 
     func resource(named name: String) -> AddonResource? {
-        resources?.first { $0.name == name }
+        let wanted = name.trimmingCharacters(
+            in: .whitespacesAndNewlines).lowercased()
+        return resources?.first {
+            $0.name.trimmingCharacters(
+                in: .whitespacesAndNewlines).lowercased()
+                == wanted
+        }
+    }
+
+    /// Any resource with this name (case-insensitive) that
+    /// matches type/id. Manifests may list e.g. "Stream" plus
+    /// a second stream entry with different types/prefixes;
+    /// checking only the first silently skipped the match.
+    func hasResource(named name: String,
+                     matchingType type: String,
+                     id: String) -> Bool {
+        let wanted = name.trimmingCharacters(
+            in: .whitespacesAndNewlines).lowercased()
+        return resources?.contains {
+            $0.name.trimmingCharacters(
+                in: .whitespacesAndNewlines).lowercased()
+                == wanted
+                && $0.matches(type: type, id: id)
+        } ?? false
     }
 
     /// The language value this add-on declares it accepts for
@@ -284,6 +315,23 @@ struct InstalledAddon: Codable, Identifiable, Hashable {
 
 // MARK: - Meta
 
+/// Validate/normalize an IMDb id: trim, lowercase the tt
+/// prefix, digits only after it; an episode-form id
+/// (tt…:S:E) reduces to the title id. Anything else is nil
+/// rather than a bogus id sent to ratings/stream add-ons.
+func normalizedIMDbID(_ raw: String?) -> String? {
+    guard let raw else { return nil }
+    let head = raw.trimmingCharacters(
+        in: .whitespacesAndNewlines)
+        .split(separator: ":", omittingEmptySubsequences: false)
+        .first.map(String.init) ?? ""
+    let lowered = head.lowercased()
+    guard lowered.hasPrefix("tt"), lowered.count > 2,
+          lowered.dropFirst(2).allSatisfy(\.isNumber)
+    else { return nil }
+    return lowered
+}
+
 struct MetaPreview: Codable, Identifiable, Hashable {
     var id: String
     var type: String
@@ -316,8 +364,7 @@ struct MetaPreview: Codable, Identifiable, Hashable {
     }
 
     var resolvedIMDbID: String? {
-        if let imdbID, imdbID.hasPrefix("tt") { return imdbID }
-        return id.hasPrefix("tt") ? id : nil
+        normalizedIMDbID(imdbID) ?? normalizedIMDbID(id)
     }
 
     /// Best-effort anime detection from catalog metadata, used to
@@ -380,7 +427,8 @@ struct MetaVideo: Codable, Identifiable, Hashable {
     /// only add-on requests use this.
     func streamRequestID(imdbID: String?) -> String {
         if Self.isIMDbEpisodeID(id) { return id }
-        guard let imdbID, imdbID.hasPrefix("tt") else { return id }
+        guard let imdbID = normalizedIMDbID(imdbID)
+        else { return id }
         let seasonEpisode: (Int, Int)?
         if let season, let episodeNumber {
             seasonEpisode = (season, episodeNumber)
@@ -396,9 +444,8 @@ struct MetaVideo: Codable, Identifiable, Hashable {
     static func isIMDbEpisodeID(_ value: String) -> Bool {
         let parts = value.split(separator: ":",
                                 omittingEmptySubsequences: false)
-        guard parts.count == 3, parts[0].hasPrefix("tt"),
-              parts[0].count > 2,
-              parts[0].dropFirst(2).allSatisfy(\.isNumber)
+        guard parts.count == 3,
+              normalizedIMDbID(String(parts[0])) != nil
         else { return false }
         return Int(parts[1]) != nil && Int(parts[2]) != nil
     }
@@ -410,7 +457,9 @@ struct MetaVideo: Codable, Identifiable, Hashable {
         in value: String) -> (Int, Int)? {
         let parts = value.split(separator: ":",
                                 omittingEmptySubsequences: false)
-        guard parts.count >= 3,
+        // >= 4 parts (prefix:id:S:E): a 3-part id like
+        // tmdb:1399:2 is id+one number, not season:episode.
+        guard parts.count >= 4,
               let season = Int(parts[parts.count - 2]),
               let episode = Int(parts[parts.count - 1])
         else { return nil }
@@ -468,8 +517,7 @@ struct MetaDetail: Codable, Hashable {
     /// Best IMDb id for ratings lookups: explicit field, else a
     /// tt… meta id.
     var resolvedIMDbID: String? {
-        if let imdbID, imdbID.hasPrefix("tt") { return imdbID }
-        return id.hasPrefix("tt") ? id : nil
+        normalizedIMDbID(imdbID) ?? normalizedIMDbID(id)
     }
 
     var asPreview: MetaPreview {

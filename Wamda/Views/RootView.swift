@@ -115,7 +115,15 @@ enum CrashBreadcrumb {
         return report
     }
 
-    static func mark(_ step: String) {
+    /// `sync: false` for high-frequency stage marks during
+    /// mount: the set still lands in UserDefaults' in-memory
+    /// cache and flushes periodically / on the next synced
+    /// (press/section) mark, without a synchronize() disk
+    /// flush inside every mount-stage update. Tradeoff: a
+    /// hard crash in the narrow window before any flush may
+    /// lose the last stage mark(s); press/section marks --
+    /// the ones that name where the user was -- still sync.
+    static func mark(_ step: String, sync: Bool = true) {
         let defaults = UserDefaults.standard
         var steps = defaults.stringArray(forKey: stepsKey)
             ?? []
@@ -124,7 +132,7 @@ enum CrashBreadcrumb {
             steps.removeFirst(steps.count - 14)
         }
         defaults.set(steps, forKey: stepsKey)
-        defaults.synchronize()
+        if sync { defaults.synchronize() }
     }
 
     /// Normal background/exit: not a crash, don't report.

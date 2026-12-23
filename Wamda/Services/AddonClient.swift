@@ -718,9 +718,11 @@ struct AddonClient {
     func streamsDetailed(
         addon: InstalledAddon, type: String, videoID: String
     ) async throws -> (streams: [AddonStream], rawCount: Int) {
-        let url = resourceURL(addon: addon, resource: "stream", type: type, id: videoID)
+        let url = resourceURL(
+            addon: addon, resource: "stream",
+            type: AddonResource.canonicalType(type), id: videoID)
         let response: StreamResponse = try await get(
-            url, timeout: 25, maxBytes: 8_000_000)
+            url, timeout: 15, maxBytes: 8_000_000)
         let playable = Array(response.streams.lazy.filter { stream in
             stream.isPlayable || stream.isDebridResolvable
                 || !(stream.ytId?.isEmpty ?? true)
@@ -804,6 +806,7 @@ struct AddonClient {
         type: String,
         videoID: String,
         alternateVideoID: String? = nil,
+        candidateVideoIDs: [String] = [],
         onPartial: (@MainActor (
             [(addon: InstalledAddon, streams: [AddonStream])]
         ) -> Void)? = nil
@@ -816,9 +819,24 @@ struct AddonClient {
             addon.isEnabled
                 && seenAddonIDs.insert(addon.id).inserted
         }
+        let canonicalType = AddonResource.canonicalType(type)
+        // Candidate IDs: primary first, then caller-supplied
+        // alternates (preview/detail/active-video ids) and the
+        // legacy single alternate, deduped, order kept.
+        var candidateIDs: [String] = []
+        for candidate in [videoID] + candidateVideoIDs
+            + [alternateVideoID].compactMap({ $0 }) {
+            let trimmed = candidate.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty,
+               !candidateIDs.contains(trimmed) {
+                candidateIDs.append(trimmed)
+            }
+        }
         let declared = enabled.filter { _, addon in
-            addon.manifest.resource(named: "stream")?
-                .matches(type: type, id: videoID) ?? false
+            addon.manifest.hasResource(
+                named: "stream", matchingType: canonicalType,
+                id: videoID)
         }
         let declaredIDs = Set(declared.map { $0.1.id })
         let undeclared = enabled.filter {
@@ -833,10 +851,24 @@ struct AddonClient {
             -> [(addon: InstalledAddon,
                  streams: [AddonStream])] {
             var byAddon: [String: Collected] = [:]
+            func usableCount(_ entry: Collected) -> Int {
+                entry.2.filter {
+                    $0.isPlayable || $0.isDebridResolvable
+                }.count
+            }
             for entry in collected where !entry.2.isEmpty {
-                if let existing = byAddon[entry.1.id],
-                   existing.2.count >= entry.2.count {
-                    continue
+                if let existing = byAddon[entry.1.id] {
+                    // A later alternate-ID answer with real
+                    // playable/debrid rows beats an earlier
+                    // larger junk (ytId-only) answer.
+                    let existingUsable = usableCount(existing)
+                    let entryUsable = usableCount(entry)
+                    if existingUsable > entryUsable
+                        || (existingUsable == entryUsable
+                            && existing.2.count
+                                >= entry.2.count) {
+                        continue
+                    }
                 }
                 byAddon[entry.1.id] = entry
             }
@@ -871,7 +903,7 @@ struct AddonClient {
                                 let answer = try await self
                                     .streamsDetailed(
                                         addon: addon,
-                                        type: type,
+                                        type: canonicalType,
                                         videoID: id)
                                 let reason: String
                                 if !answer.streams.isEmpty {
@@ -895,10 +927,14 @@ struct AddonClient {
                         collected.append(result)
                         diagnostics.append(
                             "[\(phase)] " + result.4)
+                        // Per add-on, inside the loop: waiting
+                        // for the whole batch (barrier) held
+                        // the first answers hostage to the
+                        // slowest add-on in the batch.
+                        if let onPartial {
+                            await onPartial(snapshot())
+                        }
                     }
-                }
-                if let onPartial {
-                    await onPartial(snapshot())
                 }
             }
         }
@@ -912,26 +948,36 @@ struct AddonClient {
         // block every undeclared add-on from ever being asked,
         // even when the real source add-on's stored manifest
         // did not match. Ask the rest before giving up.
-        if snapshot().isEmpty, !declared.isEmpty {
+        // Junk ytId-only rows must not block fallback/alt
+        // phases: only a playable or debrid-resolvable
+        // stream counts as "sources found".
+        func hasUsableStream() -> Bool {
+            collected.contains { entry in
+                entry.2.contains {
+                    $0.isPlayable || $0.isDebridResolvable
+                }
+            }
+        }
+        if !hasUsableStream(), !declared.isEmpty {
             await fetch(undeclared, id: videoID,
                         phase: "fallback")
         }
         // Phase 3: metadata add-ons key titles by tmdb:/etc.
         // while stream add-ons key by tt… (and vice versa).
-        // If the primary ID produced nothing, retry every
-        // enabled add-on with the alternate ID form.
-        if snapshot().isEmpty,
-           let alternateVideoID,
-           !alternateVideoID.isEmpty,
-           alternateVideoID != videoID {
-            await fetch(enabled, id: alternateVideoID,
+        // Try each alternate candidate ID sequentially,
+        // stopping as soon as one yields a usable stream.
+        for alternateID in candidateIDs.dropFirst() {
+            if hasUsableStream() || Task.isCancelled { break }
+            await fetch(enabled, id: alternateID,
                         phase: "alt-id")
         }
         let groups = snapshot()
+        let header = "type=\(canonicalType) candidates=["
+            + candidateIDs.joined(separator: ",") + "]"
         return (groups: groups,
                 failures: collected.filter { $0.3 }.count,
                 candidates: enabled.count,
-                diagnostics: diagnostics.joined(
+                diagnostics: ([header] + diagnostics).joined(
                     separator: " • "))
     }
 

@@ -75,6 +75,10 @@ struct SettingsView: View {
     /// Forces rating-service status rows to re-read the Keychain
     /// after a save/remove (Keychain is not observable).
     @State private var ratingStatusTick = 0
+    /// Cached RatingsService.isLinked per source rawValue,
+    /// refreshed on appear / section change / key change --
+    /// body evals must not hit the Keychain per row per frame.
+    @State private var ratingLinkedCache: [String: Bool] = [:]
     @State private var ratingTestText: [String: String] = [:]
     @State private var ratingTesting: String?
     /// Focus ID of the rating-key entry row that opened the
@@ -179,7 +183,8 @@ struct SettingsView: View {
         guard section == .appearance
                 || section == .extras else { return }
         CrashBreadcrumb.mark(
-            "settings:" + section.rawValue + ":appear stage=0")
+            "settings:" + section.rawValue + ":appear stage=0",
+            sync: false)
         let delays: [UInt64] = [160, 200, 240, 500]
         for stage in 1...4 {
             try? await Task.sleep(
@@ -191,7 +196,7 @@ struct SettingsView: View {
             CrashBreadcrumb.mark(
                 "settings:" + section.rawValue
                 + (stage >= 4 ? ":settled"
-                   : ":stage\(stage)"))
+                   : ":stage\(stage)"), sync: false)
             if stage == 3 {
                 // All rows exist now: restore the remembered
                 // row, but only if focus never left the entry
@@ -280,6 +285,27 @@ struct SettingsView: View {
             fill: store.palette.surfaceElevated)
     }
 
+    @MainActor
+    private func ratingLinked(
+        _ source: TitleRating.Source) -> Bool {
+        // Cache only: before the first refresh (onAppear) a
+        // row may briefly read unlinked, then the refresh
+        // update corrects it -- never a Keychain read here.
+        ratingLinkedCache[source.rawValue] ?? false
+    }
+
+    @MainActor
+    private func refreshRatingLinkedCache() {
+        var cache: [String: Bool] = [:]
+        for source in TitleRating.Source.allCasesForSignature {
+            cache[source.rawValue] = RatingsService.isLinked(
+                source, store: store)
+        }
+        if cache != ratingLinkedCache {
+            ratingLinkedCache = cache
+        }
+    }
+
     // MARK: Main-actor binding guards
     //
     // Binding get/set closures are nonisolated. SwiftUI calls
@@ -312,18 +338,14 @@ struct SettingsView: View {
 
     var body: some View {
         Group {
-            if mountStage == 0 {
-                // Lightweight first frame: mounting the full
-                // two-pane tree in the same update as Home
-                // teardown/chrome removal exited the app
-                // before Settings ever appeared.
-                Color.clear
-                    .frame(maxWidth: .infinity,
-                           maxHeight: .infinity)
-            } else if store.activeProfile.isKidsProfile
+            if store.activeProfile.isKidsProfile
                 && !store.kidsSettingsUnlocked {
                 kidsLockedView
             } else {
+                // Sidebar mounts immediately at stage 0 (its
+                // rows are the focusable element -- a clear
+                // placeholder was a focus vacuum while Home
+                // tore down); only the content pane stages in.
                 settingsScroll
             }
         }
@@ -344,16 +366,16 @@ struct SettingsView: View {
                 + (store.activeProfile.isKidsProfile
                    ? "1" : "0")
                 + " profiles=\(uniqueProfiles.count)"
-                + " addons=\(uniqueAddons.count)")
+                + " addons=\(uniqueAddons.count)", sync: false)
             try? await Task.sleep(nanoseconds: 80_000_000)
             guard !Task.isCancelled else { return }
-            // Stage 1: sidebar alone. It claims sideFocus
-            // (defaultFocus + onAppear claim) while no content
-            // focusable exists to compete with it.
+            // Stage 1: sidebar (already mounted at stage 0)
+            // holds the single deferred onAppear focus claim
+            // while no content focusable exists yet.
             mountStage = 1
             CrashBreadcrumb.mark(
                 "settings:sidebar section="
-                + selectedSection.rawValue)
+                + selectedSection.rawValue, sync: false)
             try? await Task.sleep(nanoseconds: 160_000_000)
             guard !Task.isCancelled else { return }
             // Stage 2: content pane joins a full cycle after
@@ -361,12 +383,17 @@ struct SettingsView: View {
             mountStage = 2
             CrashBreadcrumb.mark(
                 "settings:content section="
-                + selectedSection.rawValue)
+                + selectedSection.rawValue, sync: false)
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             guard !Task.isCancelled else { return }
+            // Separate delayed updates: settled and the
+            // avatar grid never flip in the same update.
             contentSettled = true
+            CrashBreadcrumb.mark("settings:settled",
+                                 sync: false)
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled else { return }
             avatarGridReady = true
-            CrashBreadcrumb.mark("settings:settled")
         }
         .onAppear { settingsAlive = true }
         .onDisappear {
@@ -391,7 +418,11 @@ struct SettingsView: View {
                     deadline: .now() + 1.0) {
                     guard settingsAlive else { return }
                     contentSettled = true
-                    avatarGridReady = true
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.4) {
+                        guard settingsAlive else { return }
+                        avatarGridReady = true
+                    }
                 }
             }
         }
@@ -499,7 +530,7 @@ struct SettingsView: View {
         .onAppear {
             CrashBreadcrumb.mark(
                 "settings:appear stage=\(mountStage) section="
-                + selectedSection.rawValue)
+                + selectedSection.rawValue, sync: false)
             // Deferred: mutating state (incl. the store's
             // @Published request) synchronously inside onAppear
             // publishes during the view/focus update that the
@@ -508,6 +539,7 @@ struct SettingsView: View {
             // focus move has settled and this is a plain update.
             DispatchQueue.main.async {
                 guard settingsAlive else { return }
+                refreshRatingLinkedCache()
                 if let requested = store.requestedSettingsSection,
                    let target = SettingsSection(
                        rawValue: requested) {
@@ -598,6 +630,12 @@ struct SettingsView: View {
                 else { return }
                 claimContentFocus(target)
             }
+        }
+        .onChange(of: selectedSection) { _, _ in
+            refreshRatingLinkedCache()
+        }
+        .onChange(of: ratingStatusTick) { _, _ in
+            refreshRatingLinkedCache()
         }
         .onChange(of: contentFocus) { _, focused in
             guard let focused,
@@ -691,20 +729,23 @@ struct SettingsView: View {
         .frame(maxHeight: .infinity)
         .modifier(initialCard(cornerRadius: 24))
         .focusSection()
-        // Sidebar is the single initial focus owner: it is
-        // mounted a full cycle before the content pane, and
-        // defaultFocus + the onAppear claim agree on the
-        // selected section. No focus-preview switching:
-        // browsing the list must not rebuild the content pane;
-        // pressing a section switches and enters it.
-        .defaultFocus($sideFocus, selectedSection)
+        // Sidebar is the single initial focus owner, claimed
+        // ONLY by the deferred onAppear claim in settingsScroll
+        // (no defaultFocus as well -- two claims racing in the
+        // entry update was a focus-contention pattern). No
+        // focus-preview switching: browsing the list must not
+        // rebuild the content pane; pressing a section
+        // switches and enters it.
     }
 
     @MainActor
     private var sectionContent: some View {
         ScrollViewReader { proxy in
             ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading,
+                // Lazy: Extras/avatar rows mount as they near
+                // the viewport instead of all in the switch
+                // update (a plain VStack mounted every row).
+                LazyVStack(alignment: .leading,
                        spacing: SettingsMetrics.rowSpacing) {
                     // Scroll anchor: a section visited for the
                     // first time starts at its top.
@@ -835,14 +876,38 @@ struct SettingsView: View {
     /// (the competing-owners entry-crash pattern).
     @MainActor
     private func claimSideFocus(_ target: SettingsSection?) {
+        // Sidebar rows are always mounted (stage 0), so a
+        // non-nil target always exists; only then clear the
+        // content owner.
         sideFocus = target
         if target != nil { contentFocus = nil }
     }
 
     @MainActor
     private func claimContentFocus(_ target: String?) {
+        guard let target else {
+            contentFocus = nil
+            return
+        }
+        // Never clear the sidebar owner for a row that does
+        // not exist yet (content pane still staging, heavy
+        // section chunk not mounted, conditional row off):
+        // that left NO focus owner. Keep/restore side focus;
+        // the staging restore claims the row once it exists.
+        let heavyStaging = (selectedSection == .appearance
+                            || selectedSection == .extras)
+            && heavyStage(for: selectedSection) < 3
+            && target != firstContentFocusID(selectedSection)
+            && target.hasPrefix(selectedSection.rawValue + ".")
+        guard mountStage >= 2, !heavyStaging,
+              rememberedRowExists(target) else {
+            if sideFocus == nil {
+                sideFocus = selectedSection
+            }
+            return
+        }
         contentFocus = target
-        if target != nil { sideFocus = nil }
+        sideFocus = nil
     }
 
     @MainActor
@@ -2819,14 +2884,13 @@ struct SettingsView: View {
                 prefix: prefix,
                 arabic: "مفتاح OMDb API",
                 english: "OMDb API Key",
-                linked: RatingsService.isLinked(
-                    .imdb, store: store),
+                linked: ratingLinked(.imdb),
                 popup: .omdbKeyEntry)
               HStack(spacing: 24) {
                 ratingTestButton(id: "omdb") {
                     await RatingsService.testOMDb()
                 }
-                if RatingsService.isLinked(.imdb, store: store) {
+                if ratingLinked(.imdb) {
                     Button(store.tr("إزالة المفتاح", "Remove Key"),
                            role: .destructive) {
                         KeychainStore.delete(
@@ -2847,14 +2911,13 @@ struct SettingsView: View {
                 prefix: prefix,
                 arabic: "رمز TMDB",
                 english: "TMDB Token",
-                linked: RatingsService.isLinked(
-                    .tmdb, store: store),
+                linked: ratingLinked(.tmdb),
                 popup: .tmdbKeyEntry)
               HStack(spacing: 24) {
                 ratingTestButton(id: "tmdb") {
                     await RatingsService.testTMDB()
                 }
-                if RatingsService.isLinked(.tmdb, store: store) {
+                if ratingLinked(.tmdb) {
                     Button(store.tr("إزالة الرمز", "Remove Token"),
                            role: .destructive) {
                         KeychainStore.delete(
@@ -3113,7 +3176,7 @@ struct SettingsView: View {
         binding: Binding<Bool>,
         linkedText: (String, String),
         unlinkedText: (String, String)) -> some View {
-        let linked = RatingsService.isLinked(source, store: store)
+        let linked = ratingLinked(source)
         return row(name, name,
                    description: linked ? linkedText : unlinkedText) {
             HStack(spacing: 20) {
@@ -5000,32 +5063,31 @@ private struct DeferredAvatarView: View {
     }
 }
 
-/// See SettingsView.initialCard: light plain card until
-/// Settings settles, then frosted glass.
+/// See SettingsView.initialCard. Plain translucent fill in
+/// Settings at ALL stages: swapping every card to
+/// ultraThinMaterial + shadow in the single settled/stage-4
+/// update was itself a mount spike. `settled` is kept in the
+/// API (callers/environment unchanged) but no longer swaps
+/// the material.
 private struct SettingsInitialCard: ViewModifier {
     let settled: Bool
     let cornerRadius: CGFloat
     let fill: Color
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        if settled {
-            content.frostedGlass(cornerRadius: cornerRadius,
-                                 opacity: 0.55)
-        } else {
-            content
-                .background(
-                    RoundedRectangle(
-                        cornerRadius: cornerRadius,
-                        style: .continuous)
-                        .fill(fill.opacity(0.55)))
-                .overlay(
-                    RoundedRectangle(
-                        cornerRadius: cornerRadius,
-                        style: .continuous)
-                        .stroke(Color.white.opacity(0.14),
-                                lineWidth: 1))
-        }
+        _ = settled
+        return content
+            .background(
+                RoundedRectangle(
+                    cornerRadius: cornerRadius,
+                    style: .continuous)
+                    .fill(fill.opacity(0.55)))
+            .overlay(
+                RoundedRectangle(
+                    cornerRadius: cornerRadius,
+                    style: .continuous)
+                    .stroke(Color.white.opacity(0.14),
+                            lineWidth: 1))
     }
 }
 
