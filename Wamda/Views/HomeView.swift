@@ -1796,8 +1796,8 @@ struct HomeView: View {
             // full-screen; only the focus frame shrinks.
             // Bottom edge unchanged (148 + 572 = 720), so
             // poster-up / banner-down geometry is as before.
-            .frame(height: 572)
-            .padding(.top, 148)
+            .frame(height: 608)
+            .padding(.top, 112)
             .padding(.leading, leadingChromeInset)
             .focused($focus, equals: .banner)
             .onMoveCommand { direction in
@@ -1878,7 +1878,7 @@ struct HomeView: View {
                 Text(description)
                     .font(WamdaTypography.font(
                         store.settings, size: 28))
-                    .lineLimit(3)
+                    .lineLimit(4)
                     .foregroundColor(Color.white.opacity(0.88))
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: 1080, alignment: .leading)
@@ -2002,7 +2002,7 @@ struct HomeView: View {
     /// 76-tall top/minimal bar at the 60 top margin (+32 gap),
     /// or just the 60 margin beside the sidebar.
     private var noHeroTopPadding: CGFloat {
-        store.settings.navigationStyle == .sidebar ? 60 : 168
+        store.settings.navigationStyle == .sidebar ? 60 : 132
     }
 
     /// Chrome fade from scroll position, with hysteresis so

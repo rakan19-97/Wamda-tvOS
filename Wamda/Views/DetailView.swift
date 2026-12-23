@@ -845,6 +845,14 @@ struct DetailView: View {
             await store.trakt.pullSync()
         }
         .onAppear {
+            // Hide RootView's clock on the title page, from
+            // ANY entry route (Root/Home/Browse destinations,
+            // similar titles, person works). Posted by the
+            // page itself so no destination can bypass it;
+            // RootView counts, so stacked detail pages keep
+            // it hidden until the last one leaves.
+            NotificationCenter.default.post(
+                name: .wamdaDetailPageAppeared, object: nil)
             CrashBreadcrumb.mark("detail:appear")
             // Land focus on Play once the hierarchy exists
             // (first appearance only, so returning from the
@@ -909,6 +917,8 @@ struct DetailView: View {
             stopTrailerPreview()
         }
         .onDisappear {
+            NotificationCenter.default.post(
+                name: .wamdaDetailPageDisappeared, object: nil)
             stopTrailerPreview()
             // Cancel every unstructured task; generation bumps
             // make any completion that still lands a no-op.
@@ -1537,7 +1547,8 @@ struct DetailView: View {
     /// default 3) starts a muted inline preview in the full-screen
     /// backdrop; moving focus stops it, select plays fullscreen
     /// with sound. YouTube-only / missing trailers say so honestly
-    /// instead of the button vanishing or doing nothing.
+    /// instead of the button vanishing or doing nothing — and
+    /// NEVER redirect out to YouTube (Rakan's rule).
     private var trailerButton: some View {
         Button {
             stopTrailerPreview()
@@ -1568,16 +1579,16 @@ struct DetailView: View {
         }
     }
 
-    /// Item 22: the trailer opens IN-APP directly. Route order:
-    /// (1) direct stream from this add-on's meta, (2) direct
-    /// stream from any other add-on (TrailerService checks them
-    /// before TMDB), both played fullscreen in Wamda's own
-    /// player. (3) Only when the sole trailer anywhere is a
-    /// YouTube id: tvOS has no WebKit/WKWebView and no Safari,
-    /// so an in-app YouTube embed is not feasible on this
-    /// platform, and extracting the YouTube stream would break
-    /// YouTube's terms — the honest legitimate route left is
-    /// the YouTube app deep link, labelled as such.
+    /// The trailer plays IN-APP only, never by redirecting
+    /// out (Rakan's rule: no YouTube app / link, ever).
+    /// Route order: (1) direct stream from this add-on's
+    /// meta, (2) direct stream from any other add-on
+    /// (TrailerService checks them before TMDB), both played
+    /// fullscreen in Wamda's own player. (3) If the sole
+    /// trailer anywhere is a YouTube id, it cannot play
+    /// in-app (tvOS has no WebKit/WKWebView embed, and
+    /// extracting the stream would break YouTube's terms),
+    /// so the page says so in Arabic and stays put.
     private func scheduleTrailerPreview() {
         trailerFocusTask?.cancel()
         guard let delay = store.settings
@@ -1630,8 +1641,13 @@ struct DetailView: View {
                Self.isDirectTrailer(found) {
                 actionNote = nil
                 presentTrailer(found)
-            } else if let ytID = info?.youtubeID ?? youtubeTrailerID {
-                openYouTubeTrailer(ytID)
+            } else if info?.youtubeID != nil
+                        || youtubeTrailerID != nil {
+                // YouTube-only: honest note, NO redirect out
+                // to the YouTube app or a watch link, ever.
+                actionNote = store.tr(
+                    "هذا الإعلان متوفر على يوتيوب فقط، ولا يمكن تشغيله داخل التطبيق.",
+                    "This trailer is only available on YouTube and cannot play inside the app.")
             } else {
                 actionNote = store.tr(
                     "ما لقينا إعلانًا لهذا العمل عند إضافاتك ولا TMDB.",
@@ -1651,46 +1667,6 @@ struct DetailView: View {
             videoID: preview.id + "-trailer",
             metaID: preview.id, poster: meta.poster,
             isTrailer: true)
-    }
-
-    /// YouTube-only trailer: deep-link the YouTube app
-    /// (youtube://), falling back to the https universal link,
-    /// and only then an honest Arabic note. Never a dead button.
-    /// Note: canOpenURL is not gated on — that needs "youtube" in
-    /// LSApplicationQueriesSchemes (Info.plist, cross-file);
-    /// open() completion is the source of truth here.
-    private func openYouTubeTrailer(_ rawID: String) {
-        let id = rawID.filter {
-            $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_"
-        }
-        guard !id.isEmpty else {
-            actionNote = store.tr(
-                "رابط إعلان يوتيوب من الإضافة غير صالح.",
-                "The YouTube trailer link from the add-on is invalid.")
-            return
-        }
-        actionNote = store.tr(
-            "هذا الإعلان متوفر على يوتيوب فقط، وApple TV ما يدعم تشغيل يوتيوب داخل التطبيقات — جارٍ فتحه في تطبيق يوتيوب…",
-            "This trailer is YouTube-only, and Apple TV cannot embed YouTube inside apps — opening it in the YouTube app…")
-        let appURL = URL(string: "youtube://www.youtube.com/watch?v=\(id)")
-        let webURL = URL(string: "https://www.youtube.com/watch?v=\(id)")
-        guard let appURL else { return }
-        let generation = trailerGeneration
-        UIApplication.shared.open(appURL, options: [:]) { opened in
-            if opened { return }
-            guard let webURL else { return }
-            UIApplication.shared.open(webURL, options: [:]) { webOpened in
-                if !webOpened {
-                    Task { @MainActor in
-                        guard generation == trailerGeneration
-                        else { return }
-                        actionNote = store.tr(
-                        "ما قدرنا نفتح يوتيوب على هذا الجهاز. ثبّت تطبيق يوتيوب على Apple TV وابحث عن إعلان «\(meta.name)».",
-                        "Could not open YouTube on this device. Install the YouTube app on Apple TV and search for the \(meta.name) trailer.")
-                    }
-                }
-            }
-        }
     }
 
     private func stopTrailerPreview() {

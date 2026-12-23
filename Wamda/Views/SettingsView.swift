@@ -121,6 +121,103 @@ struct SettingsView: View {
     /// Avatar grid decodes 14 embedded images; it mounts only
     /// after the Profiles pane has settled (see profilesSection).
     @State private var avatarGridReady = false
+    /// Staged mount for the two heavy sections (Appearance /
+    /// Extras, exit-on-entry in 0.2.8 (33)): stage 0 = title +
+    /// first rows only (incl. the entry focus row), stages
+    /// 1-3 add the remaining row chunks one update apart,
+    /// stage 4 = frosted-glass materials. Appearance is a
+    /// plain VStack (~20 rows, each row card + value chip a
+    /// material once contentSettled) and Extras' LazyVStack
+    /// still mounts each Group -- and the rating-sources
+    /// VStack with its Keychain reads -- as one block, so
+    /// switching to either mounted everything (materials,
+    /// text/secure fields, Keychain) in the press update.
+    /// `heavyStageSection` records which section the stage
+    /// belongs to: a mismatch reads as stage 0, so arriving
+    /// by any path (sidebar, requested section) is light.
+    @State private var heavyStageSection: SettingsSection?
+    @State private var heavyStage = 0
+    /// Remembered row captured BEFORE entry claims the first
+    /// row (that claim would otherwise overwrite
+    /// lastContentFocus via onChange before the restore).
+    @State private var heavyPendingFocus: String?
+
+    @MainActor
+    private func heavyStage(for section: SettingsSection) -> Int {
+        heavyStageSection == section ? heavyStage : 0
+    }
+
+    @MainActor
+    private var heavyCardsSettled: Bool {
+        // Plain fills while a heavy section is still staging,
+        // even though Settings itself settled long ago; the
+        // glass swap is its own final update (stage 4).
+        guard selectedSection == .appearance
+                || selectedSection == .extras else { return true }
+        return heavyStage(for: selectedSection) >= 4
+    }
+
+    /// Reset staging BEFORE selectedSection changes, so the
+    /// new section's first frame is the light stage 0.
+    @MainActor
+    private func resetHeavyStaging(for section: SettingsSection) {
+        guard section == .appearance || section == .extras,
+              section != selectedSection else { return }
+        heavyStageSection = nil
+        heavyStage = 0
+        heavyPendingFocus = entryFocusID(section)
+    }
+
+    /// Advance a heavy section stage by stage, one chunk per
+    /// update, marking each stage so a surviving exit names
+    /// the exact chunk. Cancelled by switching section (the
+    /// task is keyed by selectedSection).
+    @MainActor
+    private func stageHeavySection(
+        _ section: SettingsSection,
+        proxy: ScrollViewProxy) async {
+        guard section == .appearance
+                || section == .extras else { return }
+        CrashBreadcrumb.mark(
+            "settings:" + section.rawValue + ":appear stage=0")
+        let delays: [UInt64] = [160, 200, 240, 500]
+        for stage in 1...4 {
+            try? await Task.sleep(
+                nanoseconds: delays[stage - 1] * 1_000_000)
+            guard !Task.isCancelled, settingsAlive,
+                  selectedSection == section else { return }
+            heavyStageSection = section
+            heavyStage = stage
+            CrashBreadcrumb.mark(
+                "settings:" + section.rawValue
+                + (stage >= 4 ? ":settled"
+                   : ":stage\(stage)"))
+            if stage == 3 {
+                // All rows exist now: restore the remembered
+                // row, but only if focus never left the entry
+                // row (never yank it from a row the user
+                // already arrowed to, or from the sidebar).
+                let first = firstContentFocusID(section)
+                let pending = heavyPendingFocus
+                heavyPendingFocus = nil
+                if let remembered = pending,
+                   remembered.hasPrefix(
+                       section.rawValue + "."),
+                   !Self.textFieldFocusIDs.contains(remembered),
+                   rememberedRowExists(remembered),
+                   remembered != first,
+                   contentFocus == first {
+                    proxy.scrollTo(remembered, anchor: .center)
+                    DispatchQueue.main.async {
+                        guard settingsAlive,
+                              selectedSection == section,
+                              contentFocus == first else { return }
+                        claimContentFocus(remembered)
+                    }
+                }
+            }
+        }
+    }
 
     /// Trakt engine, owned by AppStore (which created the shared
     /// instance on the main actor at launch). Read lazily here --
@@ -178,7 +275,7 @@ struct SettingsView: View {
     private func initialCard(cornerRadius: CGFloat)
         -> SettingsInitialCard {
         SettingsInitialCard(
-            settled: contentSettled,
+            settled: contentSettled && heavyCardsSettled,
             cornerRadius: cornerRadius,
             fill: store.palette.surfaceElevated)
     }
@@ -394,7 +491,8 @@ struct SettingsView: View {
         // is the same chip: same height, radius, focus scale.
         // Buttons with an explicit style keep theirs.
         .buttonStyle(SettingsChipButtonStyle())
-        .environment(\.settingsContentSettled, contentSettled)
+        .environment(\.settingsContentSettled,
+                     contentSettled && heavyCardsSettled)
         .sheet(item: $activePopup) { popup in
             popupView(popup)
         }
@@ -413,6 +511,7 @@ struct SettingsView: View {
                 if let requested = store.requestedSettingsSection,
                    let target = SettingsSection(
                        rawValue: requested) {
+                    resetHeavyStaging(for: target)
                     selectedSection = target
                     store.requestedSettingsSection = nil
                     // Single focus owner on entry: the sidebar
@@ -457,6 +556,7 @@ struct SettingsView: View {
                 guard settingsAlive,
                       store.requestedSettingsSection == requested
                 else { return }
+                resetHeavyStaging(for: target)
                 selectedSection = target
                 store.requestedSettingsSection = nil
                 // Same single-owner rule when Add-ons is pressed
@@ -550,6 +650,7 @@ struct SettingsView: View {
                                 // pattern (items 14/16). Then switch,
                                 // then the single deferred transfer.
                                 contentFocus = nil
+                                resetHeavyStaging(for: section)
                                 selectedSection = section
                                 enterContent(section)
                             }
@@ -616,12 +717,7 @@ struct SettingsView: View {
                     case .home: homeSection
                     case .detail: detailAndSubtitlesSection
                     case .playback: playbackSection
-                    case .extras:
-                        extrasSection
-                            .onAppear {
-                                CrashBreadcrumb.mark(
-                                    "settings:extras:appear")
-                            }
+                    case .extras: extrasSection
                     case .sync: syncSection
                     case .accounts: accountsSection
                     case .addons: addonsSection
@@ -635,6 +731,13 @@ struct SettingsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .focusSection()
+            // Heavy sections stage in chunk by chunk (see
+            // heavyStage); keyed by section so switching away
+            // cancels the pending stages.
+            .task(id: selectedSection) {
+                await stageHeavySection(selectedSection,
+                                        proxy: proxy)
+            }
             .onChange(of: selectedSection) { _, section in
                 CrashBreadcrumb.mark(
                     "settings:section:" + section.rawValue
@@ -648,7 +751,14 @@ struct SettingsView: View {
                 // (No .id(selectedSection) here: recreating the
                 // scroll view on every switch destroyed both
                 // the scroll position and section state.)
-                let target = lastContentFocus[section]
+                // Heavy sections start at the top; the
+                // remembered row does not exist until the
+                // final mount stage, which scrolls to it then
+                // (scrolling to a missing ID here was a no-op
+                // that also fought the entry focus claim).
+                let target = (section == .appearance
+                              || section == .extras)
+                    ? nil : lastContentFocus[section]
                 DispatchQueue.main.async {
                     guard settingsAlive,
                           selectedSection == section else { return }
@@ -674,17 +784,49 @@ struct SettingsView: View {
     private static let textFieldFocusIDs: Set<String> = [
         "profiles.newProfileName", "addons.manifestField",
         "sync.traktClientID", "sync.tmdbField",
-        "extras.currentPinField", "extras.pinField"
+        "extras.currentPinField", "extras.pinField",
+        "appearance.customAccentField"
     ]
 
     @MainActor
     private func entryFocusID(_ section: SettingsSection) -> String? {
         if let remembered = lastContentFocus[section],
+           remembered.hasPrefix(section.rawValue + "."),
            !Self.textFieldFocusIDs.contains(remembered),
-           !remembered.hasSuffix(".field") {
+           !remembered.hasSuffix(".field"),
+           rememberedRowExists(remembered) {
             return remembered
         }
         return firstContentFocusID(section)
+    }
+
+    /// Conditional/disabled rows a remembered ID can point at
+    /// after their condition turned off: claiming focus on a
+    /// row that is not mounted (or is disabled) drops focus
+    /// entirely, so entry falls back to the first row.
+    @MainActor
+    private func rememberedRowExists(_ id: String) -> Bool {
+        switch id {
+        case "appearance.popup.oledIntensity":
+            return store.settings.oledExtraBlack
+        case "appearance.popup.clockPosition":
+            return store.settings.showClock
+        case "appearance.popup.dayTheme",
+             "appearance.popup.dayHour",
+             "appearance.popup.eveningTheme",
+             "appearance.popup.eveningHour":
+            return store.settings.autoThemeEnabled
+        case "appearance.row.Splash Sound":
+            return store.settings.splashEnabled
+        case "extras.popup.skipIntroMode":
+            return store.settings.skipIntroEnabled
+        case "extras.popup.skipRecapMode":
+            return store.settings.skipRecapEnabled
+        case "extras.popup.skipOutroMode":
+            return store.settings.skipOutroEnabled
+        default:
+            return true
+        }
     }
 
     /// Single focus owner: claiming one pane explicitly
@@ -705,7 +847,20 @@ struct SettingsView: View {
 
     @MainActor
     private func enterContent(_ section: SettingsSection) {
-        guard let target = entryFocusID(section) else {
+        // While a heavy section is still staging, only its
+        // first row is guaranteed mounted: claim that (it
+        // exists in stage 0), never a remembered deep row.
+        // stageHeavySection restores the remembered row once
+        // every chunk exists, if focus is still on the first.
+        let staging = (section == .appearance
+                       || section == .extras)
+            && heavyStage(for: section) < 4
+        if staging, heavyPendingFocus == nil {
+            heavyPendingFocus = entryFocusID(section)
+        }
+        guard let target = staging
+            ? firstContentFocusID(section)
+            : entryFocusID(section) else {
             // No safe first control (About / empty Add-ons):
             // focus stays on the sidebar section row.
             claimSideFocus(section)
@@ -1106,10 +1261,17 @@ struct SettingsView: View {
                      description: ("يغيّر لون المؤشر وحلقته فقط — لون النص تحت المؤشر يبقى مثل ما هو.",
                                    "Changes only the cursor and its ring — text under the cursor keeps its colour."),
                      popup: .accent)
+            if heavyStage(for: .appearance) >= 1 {
             row("لون مخصص (Hex)", "Custom Color (Hex)") {
                 HStack(spacing: 20) {
+                    // Own focus ID: row() tags the whole
+                    // control container, so the field and the
+                    // OK button shared one focus value.
                     TextField("#FFB43C", text: $customAccentHex)
                         .frame(width: 320)
+                        .focused($contentFocus,
+                                 equals: "appearance.customAccentField")
+                        .id("appearance.customAccentField")
                     Button(store.tr("OK — تطبيق اللون",
                                     "OK — Apply Color")) {
                         if Color(hex: customAccentHex) != nil {
@@ -1134,6 +1296,8 @@ struct SettingsView: View {
                                    "Real tvOS fonts, Arabic-capable first. A preview shows before you confirm."),
                      popup: .uiFont)
             }
+            }
+            if heavyStage(for: .appearance) >= 1 {
             Group {
             // Numeric text size 30-200% (item 11): focus the pill
             // and step with the remote's left/right arrows.
@@ -1215,6 +1379,8 @@ struct SettingsView: View {
                                    "Sidebar at the edge, a horizontal top bar, or no bar."),
                      popup: .navigation)
             }
+            }
+            if heavyStage(for: .appearance) >= 2 {
             Group {
             row("إظهار الساعة", "Show Clock") {
                 Toggle("", isOn: bind(\.showClock)).labelsHidden()
@@ -1266,6 +1432,7 @@ struct SettingsView: View {
                      description: ("بعد الخمول تعرض بوسترات قائمتك ببطء مع الساعة؛ أي ضغطة بالريموت تطلع منها، وما تظهر أثناء التشغيل أو داخل الإعدادات والبحث أبدًا.",
                                    "After idle time it slowly crossfades your list posters with a clock; any remote press exits, it never appears during playback, in Settings, or in Search."),
                      popup: .screensaver)
+            }
             }
         }
     }
@@ -2387,6 +2554,7 @@ struct SettingsView: View {
                         store.settings.maxStreamSizeGB),
                      popup: .maxStreamSize)
             }
+            if heavyStage(for: .extras) >= 1 {
             Group {
             Text(store.tr(
                 "زر «تشغيل ذكي» في صفحة التفاصيل يختار أفضل رابط حسب هذه التفضيلات ولغة الصوت والجودة المفضلة، ويعرض شارات توضح سبب الاختيار.",
@@ -2438,6 +2606,8 @@ struct SettingsView: View {
                     .labelsHidden()
             }
             }
+            }
+            if heavyStage(for: .extras) >= 2 {
             Group {
             popupRow("وضع تخطي الملخص", "Skip Recap Mode",
                      value: skipModeLabel(store.settings.skipRecapMode),
@@ -2493,6 +2663,8 @@ struct SettingsView: View {
 
             ratingSourcesSection(prefix: "extras")
             }
+            }
+            if heavyStage(for: .extras) >= 3 {
             Group {
             subheader("قائمتي والتنبيهات", "My List & Notifications")
             row("مزامنة قائمتي مع Trakt",
@@ -2617,6 +2789,7 @@ struct SettingsView: View {
                 "الرقم السري يُحفظ مشفّرًا (hash) في Keychain. ملف الأطفال: الخروج منه وفتح الإعدادات يحتاجان رقمًا سريًا من ملف غير أطفال، والعناوين ذات التصنيف العمري المعروف فوق الحد تُخفى (التصنيف غير المعروف يبقى ظاهرًا لأن أغلب الإضافات ما توفره). عيّن الرقم السري على ملفك أنت أولًا قبل تفعيل ملف الأطفال.",
                 "The PIN is stored hashed in the Keychain. Kids profile: leaving it and opening Settings require a PIN from a non-kids profile, and titles with a known certification above the limit are hidden (unknown certification stays visible — most add-ons omit it). Set a PIN on your own profile before enabling a kids profile."))
                 .foregroundColor(store.palette.secondaryText)
+            }
             }
         }
     }

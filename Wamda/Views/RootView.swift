@@ -59,6 +59,16 @@ extension Notification.Name {
     /// focus back to الرئيسية / the banner.
     static let wamdaResignHomeFocus =
         Notification.Name("wamda.resignHomeFocus")
+    /// A title/detail page appeared / disappeared. DetailView
+    /// posts these ITSELF, so the clock hides no matter which
+    /// navigationDestination pushed it (Root, Home's platform
+    /// page, Browse's pick page, similar titles, person
+    /// works…) — a wrapper on Root's destination alone missed
+    /// every destination registered inside a child view.
+    static let wamdaDetailPageAppeared =
+        Notification.Name("wamda.detailPageAppeared")
+    static let wamdaDetailPageDisappeared =
+        Notification.Name("wamda.detailPageDisappeared")
 }
 
 
@@ -286,7 +296,14 @@ struct RootView: View {
     @State private var homeChromeFaded = false
     @State private var crashReport: String?
     @State private var crashChecked = false
-    @State private var detailPageVisible = false
+    /// Title/detail page on screen: the clock hides there and
+    /// ONLY there. A COUNT, not a Bool: similar titles stack
+    /// a second DetailView over the first, and appear/
+    /// disappear order across the push/pop is not guaranteed
+    /// — a Bool set false by the covered page's disappear
+    /// would resurrect the clock over the page still showing.
+    @State private var detailPageCount = 0
+    private var detailPageVisible: Bool { detailPageCount > 0 }
 
     private var chromeOpacity: Double {
         section == .home && homeChromeFaded
@@ -422,9 +439,11 @@ struct RootView: View {
                 }
             }
             .navigationDestination(for: MetaPreview.self) { meta in
+                // No clock wrapper here: DetailView posts
+                // wamdaDetailPageAppeared/Disappeared itself,
+                // covering this destination AND the ones
+                // Home/Browse register internally.
                 DetailView(preview: meta)
-                    .onAppear { detailPageVisible = true }
-                    .onDisappear { detailPageVisible = false }
             }
             .navigationDestination(for: PersonRef.self) { person in
                 PersonWorksView(person: person)
@@ -554,11 +573,13 @@ struct RootView: View {
                !(store.cinemaModeActive && store.isPlaybackActive) {
                 // minuteTick read: recompute effective theme hourly
                 let _ = minuteTick
-                // Explicit side chosen by the user, independent of
-                // RTL: force LTR inside the clock container so
-                // يمين always means the physical right corner.
-                // Padding keeps the capsule clear of the profile
-                // picture / sidebar / top-bar pill (item 7).
+                // Extreme physical top-right corner (Rakan's
+                // red dot), independent of RTL: force LTR
+                // inside the clock container so يمين always
+                // means the physical right. Small safe padding
+                // only (40 top / 60 side in the top-bar style);
+                // see clockHorizontalPadding/clockTopPadding
+                // for the styles whose chrome owns that corner.
                 clockView
                     .environment(\.layoutDirection, .leftToRight)
                     .padding(.horizontal, clockHorizontalPadding)
@@ -572,6 +593,17 @@ struct RootView: View {
                                value: chromeOpacity)
                     .allowsHitTesting(false)
             }
+        }
+        // DetailView announces itself from ANY entry route;
+        // the count keeps the clock hidden while any stacked
+        // title page remains on screen.
+        .onReceive(NotificationCenter.default.publisher(
+            for: .wamdaDetailPageAppeared)) { _ in
+            detailPageCount += 1
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .wamdaDetailPageDisappeared)) { _ in
+            detailPageCount = max(0, detailPageCount - 1)
         }
         // قائمتي fly animation: above the NavigationStack so it
         // plays over pushed detail pages too; non-blocking.
@@ -853,8 +885,7 @@ struct RootView: View {
     /// the profile button where one exists (sidebar/minimal),
     /// otherwise the current section's top-bar pill item.
     private var profileFocusTarget: String {
-        store.settings.navigationStyle == .topBar
-            ? section.rawValue : "profile"
+        "profile"
     }
 
     /// The view currently holding tvOS focus, if any. Used only
@@ -884,32 +915,30 @@ struct RootView: View {
     }
 
     private var clockHorizontalPadding: CGFloat {
-        // Sidebar on the same physical side as the clock: inset
-        // past it so the capsule never sits on the profile chip.
-        guard store.settings.navigationStyle == .sidebar else {
-            // Top bar sits at the 60 margin (widened pill);
-            // minimal bar keeps the 90 margin.
-            return store.settings.navigationStyle == .topBar
-                ? 60 : 90
+        // Extreme physical right with a small safe inset:
+        // 60 from the corner in every style — except when
+        // the sidebar itself owns that corner (RTL sidebar
+        // sits on the right, profile chip at its top), where
+        // the capsule insets past the sidebar instead of
+        // covering the profile chip.
+        guard store.settings.navigationStyle == .sidebar,
+              store.settings.language.layoutDirection
+                == .rightToLeft else {
+            return 60
         }
-        // Clock is always physical right; the sidebar sits
-        // on the right only in RTL, where the capsule insets
-        // past it instead of sitting on the profile chip.
-        let sidebarOnRight =
-            store.settings.language.layoutDirection
-                == .rightToLeft
-        return sidebarOnRight ? sidebarWidth + 40 : 90
+        return sidebarWidth + 40
     }
 
     private var clockTopPadding: CGFloat {
-        // Top bar: capsule (~60 tall) centres on the 76-tall bar
-        // that starts at the 60 top margin. Sidebar: level with
-        // its 60 top inset. Minimal bar carries profile/brand
-        // across the top; the capsule drops below it (60 + 76 +
-        // 20) instead of overlapping.
+        // Extreme top: 40 in the top-bar/sidebar styles (the
+        // top bar reserves the capsule's corner, so nothing
+        // sits under it there). The minimal bar runs its
+        // icons/profile/brand across the whole top edge, so
+        // there the capsule drops below it (60 + 76 + 20)
+        // instead of overlapping them.
         switch store.settings.navigationStyle {
-        case .topBar: return 68
-        case .sidebar: return 60
+        case .topBar: return 36
+        case .sidebar: return 40
         case .none: return 156
         }
     }
@@ -941,8 +970,10 @@ struct RootView: View {
         guard !isBannerSection else { return 0 }
         switch store.settings.navigationStyle {
         case .sidebar: return 0
-        // 60 top margin + 76 bar + 32 breathing gap.
-        case .topBar, .none: return 168
+        // 36 top margin + 64 slim bar + 32 gap (topBar);
+        // minimal keeps its taller inset.
+        case .topBar: return 132
+        case .none: return 168
         }
     }
 
@@ -1063,20 +1094,23 @@ struct RootView: View {
         // and the spacers absorb any extra label width before
         // a word could ever be squeezed.
         HStack(spacing: 14) {
-            brand
-                .shadow(color: .black.opacity(0.45),
-                        radius: 10, y: 3)
+            // Model 2 (Rakan, 2026-12-23): NO logo at the
+            // far left; slim pill, profile as a separate
+            // circle right of the pill, clock far right.
             Spacer(minLength: 8)
             topPill
+            profileCircle
             Spacer(minLength: 8)
-            // Reserve the clock capsule's corner.
+            // Reserve the clock capsule's corner (capsule is
+            // ~180 wide with its ص/م suffix; a narrower
+            // reserve let it creep over the pill's spacer).
             Color.clear.frame(
-                width: store.settings.showClock ? 150 : 0,
+                width: store.settings.showClock ? 180 : 0,
                 height: 1)
         }
-        .frame(minHeight: 76)
+        .frame(minHeight: 64)
         .padding(.horizontal, 60)
-        .padding(.top, 60)
+        .padding(.top, 36)
         .environment(\.layoutDirection, .leftToRight)
         .focusSection()
     }
@@ -1091,8 +1125,8 @@ struct RootView: View {
             // Settings > Add-ons. The sidebar/minimal
             // styles keep their own addonsButton.
         }
-        .padding(.horizontal, 10)
-        .frame(minHeight: 76)
+        .padding(.horizontal, 8)
+        .frame(minHeight: 64)
         // The pill takes its full intrinsic width before the
         // spacers/wordmark/clock reserve give way, and is
         // never squeezed: labels stay complete words.
@@ -1193,7 +1227,7 @@ struct RootView: View {
     /// UI uses the full percent. Labels are fixed-size
     /// (never truncated).
     private var pillFontSize: CGFloat {
-        26 * min(max(store.settings.textScale, 0.9), 1.02)
+        24 * min(max(store.settings.textScale, 0.9), 1.02)
     }
 
     private var minimalBar: some View {
@@ -1238,6 +1272,24 @@ struct RootView: View {
         .buttonStyle(WamdaScaleFocusButtonStyle(
             scale: 1.06, glassBorder: false))
         .focused($chromeFocus, equals: "profile")
+    }
+
+    /// Separate profile circle right of the pill (model 2).
+    private var profileCircle: some View {
+        Button {
+            showProfileSwitcher = true
+        } label: {
+            ProfileAvatarView(
+                avatar: store.activeProfile.avatar, size: 56)
+                .overlay(Circle().stroke(
+                    Color.white.opacity(0.55), lineWidth: 1.5))
+                .shadow(color: .black.opacity(0.35),
+                        radius: 12, y: 4)
+        }
+        .buttonStyle(WamdaScaleFocusButtonStyle(
+            scale: 1.08, glassBorder: false))
+        .focused($chromeFocus, equals: "profile")
+        .accessibilityLabel(store.activeProfile.name)
     }
 
     private func addonsButton(showTitle: Bool) -> some View {
@@ -1640,8 +1692,8 @@ struct NavPillLabel: View {
                 .layoutPriority(1)
         }
         .foregroundColor(.white)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
         // Frosted snowy glass focus (item 8): focused item
         // gets a translucent white glass fill + bright
         // white border + glow (scale comes from the button
