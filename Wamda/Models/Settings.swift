@@ -672,6 +672,10 @@ struct CustomizationSettings: Codable, Hashable {
     var showSkipIntro: Bool = true
     var showNextEpisode: Bool = true
     var preferredQuality: QualityPreference = .auto
+    /// جودة المحتوى: global detail stream filter (0=all,1=SD..4=4K).
+    var contentQualityRank: Int = 0
+    var contentHDRFilter: String = ""
+    var contentRemuxOnly: Bool = false
     var preferredAudioLanguage: String = "ar"
     var preferredSubtitleLanguage: String = "ar"
 
@@ -874,6 +878,9 @@ struct CustomizationSettings: Codable, Hashable {
         showSkipIntro = c.tolerant(Bool.self, forKey: .showSkipIntro, default: d.showSkipIntro)
         showNextEpisode = c.tolerant(Bool.self, forKey: .showNextEpisode, default: d.showNextEpisode)
         preferredQuality = c.tolerant(QualityPreference.self, forKey: .preferredQuality, default: d.preferredQuality)
+        contentQualityRank = min(max(c.tolerant(Int.self, forKey: .contentQualityRank, default: d.contentQualityRank), 0), 4)
+        contentHDRFilter = c.tolerant(String.self, forKey: .contentHDRFilter, default: d.contentHDRFilter)
+        contentRemuxOnly = c.tolerant(Bool.self, forKey: .contentRemuxOnly, default: d.contentRemuxOnly)
         preferredAudioLanguage = c.tolerant(String.self, forKey: .preferredAudioLanguage, default: d.preferredAudioLanguage)
         preferredSubtitleLanguage = c.tolerant(String.self, forKey: .preferredSubtitleLanguage, default: d.preferredSubtitleLanguage)
         bufferSize = c.tolerant(BufferSizeChoice.self, forKey: .bufferSize, default: d.bufferSize)

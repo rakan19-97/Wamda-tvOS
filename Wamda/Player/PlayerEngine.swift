@@ -36,6 +36,7 @@ struct PlaybackRequest: Identifiable, Hashable {
     var id: String { stream.id + "|" + videoID }
     var stream: AddonStream
     var title: String
+    var subtitleLine: String = ""
     var type: String
     var videoID: String
     /// Title id (for Trakt identity + continue-watching); defaults to
@@ -817,12 +818,6 @@ struct PlayerView: View {
                 }
             }
 
-            // Pause emblem sits UNDER the chrome so the
-            // transport/tools stay visible and focusable over
-            // its black background.
-            if isPaused, durationSeconds > 0, !request.isTrailer {
-                pauseEmblem
-            }
             skipSegmentOverlay
             subtitleSyncToast
             toolsOverlay
@@ -834,6 +829,24 @@ struct PlayerView: View {
             // Remux shows remaining / ends-at in the row under
             // its glass bar; the badge remains for the native
             // (AVKit) path, which has no custom bar.
+            if engine == .native, controlsVisible,
+               !request.isTrailer {
+                VStack(alignment: .leading, spacing: 6) {
+                    Spacer()
+                    Text(request.title)
+                        .font(.system(size: 44, weight: .heavy))
+                        .foregroundColor(.white).lineLimit(1)
+                    if !request.subtitleLine.isEmpty {
+                        Text(request.subtitleLine)
+                            .font(.system(size: 24, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.85))
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 90).padding(.bottom, 210)
+                .shadow(color: .black.opacity(0.8), radius: 8, y: 2)
+                .allowsHitTesting(false)
+            }
             if engine == .native, durationSeconds > 0,
                !request.isTrailer {
                 finishTimeBadge
@@ -3498,7 +3511,20 @@ struct RemuxPlayerView: View {
     /// it. Audio / subtitles / source live in the row below
     /// the bar (belowBarRow), skip directly above it.
     private var transportBar: some View {
-        VStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
+            // Title in its own style above the time bar,
+            // episode/year/runtime under it — no synopsis.
+            Text(request.title)
+                .font(.system(size: 44, weight: .heavy))
+                .foregroundColor(.white)
+                .lineLimit(1).minimumScaleFactor(0.7)
+                .shadow(color: .black.opacity(0.8), radius: 8, y: 2)
+            if !request.subtitleLine.isEmpty {
+                Text(request.subtitleLine)
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.85))
+                    .shadow(color: .black.opacity(0.8), radius: 6, y: 1)
+            }
             HStack(spacing: 16) {
                 Text(Self.formatTime(displayTime))
                     .font(.system(size: 20, design: .monospaced))
@@ -3524,12 +3550,6 @@ struct RemuxPlayerView: View {
                         enabled: onPreviousEpisode != nil) {
                         onPreviousEpisode?()
                     }
-                }
-                transportButton(
-                    symbol: "gobackward.60", focus: 2,
-                    label: store.tr("رجوع ٦٠ ثانية",
-                                    "Back 60 seconds")) {
-                    scrub(by: -60)
                 }
                 transportButton(
                     symbol: "gobackward.10", focus: 3,
@@ -3559,12 +3579,6 @@ struct RemuxPlayerView: View {
                                     "Forward 10 seconds")) {
                     scrub(by: 10)
                 }
-                transportButton(
-                    symbol: "goforward.60", focus: 6,
-                    label: store.tr("تقديم ٦٠ ثانية",
-                                    "Forward 60 seconds")) {
-                    scrub(by: 60)
-                }
                 if request.type == "series" {
                     transportButton(
                         symbol: "forward.end.fill", focus: 7,
@@ -3583,7 +3597,6 @@ struct RemuxPlayerView: View {
         .padding(.horizontal, 26)
         .padding(.vertical, 14)
         .frame(height: PlayerChromeLayout.barHeight)
-        .frostedGlass(cornerRadius: 28)
         .opacity(store.cinemaModeActive ? 0.85 : 1)
         .environment(\.layoutDirection, .leftToRight)
     }
@@ -3628,12 +3641,13 @@ struct RemuxPlayerView: View {
 
     private func belowBarPill(_ title: String,
                               symbol: String) -> some View {
-        Label(title, systemImage: symbol)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .padding(.horizontal, 18)
-            .padding(.vertical, 9)
-            .frostedGlass(cornerRadius: 999)
+        // Transparent, icons only (approved mockup).
+        Image(systemName: symbol)
+            .font(.system(size: 30))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .shadow(color: .black.opacity(0.8), radius: 6, y: 1)
+            .accessibilityLabel(title)
     }
 
     private var audioMenu: some View {
@@ -3738,7 +3752,7 @@ struct RemuxPlayerView: View {
                     ? store.tr("المصدر", "Source")
                     : store.tr("المصدر • \(quality)",
                                "Source • \(quality)"),
-                symbol: "antenna.radiowaves.left.and.right")
+                symbol: "square.stack.3d.up.fill")
         }
         .buttonStyle(SnowyGlassFocusButtonStyle(
             cornerRadius: 999, scale: 1.06))

@@ -1253,12 +1253,15 @@ struct HomeView: View {
         }
         .onChange(of: focus) { _, newFocus in
             if let newFocus {
+                let wasChromeOwned = chromeOwnsFocus
                 chromeOwnsFocus = false
                 lastHomeFocus = newFocus
-                // Single owner: RootView resigns chrome
-                // focus now that Home holds it.
-                NotificationCenter.default.post(
-                    name: .wamdaHomeClaimedFocus, object: nil)
+                // Only resign chrome on the handoff, not every
+                // arrow: repeated posts could eat a left press.
+                if wasChromeOwned {
+                    NotificationCenter.default.post(
+                        name: .wamdaHomeClaimedFocus, object: nil)
+                }
                 updateChromeFaded(for: newFocus)
             } else {
                 scheduleFocusWatchdog()

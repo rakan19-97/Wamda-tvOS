@@ -283,6 +283,9 @@ struct RootView: View {
                 chrome
                     .opacity(chromeOpacity)
                     .allowsHitTesting(chromeOpacity > 0)
+                    // Settings owns focus alone: chrome overlay
+                    // must not compete (entry crash). Menu exits.
+                    .disabled(section == .settings)
                     .animation(.easeInOut(duration: 0.35),
                                value: chromeOpacity)
             }

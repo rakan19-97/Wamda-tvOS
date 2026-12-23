@@ -271,7 +271,6 @@ struct SettingsView: View {
                     // requestedAppSection handler). Three owners
                     // claiming in the same update is the focus
                     // contention that exited the app on entry.
-                    contentFocus = nil
                     sideFocus = target
                 } else if !didInitialSection {
                     if store.addons.isEmpty {
@@ -280,7 +279,6 @@ struct SettingsView: View {
                         // content. Otherwise Profiles.
                         selectedSection = .addons
                     }
-                    contentFocus = nil
                     sideFocus = selectedSection
                 }
                 // Later appearances (screensaver dismissed,
@@ -310,7 +308,6 @@ struct SettingsView: View {
                 store.requestedSettingsSection = nil
                 // Same single-owner rule when Add-ons is pressed
                 // while Settings is already on screen.
-                contentFocus = nil
                 sideFocus = target
             }
         }
@@ -333,18 +330,6 @@ struct SettingsView: View {
         // Remember the focused row of the current section for
         // restoration. IDs are section-prefixed, so a stale ID
         // from another section can never be recorded here.
-        .onChange(of: sideFocus) { _, focused in
-            // Single focus owner (Settings crash root cause):
-            // sideFocus and contentFocus were BOTH non-nil
-            // after entering a section — the same two-owner
-            // fight that exited the app on entry elsewhere.
-            // Whichever pane claims focus, the other resigns.
-            guard focused != nil, contentFocus != nil
-            else { return }
-            DispatchQueue.main.async {
-                if sideFocus != nil { contentFocus = nil }
-            }
-        }
         .onChange(of: activePopup) { _, popup in
             // Popup closed: restore focus to the row that
             // opened it (rating-key entry restores itself).
@@ -358,7 +343,6 @@ struct SettingsView: View {
                       target.hasPrefix(
                         selectedSection.rawValue + ".")
                 else { return }
-                sideFocus = nil
                 contentFocus = target
             }
         }
@@ -408,7 +392,6 @@ struct SettingsView: View {
                                 // the Appearance/Extras entry-crash
                                 // pattern (items 14/16). Then switch,
                                 // then the single deferred transfer.
-                                contentFocus = nil
                                 selectedSection = section
                                 enterContent(section)
                             }
@@ -526,7 +509,6 @@ struct SettingsView: View {
         // user already moved to another section meanwhile.
         DispatchQueue.main.async {
             guard selectedSection == section else { return }
-            sideFocus = nil
             contentFocus = target
         }
     }
@@ -1431,6 +1413,21 @@ struct SettingsView: View {
                 description: ("تظهر قرب نهاية الحلقة للانتقال للحلقة اللي بعدها بضغطة.",
                               "Appears near the end of an episode to jump to the next one.")) {
                 Toggle("", isOn: bind(\.showNextEpisode)).labelsHidden()
+            }
+
+            subheader("جودة المحتوى", "Content Quality")
+            popupRow("جودة المحتوى", "Content Quality",
+                     value: contentQualityLabel,
+                     description: ("فلتر الروابط الثابت لكل عمل تدخله. تقدر تغيّره يدويًا داخل صفحة العمل نفسه، والتغيير هناك يخص ذاك العمل بس وما يغيّر هذا الإعداد.",
+                                   "Fixed stream filter for every title. Change it manually on a title page; that affects only that title."),
+                     popup: .contentQuality)
+            popupRow("صورة المحتوى (HDR)", "Content Picture (HDR)",
+                     value: store.settings.contentHDRFilter.isEmpty ? store.tr("الكل", "All") : (HDRKind(rawValue: store.settings.contentHDRFilter)?.label ?? store.tr("الكل", "All")),
+                     description: ("جزء من فلتر جودة المحتوى الثابت.", "Part of the fixed content-quality filter."),
+                     popup: .contentHDR)
+            row("REMUX فقط", "REMUX Only",
+                description: ("جزء من فلتر جودة المحتوى الثابت.", "Part of the fixed content-quality filter.")) {
+                Toggle("", isOn: bind(\.contentRemuxOnly)).labelsHidden()
             }
 
             popupRow("الجودة المفضلة", "Preferred Quality",
@@ -2979,7 +2976,7 @@ enum SettingsPopup: String, Identifiable {
     case dayTheme, eveningTheme, dayHour, eveningHour, screensaver
     case trailerDelay
     case detailLayout, subtitleColor, subtitlePosition
-    case player, quality, audioLanguage, subtitleLanguage
+    case player, quality, contentQuality, contentHDR, audioLanguage, subtitleLanguage
     case buffer, audioOutput, audioCodec, subtitleFormat
     case activeProvider
     case streamSort, maxStreamSize, subtitleOffset, audioOffset
@@ -3152,6 +3149,15 @@ extension SettingsView {
         }
     }
 
+    var contentQualityLabel: String {
+        switch store.settings.contentQualityRank {
+        case 4: return "4K"
+        case 3: return "1080p"
+        case 2: return "720p"
+        case 1: return "SD"
+        default: return store.tr("الكل", "All")
+        }
+    }
     func qualityLabel(_ quality: QualityPreference) -> String {
         quality == .auto
             ? store.tr("تلقائي — الأفضل المتوفر", "Auto — best available")
@@ -3751,6 +3757,26 @@ extension SettingsView {
                             selected: store.settings.preferredQuality
                                 == quality) {
                             store.settings.preferredQuality = quality
+                        }
+                    })
+            })
+        case .contentQuality:
+            return AnyView(Group {
+                choicePopup("جودة المحتوى", "Content Quality",
+                    [(0, store.tr("الكل", "All")), (4, "4K"), (3, "1080p"), (2, "720p"), (1, "SD")].map { rank, title in
+                        SettingsChoice(title: title,
+                            selected: store.settings.contentQualityRank == rank) {
+                            store.settings.contentQualityRank = rank
+                        }
+                    })
+            })
+        case .contentHDR:
+            return AnyView(Group {
+                choicePopup("صورة المحتوى (HDR)", "Content Picture (HDR)",
+                    [("", store.tr("الكل", "All")), ("dolbyVision", "Dolby Vision"), ("hdr10Plus", "HDR10+"), ("hdr10", "HDR10"), ("hlg", "HLG")].map { raw, title in
+                        SettingsChoice(title: title,
+                            selected: store.settings.contentHDRFilter == raw) {
+                            store.settings.contentHDRFilter = raw
                         }
                     })
             })

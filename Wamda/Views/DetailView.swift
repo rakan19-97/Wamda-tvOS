@@ -531,28 +531,14 @@ struct DetailView: View {
     // Settings and is written back on change below.
 
     private func loadGlobalFilters() {
-        let defaults = UserDefaults.standard
-        let quality = defaults.integer(
-            forKey: "wamda.detailQualityFilter")
-        qualityFilter = (1...4).contains(quality) ? quality : nil
-        hdrFilter = defaults.string(
-            forKey: "wamda.detailHDRFilter")
-            .flatMap(HDRKind.init(rawValue:))
-        remuxOnlyFilter = defaults.bool(
-            forKey: "wamda.detailRemuxOnly")
+        // Global default from Settings > جودة المحتوى; chips
+        // below are a per-title override for this page only.
+        let rank = store.settings.contentQualityRank
+        qualityFilter = (1...4).contains(rank) ? rank : nil
+        hdrFilter = HDRKind(rawValue: store.settings.contentHDRFilter)
+        remuxOnlyFilter = store.settings.contentRemuxOnly
     }
-
-    private func saveGlobalFilters() {
-        let defaults = UserDefaults.standard
-        defaults.set(qualityFilter ?? 0,
-                     forKey: "wamda.detailQualityFilter")
-        if let hdrFilter {
-            defaults.set(hdrFilter.rawValue,
-                         forKey: "wamda.detailHDRFilter")
-        } else {
-            defaults.removeObject(
-                forKey: "wamda.detailHDRFilter")
-        }
+    private func saveGlobalFilters() { /* per-title only */ }
         defaults.set(remuxOnlyFilter,
                      forKey: "wamda.detailRemuxOnly")
     }
@@ -2497,6 +2483,20 @@ struct DetailView: View {
                 .subtitleLanguage
             ?? store.settings.preferredSubtitleLanguage
         let title = meta.name
+        let subtitleLine: String = {
+            var parts: [String] = []
+            if let episode, let season = episode.season,
+               let number = episode.episodeNumber {
+                parts.append("S\(season)E\(number)")
+            }
+            if let year = meta.displayYear, !year.isEmpty {
+                parts.append(year)
+            }
+            if let runtimeMinutes = parsedRuntimeMinutes {
+                parts.append("\(runtimeMinutes) min")
+            }
+            return parts.joined(separator: " • ")
+        }()
         let poster = meta.poster
         let genres = meta.genres ?? []
         let hasNext = nextVideo != nil
@@ -2553,6 +2553,7 @@ struct DetailView: View {
                 playback = PlaybackRequest(
                     stream: ready,
                     title: title,
+                    subtitleLine: subtitleLine,
                     type: preview.type,
                     videoID: videoID,
                     metaID: preview.id,
