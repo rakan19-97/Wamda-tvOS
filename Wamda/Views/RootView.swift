@@ -61,6 +61,83 @@ extension Notification.Name {
         Notification.Name("wamda.resignHomeFocus")
 }
 
+
+/// In-app crash breadcrumbs (2026-12-23, Rakan's request):
+/// the last steps before an abnormal exit are persisted
+/// synchronously (tiny UserDefaults keys, flushed with
+/// synchronize() so they survive a crash) and shown in an
+/// alert on the next launch. A clean background/exit clears
+/// the running flag, so the alert only appears after a real
+/// crash/kill while active. This replaces guessing at the
+/// Settings/Add-ons exit: the final step names where it died.
+enum CrashBreadcrumb {
+    private static let runningKey = "wamda.crash.running"
+    private static let stepsKey = "wamda.crash.steps"
+    private static let versionKey = "wamda.crash.version"
+
+    /// Call once at launch. Returns the previous run's steps
+    /// if it ended abnormally, then starts a fresh trail.
+    static func beginLaunch() -> String? {
+        let defaults = UserDefaults.standard
+        var report: String?
+        if defaults.bool(forKey: runningKey),
+           let steps = defaults.stringArray(forKey: stepsKey),
+           !steps.isEmpty {
+            let version = defaults.string(forKey: versionKey)
+                ?? "?"
+            report = "النسخة: " + version + "\n"
+                + steps.joined(separator: "\n")
+        }
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"]
+            as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        defaults.set(short + " (" + build + ")",
+                     forKey: versionKey)
+        defaults.set(true, forKey: runningKey)
+        defaults.set([stamp() + " launch"], forKey: stepsKey)
+        defaults.synchronize()
+        NSSetUncaughtExceptionHandler { exception in
+            CrashBreadcrumb.mark(
+                "EXCEPTION " + exception.name.rawValue
+                + " " + (exception.reason ?? ""))
+        }
+        return report
+    }
+
+    static func mark(_ step: String) {
+        let defaults = UserDefaults.standard
+        var steps = defaults.stringArray(forKey: stepsKey)
+            ?? []
+        steps.append(stamp() + " " + step)
+        if steps.count > 14 {
+            steps.removeFirst(steps.count - 14)
+        }
+        defaults.set(steps, forKey: stepsKey)
+        defaults.synchronize()
+    }
+
+    /// Normal background/exit: not a crash, don't report.
+    static func markCleanExit() {
+        let defaults = UserDefaults.standard
+        defaults.set(false, forKey: runningKey)
+        defaults.synchronize()
+    }
+
+    /// Foreground again after a clean background.
+    static func markActive() {
+        let defaults = UserDefaults.standard
+        defaults.set(true, forKey: runningKey)
+        defaults.synchronize()
+    }
+
+    private static func stamp() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from: Date())
+    }
+}
+
 /// The ONE focus treatment in the chrome and on Home:
 /// frosted snowy glass blended with the theme accent — a
 /// glass border whose lower edge carries the accent, a
@@ -207,6 +284,8 @@ struct RootView: View {
     /// its scroll offset / focused row; the sidebar style
     /// reserves its own inset and never fades.
     @State private var homeChromeFaded = false
+    @State private var crashReport: String?
+    @State private var crashChecked = false
 
     private var chromeOpacity: Double {
         section == .home && homeChromeFaded
@@ -411,6 +490,30 @@ struct RootView: View {
         // fully visible), so arrows can never wander into
         // Home/nav behind the overlay.
         .disabled(showLaunchProfilePicker)
+        .onAppear {
+            if !crashChecked {
+                crashChecked = true
+                crashReport = CrashBreadcrumb.beginLaunch()
+            }
+        }
+        .onChange(of: section) { _, newSection in
+            CrashBreadcrumb.mark("section:" + newSection.rawValue)
+        }
+        .alert(store.tr("خرج التطبيق فجأة آخر مرة",
+                        "The app exited suddenly last time"),
+               isPresented: Binding(
+                get: {
+                    crashReport != nil
+                        && (!store.settings.splashEnabled
+                            || splashDone)
+                },
+                set: { if !$0 { crashReport = nil } })) {
+            Button(store.tr("حسنًا", "OK"), role: .cancel) {
+                crashReport = nil
+            }
+        } message: {
+            Text(crashReport ?? "")
+        }
         .overlay(alignment: clockAlignment) {
             if store.settings.showClock,
                !(store.cinemaModeActive && store.isPlaybackActive) {
@@ -980,6 +1083,7 @@ struct RootView: View {
             // appear; a still-set chromeFocus fought that
             // claim (two non-nil FocusStates, focus snaps
             // back). Resign chrome focus first.
+            CrashBreadcrumb.mark("press:" + item.rawValue)
             if item == .settings { chromeFocus = nil }
             section = item
         } label: {
@@ -1064,6 +1168,7 @@ struct RootView: View {
 
     private func addonsButton(showTitle: Bool) -> some View {
         Button {
+            CrashBreadcrumb.mark("press:addons")
             store.requestedSettingsSection = "addons"
             chromeFocus = nil
             section = .settings
@@ -1086,6 +1191,7 @@ struct RootView: View {
     private func navButton(_ item: AppSection, showTitle: Bool,
                            compact: Bool = false) -> some View {
         Button {
+            CrashBreadcrumb.mark("press:" + item.rawValue)
             if item == .settings { chromeFocus = nil }
             section = item
         } label: {
@@ -1814,6 +1920,7 @@ struct CatalogTypeView: View {
 
     private var addonsButton: some View {
         Button {
+            CrashBreadcrumb.mark("press:addons-home")
             store.requestedSettingsSection = "addons"
             store.requestedAppSection = "settings"
         } label: {

@@ -637,6 +637,7 @@ struct DetailView: View {
             await store.trakt.pullSync()
         }
         .onAppear {
+            CrashBreadcrumb.mark("detail:appear")
             // Land focus on Play once the hierarchy exists
             // (first appearance only, so returning from the
             // player does not yank focus back).

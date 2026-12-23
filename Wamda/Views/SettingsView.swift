@@ -252,6 +252,7 @@ struct SettingsView: View {
             popupView(popup)
         }
         .onAppear {
+            CrashBreadcrumb.mark("settings:appear")
             // Deferred: mutating state (incl. the store's
             // @Published request) synchronously inside onAppear
             // publishes during the view/focus update that the
@@ -470,6 +471,7 @@ struct SettingsView: View {
             }
             .focusSection()
             .onChange(of: selectedSection) { _, section in
+                CrashBreadcrumb.mark("settings:" + section.rawValue)
                 // Restore the remembered row's scroll position,
                 // or start a first visit at the top. Async so
                 // the new section's rows exist before scrolling;
