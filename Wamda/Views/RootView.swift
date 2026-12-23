@@ -96,7 +96,9 @@ enum CrashBreadcrumb {
             let version = defaults.string(forKey: versionKey)
                 ?? "?"
             report = "النسخة: " + version + "\n"
-                + steps.joined(separator: "\n")
+                + // Newest first, short list: the alert truncates
+                // long text and hid the last step before the exit.
+                steps.suffix(6).reversed().joined(separator: "\n")
         }
         let info = Bundle.main.infoDictionary
         let short = info?["CFBundleShortVersionString"]
@@ -124,6 +126,8 @@ enum CrashBreadcrumb {
     /// lose the last stage mark(s); press/section marks --
     /// the ones that name where the user was -- still sync.
     static func mark(_ step: String, sync: Bool = true) {
+        // Diagnostic build: always flush so no stage is lost.
+        let sync = true
         let defaults = UserDefaults.standard
         var steps = defaults.stringArray(forKey: stepsKey)
             ?? []

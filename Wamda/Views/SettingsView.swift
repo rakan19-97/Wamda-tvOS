@@ -1029,8 +1029,8 @@ struct SettingsView: View {
     }
 
     @MainActor
-    private func sectionTitle(_ arabic: String, _ english: String) -> some View {
-        HStack(spacing: 16) {
+    private func sectionTitle(_ arabic: String, _ english: String) -> AnyView {
+        return AnyView(HStack(spacing: 16) {
             RoundedRectangle(cornerRadius: 4)
                 .fill(Color.white)
                 .frame(width: 8,
@@ -1041,7 +1041,7 @@ struct SettingsView: View {
                 .foregroundColor(store.palette.primaryText)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.bottom, 4)
+        .padding(.bottom, 4))
     }
 
     /// One setting row card: label (+ optional description) on
@@ -1057,10 +1057,10 @@ struct SettingsView: View {
     private func row<Content: View>(_ arabic: String, _ english: String,
                                     description: (String, String)? = nil,
                                     focusID: String? = nil,
-                                    @ViewBuilder content: @MainActor () -> Content) -> some View {
+                                    @ViewBuilder content: @MainActor () -> Content) -> AnyView {
         let resolvedFocusID = focusID
             ?? "\(selectedSection.rawValue).row.\(english)"
-        return HStack(alignment: .center, spacing: 28) {
+        return AnyView(HStack(alignment: .center, spacing: 28) {
             VStack(alignment: .leading, spacing: 6) {
                 Text(store.tr(arabic, english))
                     .font(scaledFont(SettingsMetrics.labelSize,
@@ -1083,27 +1083,27 @@ struct SettingsView: View {
         .frame(minHeight: SettingsMetrics.rowMinHeight)
         .modifier(initialCard(
             cornerRadius: SettingsMetrics.cardRadius))
-        .id(resolvedFocusID)
+        .id(resolvedFocusID))
     }
 
     /// Description paragraph that always wraps fully (no clipping).
     @MainActor
-    private func note(_ arabic: String, _ english: String) -> some View {
-        Text(store.tr(arabic, english))
+    private func note(_ arabic: String, _ english: String) -> AnyView {
+        return AnyView(Text(store.tr(arabic, english))
             .foregroundColor(store.palette.secondaryText)
             .font(scaledFont(SettingsMetrics.bodySize))
             .lineSpacing(4)
             .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading))
     }
 
     @MainActor
-    private func subheader(_ arabic: String, _ english: String) -> some View {
-        Text(store.tr(arabic, english))
+    private func subheader(_ arabic: String, _ english: String) -> AnyView {
+        return AnyView(Text(store.tr(arabic, english))
             .font(scaledFont(31, weight: .bold))
             .foregroundColor(store.palette.primaryText)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.top, 14)
+            .padding(.top, 14))
     }
 
     /// Row whose value button opens a small popup with the choices
@@ -1115,7 +1115,7 @@ struct SettingsView: View {
                           value: String,
                           description: (String, String)? = nil,
                           popup: SettingsPopup,
-                          isDisabled: Bool = false) -> some View {
+                          isDisabled: Bool = false) -> AnyView {
         let focusID = "\(selectedSection.rawValue).popup.\(popup.rawValue)"
         return row(arabic, english, description: description,
                    focusID: focusID) {
@@ -1304,7 +1304,7 @@ struct SettingsView: View {
     @MainActor
     private var appearanceSection: some View {
         VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
-            Group {
+            SettingsDeferred {
             sectionTitle("المظهر واللغة", "Appearance & Language")
             note("اضغط أي إعداد وتفتح نافذة صغيرة بالاختيارات — القيمة الحالية مكتوبة على الصف نفسه.",
                  "Select any setting and a small popup opens with the choices — the current value is shown on the row.")
@@ -1363,7 +1363,7 @@ struct SettingsView: View {
             }
             }
             if heavyStage(for: .appearance) >= 1 {
-            Group {
+            SettingsDeferred {
             // Numeric text size 30-200% (item 11): focus the pill
             // and step with the remote's left/right arrows.
             row("حجم النص", "Text Size",
@@ -1446,7 +1446,7 @@ struct SettingsView: View {
             }
             }
             if heavyStage(for: .appearance) >= 2 {
-            Group {
+            SettingsDeferred {
             row("إظهار الساعة", "Show Clock") {
                 Toggle("", isOn: bind(\.showClock)).labelsHidden()
             }
@@ -1509,7 +1509,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             // Group chunks: ViewBuilder buildBlock caps at 10
             // children; grouping also bounds type-check time.
-            Group {
+            SettingsDeferred {
             sectionTitle("التخطيط والملصقات", "Layout & Posters")
 
             note("اضغط أي خيار وتفتح نافذة صغيرة بالاختيارات — بدون تمدد داخل الصفحة.",
@@ -1547,7 +1547,7 @@ struct SettingsView: View {
                     .labelsHidden()
             }
             }
-            Group {
+            SettingsDeferred {
             row("إظهار اسم المحتوى تحت البوستر", "Show Title Under Poster",
                 description: ("مغلق افتراضيًا لبوسترات نظيفة. فعّله إذا تبي اسم الفيلم أو المسلسل مكتوبًا تحت كل بوستر.",
                               "Off by default for clean posters. Turn on to show each title under its poster.")) {
@@ -1834,7 +1834,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             // Group chunks: ViewBuilder buildBlock caps at 10
             // children; grouping also bounds type-check time.
-            Group {
+            SettingsDeferred {
             sectionTitle("المشغّل", "Player")
             note("هنا تتحكم كيف تُشغَّل الروابط: أي مشغّل، أي جودة ولغة، وكيف يتعامل التطبيق مع ملفات الريمكس الثقيلة 4K والصوت والترجمة. كل خيار مشروح تحت اسمه.",
                  "Control how streams play: which player, quality and languages, and how heavy 4K remux files, audio and subtitles are handled. Every option is explained under its name.")
@@ -1891,7 +1891,7 @@ struct SettingsView: View {
                      popup: .quality)
 
             }
-            Group {
+            SettingsDeferred {
             popupRow("لغة الصوت المفضلة", "Preferred Audio",
                      value: languageCodeLabel(
                         store.settings.preferredAudioLanguage),
@@ -1925,7 +1925,7 @@ struct SettingsView: View {
                      popup: .audioOutput)
 
             }
-            Group {
+            SettingsDeferred {
             row("رفع صوت الحوار", "Dialogue Boost",
                 description: ("يرفع قناة الحوار عشان الكلام يوضح على سماعات التلفزيون.",
                               "Lifts the dialogue channel so speech is clear on TV speakers.")) {
@@ -1965,7 +1965,7 @@ struct SettingsView: View {
             }
 
             }
-            Group {
+            SettingsDeferred {
             Text(store.tr(
                 "نصيحة شبكة: للريمكس فوق 80 Mbps وصّل Apple TV بسلك Ethernet. الواي فاي ممكن يقطّع مع ذروات الملف حتى لو السرعة الاسمية عالية. شاشة LG C2 لا تدعم HDR10+، فملفات HDR10+ بتشتغل بطبقة HDR10 الأساسية.",
                 "Network tip: for remux above 80 Mbps, wire the Apple TV with Ethernet. Wi-Fi can stutter on bitrate spikes even at high nominal speeds. The LG C2 has no HDR10+, so HDR10+ files play their HDR10 base layer."))
@@ -2364,7 +2364,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             // Group chunks: ViewBuilder buildBlock caps at 10
             // children; grouping also bounds type-check time.
-            Group {
+            SettingsDeferred {
             sectionTitle("المزامنة", "Sync")
 
             Text(store.tr(
@@ -2409,7 +2409,7 @@ struct SettingsView: View {
                 Toggle("", isOn: bind(\.traktSyncEnabled)).labelsHidden()
             }
             }
-            Group {
+            SettingsDeferred {
             Text(store.tr(
                 "عشان يرتبط سجل التقدّم والمشاهدة بين Wamda وInfuse: ١) فعّل نفس حساب Trakt داخل Infuse (الإعدادات ← Trakt) — المزامنة باتجاهين في Infuse تحتاج Infuse Pro، والمجاني يرسل لـ Trakt. ٢) سوِّ تطبيق API خاص فيك على trakt.tv/oauth/applications وحط رابط إعادة التوجيه urn:ietf:wg:oauth:2.0:oob. ٣) الصق Client ID فقط هنا واضغط ربط، ثم أدخل الرمز اللي يظهر على صفحة التفعيل — ما تحتاج Client Secret (Trakt ألغاه لتسجيل الدخول لصالح PKCE، والتطبيقات الجديدة ممكن ما يجيها سر أصلًا). المطابقة تعتمد على معرّفات IMDb/TMDB؛ العناوين بدونها تتخطى المزامنة.",
                 "To bridge progress and watched history between Wamda and Infuse: 1) Enable the same Trakt account inside Infuse (Settings > Trakt) — two-way sync in Infuse needs Infuse Pro; free sends to Trakt. 2) Create your own API app at trakt.tv/oauth/applications with redirect urn:ietf:wg:oauth:2.0:oob. 3) Paste only its Client ID here, tap Connect, then enter the shown code on the activation page — no Client Secret needed (Trakt deprecated it for sign-in in favour of PKCE; new apps may not receive one at all). Matching depends on IMDb/TMDB ids; titles without them skip sync."))
@@ -2502,7 +2502,7 @@ struct SettingsView: View {
             }
 
             }
-            Group {
+            SettingsDeferred {
             row("مزامنة TMDB", "TMDB Sync") {
                 Toggle("", isOn: bind(\.tmdbSyncEnabled)).labelsHidden()
             }
@@ -2597,7 +2597,7 @@ struct SettingsView: View {
         LazyVStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             // Group chunks: ViewBuilder buildBlock caps at 10
             // children; grouping also bounds type-check time.
-            Group {
+            SettingsDeferred {
             sectionTitle("إضافات مميزة", "Extras")
             note("ميزات اختيارية داخل Wamda نفسها — مو إضافات محتوى. اضغط أي إعداد لعرض اختياراته، وفعّل اللي يناسبك وخلّ الباقي.",
                  "Optional built-in Wamda features — not content add-ons. Select any setting to see its choices; enable what suits you.")
@@ -2620,7 +2620,7 @@ struct SettingsView: View {
                      popup: .maxStreamSize)
             }
             if heavyStage(for: .extras) >= 1 {
-            Group {
+            SettingsDeferred {
             Text(store.tr(
                 "زر «تشغيل ذكي» في صفحة التفاصيل يختار أفضل رابط حسب هذه التفضيلات ولغة الصوت والجودة المفضلة، ويعرض شارات توضح سبب الاختيار.",
                 "Smart Play on the detail page picks the best stream by these preferences plus preferred audio language and quality, with badges explaining the pick."))
@@ -2647,7 +2647,7 @@ struct SettingsView: View {
                      value: speedLabel(store.settings.defaultPlaybackSpeed),
                      popup: .playbackSpeed)
             }
-            Group {
+            SettingsDeferred {
             subheader("وضع السينما وتخطي المقدمة والملخص والنهاية",
                          "Cinema Mode & Skip Intro/Recap/Outro")
             row("وضع السينما عند التشغيل", "Cinema Mode on Playback") {
@@ -2673,7 +2673,7 @@ struct SettingsView: View {
             }
             }
             if heavyStage(for: .extras) >= 2 {
-            Group {
+            SettingsDeferred {
             popupRow("وضع تخطي الملخص", "Skip Recap Mode",
                      value: skipModeLabel(store.settings.skipRecapMode),
                      popup: .skipRecapMode,
@@ -2703,7 +2703,7 @@ struct SettingsView: View {
                         allowNone: true),
                      popup: .autoMinQuality)
             }
-            Group {
+            SettingsDeferred {
             popupRow("أقصى جودة", "Maximum Quality",
                      value: qualityRankLabel(
                         store.settings.autoMaxQualityRank,
@@ -2730,7 +2730,7 @@ struct SettingsView: View {
             }
             }
             if heavyStage(for: .extras) >= 3 {
-            Group {
+            SettingsDeferred {
             subheader("قائمتي والتنبيهات", "My List & Notifications")
             row("مزامنة قائمتي مع Trakt",
                 "Sync My List with Trakt") {
@@ -2774,7 +2774,7 @@ struct SettingsView: View {
             subheader("الرقم السري ووضع الأطفال",
                          "PIN & Kids Mode")
             }
-            Group {
+            SettingsDeferred {
             // Changing/removing an existing PIN requires the
             // current one (anyone in an unlocked Settings
             // could silently replace/remove it before), with
@@ -5105,4 +5105,16 @@ private extension View {
             self
         }
     }
+}
+
+/// Builds its content in its own body pass and type-erases it, so
+/// the parent section keeps a small stack frame and a shallow type.
+private struct SettingsDeferred: View {
+    private let content: @MainActor () -> AnyView
+
+    init<Content: View>(@ViewBuilder _ content: @escaping @MainActor () -> Content) {
+        self.content = { AnyView(content()) }
+    }
+
+    var body: some View { content() }
 }

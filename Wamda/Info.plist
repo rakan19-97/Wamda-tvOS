@@ -64,9 +64,11 @@
 	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
-		<!-- Personal sideloaded build: user-imported add-ons and their
-		     streams may be served over plain HTTP. See SPEC.md. -->
-		<key>NSAllowsArbitraryLoads</key>
+		<!-- Plain HTTP only for AVFoundation media and the local
+		     network; other requests require HTTPS. -->
+		<key>NSAllowsArbitraryLoadsForMedia</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
 </dict>
