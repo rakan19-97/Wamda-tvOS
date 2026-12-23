@@ -175,7 +175,7 @@
 			name = "Sync Top Shelf Version";
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "# WamdaTopShelf/Info.plist carries literal 1.0/1 (GENERATE_INFOPLIST_FILE=NO), so the extension shipped a stale version while the app moved on. Stamp the built appex with this target's MARKETING_VERSION/CURRENT_PROJECT_VERSION, which are kept in sync with the app target (0.2.8/30). Codemagic packaging verifies the result and fails on mismatch.\nPLIST=\"$BUILT_PRODUCTS_DIR/$INFOPLIST_PATH\"\nif [ -f \"$PLIST\" ]; then\n  /usr/libexec/PlistBuddy -c \"Set :CFBundleShortVersionString $MARKETING_VERSION\" \"$PLIST\"\n  /usr/libexec/PlistBuddy -c \"Set :CFBundleVersion $CURRENT_PROJECT_VERSION\" \"$PLIST\"\n  echo \"Top Shelf version synced: $MARKETING_VERSION ($CURRENT_PROJECT_VERSION)\"\nelse\n  echo \"warning: Top Shelf Info.plist not found at $PLIST; version not synced\" >&2\nfi\n";
+			shellScript = "# WamdaTopShelf/Info.plist carries literal 1.0/1 (GENERATE_INFOPLIST_FILE=NO), so the extension shipped a stale version while the app moved on. Stamp the built appex with this target's MARKETING_VERSION/CURRENT_PROJECT_VERSION, which are kept in sync with the app target (0.2.8/31). Codemagic packaging verifies the result and fails on mismatch.\nPLIST=\"$BUILT_PRODUCTS_DIR/$INFOPLIST_PATH\"\nif [ -f \"$PLIST\" ]; then\n  /usr/libexec/PlistBuddy -c \"Set :CFBundleShortVersionString $MARKETING_VERSION\" \"$PLIST\"\n  /usr/libexec/PlistBuddy -c \"Set :CFBundleVersion $CURRENT_PROJECT_VERSION\" \"$PLIST\"\n  echo \"Top Shelf version synced: $MARKETING_VERSION ($CURRENT_PROJECT_VERSION)\"\nelse\n  echo \"warning: Top Shelf Info.plist not found at $PLIST; version not synced\" >&2\nfi\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -341,7 +341,7 @@
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				CODE_SIGN_ENTITLEMENTS = Wamda/Wamda.entitlements;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 30;
+				CURRENT_PROJECT_VERSION = 31;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Wamda/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -362,7 +362,7 @@
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				CODE_SIGN_ENTITLEMENTS = Wamda/Wamda.entitlements;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 30;
+				CURRENT_PROJECT_VERSION = 31;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Wamda/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -380,7 +380,7 @@
 		BB0000000000000000000033 = {isa = XCBuildConfiguration; buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = WamdaTopShelf/WamdaTopShelf.entitlements;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 30;
+				CURRENT_PROJECT_VERSION = 31;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WamdaTopShelf/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -399,7 +399,7 @@
 		BB0000000000000000000034 = {isa = XCBuildConfiguration; buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = WamdaTopShelf/WamdaTopShelf.entitlements;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 30;
+				CURRENT_PROJECT_VERSION = 31;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WamdaTopShelf/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (

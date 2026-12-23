@@ -2906,7 +2906,7 @@ struct DetailView: View {
         // actually starts (below): remembering before Debrid
         // resolution / Infuse handoff poisoned the memory with
         // servers that never played.
-        func rememberAfterSuccess() {
+        @MainActor func rememberAfterSuccess() {
             // Key memory by add-on IDENTITY (manifest URL),
             // not display name: two same-named add-on configs
             // shared one memory and restored each other's
@@ -2920,7 +2920,7 @@ struct DetailView: View {
         }
         playTask?.cancel()
         playTask = Task { @MainActor in
-            func stillCurrent() -> Bool {
+            @MainActor func stillCurrent() -> Bool {
                 // Hoisted out of the && autoclosure, which is
                 // nonisolated and cannot touch the @MainActor
                 // store (compile error in Swift 6 mode).
@@ -3432,7 +3432,7 @@ struct DetailView: View {
         detailGeneration += 1
         let generation = detailGeneration
         let profileID = store.activeProfileID
-        func stillCurrent() -> Bool {
+        @MainActor func stillCurrent() -> Bool {
             generation == detailGeneration
                 && profileID == store.activeProfileID
                 && !Task.isCancelled
@@ -3516,7 +3516,7 @@ struct DetailView: View {
         streamsGeneration += 1
         let generation = streamsGeneration
         let profileID = store.activeProfileID
-        func stillCurrent(_ requestedID: String) -> Bool {
+        @MainActor func stillCurrent(_ requestedID: String) -> Bool {
             generation == streamsGeneration
                 && profileID == store.activeProfileID
                 && streamRequestID == requestedID
