@@ -920,7 +920,7 @@ final class TraktService: ObservableObject {
         }
         var body = identity.scrobbleBody
         body["progress"] = min(max(progressPercent, 0), 100)
-        body["app_version"] = Bundle.main.infoDictionary[
+        body["app_version"] = Bundle.main.infoDictionary?[
             "CFBundleShortVersionString"] as? String ?? "1.0"
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"

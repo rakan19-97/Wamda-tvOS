@@ -1533,9 +1533,10 @@ struct PlayerView: View {
                 subtitleSelectionNonce += 1
                 // Both halves required: the file loads AND the
                 // engine made exactly that track active.
-                success = await verifySubtitleFile(external)
-                    && await waitForActiveSubtitle(
-                        matching: external.trackName)
+                let fileOK = await verifySubtitleFile(external)
+                let activeOK = await waitForActiveSubtitle(
+                    matching: external.trackName)
+                success = fileOK && activeOK
             } else {
                 // Embedded only: wait briefly for the track
                 // list, pick a preferred-language track, and

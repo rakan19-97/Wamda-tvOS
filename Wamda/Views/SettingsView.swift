@@ -197,6 +197,7 @@ struct SettingsView: View {
             // parent switches to their own profile first
             // (allowed: no PIN exists to challenge with) and
             // sets a PIN there.
+            Group {
             if store.anyPINSet
                 || store.profiles.count <= 1 {
                 Button(store.tr("فتح بالرقم السري",
@@ -210,6 +211,7 @@ struct SettingsView: View {
                     "Switch to \(parent.name) and set a PIN first")) {
                     store.requestSwitchProfile(to: parent.id)
                 }
+            }
             }
             .font(scaledFont(SettingsMetrics.labelSize,
                              weight: .semibold))
