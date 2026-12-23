@@ -429,11 +429,11 @@ private enum RealDebrid {
             else { return nil }
             return selectedIndex
         }
-        var linkIndex: Int? = nil
+        var chosenLinkIndex: Int? = nil
         if let fileIdx, orderedFiles.indices.contains(fileIdx) {
-            linkIndex = linkIndex(forFilePosition: fileIdx)
+            chosenLinkIndex = linkIndex(forFilePosition: fileIdx)
         }
-        if linkIndex == nil {
+        if chosenLinkIndex == nil {
             // Fallback: largest selected VIDEO file (the old
             // largest-anything pick could land on a sample or
             // an archive); largest selected file of any kind
@@ -452,15 +452,15 @@ private enum RealDebrid {
                     < (DebridService.doubleValue(
                         orderedFiles[$1]["bytes"]) ?? 0)
             }) {
-                linkIndex = linkIndex(forFilePosition: largest)
+                chosenLinkIndex = linkIndex(forFilePosition: largest)
             }
         }
-        guard let linkIndex else {
+        guard let chosenLinkIndex else {
             throw DebridError.notCached("لا توجد روابط جاهزة")
         }
         let unrestricted = try await DebridService.request(
             "\(base)/unrestrict/link", method: "POST", bearer: key,
-            form: ["link": links[linkIndex]], provider: .realDebrid)
+            form: ["link": links[chosenLinkIndex]], provider: .realDebrid)
         guard let download = unrestricted["download"] as? String,
               let url = URL(string: download) else {
             throw DebridError.server(
