@@ -3515,23 +3515,19 @@ struct RemuxPlayerView: View {
         options.audioDelaySeconds = Double(min(max(audioOffsetMs, -5000), 5000)) / 1000
 
         // Deep forward buffer for 55–110+ Mbps remux spikes.
-        if store.cinemaModeActive {
-            // Cinema preset: deepest buffer regardless of setting.
-            options.forwardBufferSegments =
-                BufferSizeChoice.maximum.forwardBufferSegments
-            options.sessionCacheByteBudget =
-                Int(BufferSizeChoice.maximum.sessionCacheByteBudget)
-        } else {
-            options.forwardBufferSegments = settings.bufferSize.forwardBufferSegments
-            options.sessionCacheByteBudget = Int(settings.bufferSize.sessionCacheByteBudget)
-        }
         // Caps: maximum preset (75 segments / 4 GB) can starve
         // tvOS storage/memory on long remuxes; bound both and
-        // do not retain the session cache after stop.
+        // do not retain the session cache after stop. Computed
+        // in locals first: the LoadOptions fields are optional,
+        // so reading them back into min/max does not type-check.
+        let bufferChoice = store.cinemaModeActive
+            ? BufferSizeChoice.maximum
+            : settings.bufferSize
         options.forwardBufferSegments = min(
-            max(options.forwardBufferSegments, 5), 45)
+            max(bufferChoice.forwardBufferSegments, 5), 45)
         options.sessionCacheByteBudget = min(
-            max(options.sessionCacheByteBudget, 64 * 1024 * 1024),
+            max(Int(bufferChoice.sessionCacheByteBudget),
+                64 * 1024 * 1024),
             2 * 1024 * 1024 * 1024)
         options.retainsSessionCacheAfterStop = false
 

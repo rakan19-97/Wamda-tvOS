@@ -2921,8 +2921,14 @@ struct DetailView: View {
         playTask?.cancel()
         playTask = Task { @MainActor in
             func stillCurrent() -> Bool {
-                generation == playGeneration
-                    && profileID == store.activeProfileID
+                // Hoisted out of the && autoclosure, which is
+                // nonisolated and cannot touch the @MainActor
+                // store (compile error in Swift 6 mode).
+                let generationCurrent =
+                    generation == playGeneration
+                let profileCurrent =
+                    profileID == store.activeProfileID
+                return generationCurrent && profileCurrent
                     && !Task.isCancelled
             }
             guard let ready = await debridResolved(

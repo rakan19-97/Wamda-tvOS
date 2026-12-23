@@ -950,7 +950,7 @@ struct SearchView: View {
     private func genreLabel(_ canonical: String,
                             sample: String) -> String {
         let arabic = store.settings.language == .arabic
-        if let pair = genreLabels[canonical] {
+        if let pair = Self.genreLabels[canonical] {
             return arabic ? pair.0 : pair.1
         }
         return sample

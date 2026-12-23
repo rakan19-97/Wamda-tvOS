@@ -17,7 +17,7 @@ extension Array where Element == MetaPreview {
         limit: Int = 60) -> [MetaPreview] {
         var seen = Set<String>()
         var result: [MetaPreview] = []
-        result.reserveCapacity(min(count, limit))
+        result.reserveCapacity(Swift.min(count, limit))
         for item in self
         where seen.insert(item.typeScopedID).inserted {
             result.append(item)
