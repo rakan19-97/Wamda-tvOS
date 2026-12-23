@@ -101,6 +101,7 @@ struct SettingsView: View {
     @FocusState private var contentFocus: String?
     /// Two-step import guard: first press arms, second confirms.
     @State private var importArmed = false
+    @State private var mounted = false
 
     /// Trakt engine, owned by AppStore (which created the shared
     /// instance on the main actor at launch). Read lazily here --
@@ -146,7 +147,15 @@ struct SettingsView: View {
 
     var body: some View {
         Group {
-            if store.activeProfile.isKidsProfile
+            if !mounted {
+                // Lightweight first frame: mounting the full
+                // 4500-line two-pane tree in the same update
+                // as Home teardown/chrome disable exited the
+                // app before Settings ever appeared.
+                Color.clear
+                    .frame(maxWidth: .infinity,
+                           maxHeight: .infinity)
+            } else if store.activeProfile.isKidsProfile
                 && !store.kidsSettingsUnlocked {
                 kidsLockedView
             } else {
@@ -157,6 +166,11 @@ struct SettingsView: View {
         // unlocked forever. Leaving Settings relocks, and
         // five minutes in Settings relocks too (the PIN is
         // asked again next entry).
+        .task {
+            CrashBreadcrumb.mark("settings:mount")
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            mounted = true
+        }
         .onDisappear {
             if store.activeProfile.isKidsProfile {
                 store.kidsSettingsUnlocked = false

@@ -1084,8 +1084,15 @@ struct RootView: View {
             // claim (two non-nil FocusStates, focus snaps
             // back). Resign chrome focus first.
             CrashBreadcrumb.mark("press:" + item.rawValue)
-            if item == .settings { chromeFocus = nil }
-            section = item
+            // Defer section swap out of the press/focus
+            // transaction: synchronous Home teardown +
+            // heavy Settings mount + chrome disable in one
+            // update exited before Settings appeared
+            // (breadcrumb press:settings, no section mark).
+            DispatchQueue.main.async {
+                if item == .settings { chromeFocus = nil }
+                section = item
+            }
         } label: {
             NavPillLabel(
                 symbol: item.symbol,
@@ -1170,8 +1177,10 @@ struct RootView: View {
         Button {
             CrashBreadcrumb.mark("press:addons")
             store.requestedSettingsSection = "addons"
-            chromeFocus = nil
-            section = .settings
+            DispatchQueue.main.async {
+                chromeFocus = nil
+                section = .settings
+            }
         } label: {
             NavButtonLabel(
                 symbol: "puzzlepiece.extension.fill",
@@ -1192,8 +1201,15 @@ struct RootView: View {
                            compact: Bool = false) -> some View {
         Button {
             CrashBreadcrumb.mark("press:" + item.rawValue)
-            if item == .settings { chromeFocus = nil }
-            section = item
+            // Defer section swap out of the press/focus
+            // transaction: synchronous Home teardown +
+            // heavy Settings mount + chrome disable in one
+            // update exited before Settings appeared
+            // (breadcrumb press:settings, no section mark).
+            DispatchQueue.main.async {
+                if item == .settings { chromeFocus = nil }
+                section = item
+            }
         } label: {
             NavButtonLabel(
                 symbol: item.symbol,
