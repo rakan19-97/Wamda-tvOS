@@ -394,13 +394,13 @@ private enum RealDebrid {
             throw DebridError.invalidKey(.realDebrid)
         }
         let type = (json["type"] as? String) ?? ""
-        let username = String(username.prefix(80))
+        let displayUsername = String(username.prefix(80))
         let premium = DebridService.intValue(json["premium"]) ?? 0
         if type == "premium" || premium > 0 {
             let days = premium / 86400
-            return "متصل: \(username) — Premium (متبقي تقريبًا \(days) يوم)"
+            return "متصل: \(displayUsername) — Premium (متبقي تقريبًا \(days) يوم)"
         }
-        return "متصل: \(username) — حساب مجاني (روابط التورنت تحتاج Premium عادة)"
+        return "متصل: \(displayUsername) — حساب مجاني (روابط التورنت تحتاج Premium عادة)"
     }
 
     static func resolve(infoHash: String, fileIdx: Int?,
